@@ -188,33 +188,19 @@ struct Mxfp8Out {
   dispatch::mxfp8::ScaleLayout colwise_scales;
 };
 
-// LayerNorm, or RMSNorm with RMS, of the 128x128 chunk (blockIdx.y, blockIdx.x) of params.x into
-// the MXFP8 out, with the statistics norm_fwd_kernel left in params.mu and params.rs. Each wave
-// normalizes its band of the chunk in LDS, rounded to IType, and quantizes it with the band
-// functions of the MXFP8 TDM quantize, so the output is that quantize's of the IType output of
-// norm_fwd_kernel.
-template <bool RMS, typename IType, typename WType, typename OType, bool COLWISE>
-__global__ void __launch_bounds__(mxfp8_tdm::THREADS_PER_CHUNK)
-    norm_mxfp8_kernel(const ForwardKernelParams params, const Mxfp8Out out) {
 #ifdef __GFX12__
-  using mxfp8_tdm::band_t;
+// Loads the band of params.x at (band_row0, tile_col) into tile and normalizes it there, rounded to
+// IType, with the statistics norm_fwd_kernel left in params.mu and params.rs. Elements outside the
+// tensor become zero, as the MXFP8 quantize expects. Returns the band's rows inside the tensor.
+template <bool RMS, typename IType, typename WType>
+__device__ __forceinline__ uint64_t normalize_mxfp8_band(const ForwardKernelParams &params,
+                                                         mxfp8_tdm::band_t<IType> &tile,
+                                                         const uint64_t band_row0,
+                                                         const uint32_t tile_col, const int lane) {
   constexpr int BAND_Y = mxfp8_tdm::BAND_Y;
   constexpr int LANE_COLS = mxfp8_tdm::COLS_PER_LANE;
-  constexpr int SCALE_DIM = 32;
-  __shared__ alignas(128) band_t<IType> in_sh[mxfp8_tdm::WAVES];
-  __shared__ alignas(128) band_t<OType> out_sh[mxfp8_tdm::WAVES][1 + COLWISE];
-
-  const int wave = __builtin_amdgcn_readfirstlane(threadIdx.x / WAVE_SIZE);
-  const int lane = threadIdx.x % WAVE_SIZE;
   const uint64_t rows = params.rows;
   const uint32_t cols = params.cols;
-  const uint64_t band_row0 = static_cast<uint64_t>(blockIdx.y) * mxfp8_tdm::CHUNK_DIM_Y +
-                             wave * BAND_Y;
-  const uint32_t tile_col = blockIdx.x * mxfp8_tdm::CHUNK_DIM_X;
-  if (band_row0 >= rows) {
-    return;
-  }
-  auto &tile = in_sh[wave];
   tdm::load_2d(tile, static_cast<const IType *>(params.x), rows, cols, cols, band_row0, tile_col);
 
   // Lane y holds the statistics of row y, the lane's columns their gamma and beta.
@@ -241,7 +227,6 @@ __global__ void __launch_bounds__(mxfp8_tdm::THREADS_PER_CHUNK)
   }
   tdm::wait<0>();
 
-  // Elements outside the tensor stay zero, as the quantize expects.
 #pragma unroll
   for (int y = 0; y < BAND_Y; y++) {
     Vec<IType, LANE_COLS> v;
@@ -257,6 +242,38 @@ __global__ void __launch_bounds__(mxfp8_tdm::THREADS_PER_CHUNK)
     }
     v.store_to(&tile[y][lane * LANE_COLS]);
   }
+  return valid_rows;
+}
+#endif  // __GFX12__
+
+// LayerNorm, or RMSNorm with RMS, of the 128x128 chunk (blockIdx.y, blockIdx.x) of params.x into
+// the MXFP8 out, with the statistics norm_fwd_kernel left in params.mu and params.rs. Each wave
+// normalizes its band of the chunk in LDS, rounded to IType, and quantizes it with the band
+// functions of the MXFP8 TDM quantize, so the output is that quantize's of the IType output of
+// norm_fwd_kernel.
+template <bool RMS, typename IType, typename WType, typename OType, bool COLWISE>
+__global__ void __launch_bounds__(mxfp8_tdm::THREADS_PER_CHUNK)
+    norm_mxfp8_kernel(const ForwardKernelParams params, const Mxfp8Out out) {
+#ifdef __GFX12__
+  using mxfp8_tdm::band_t;
+  constexpr int BAND_Y = mxfp8_tdm::BAND_Y;
+  constexpr int SCALE_DIM = 32;
+  __shared__ alignas(128) band_t<IType> in_sh[mxfp8_tdm::WAVES];
+  __shared__ alignas(128) band_t<OType> out_sh[mxfp8_tdm::WAVES][1 + COLWISE];
+
+  const int wave = __builtin_amdgcn_readfirstlane(threadIdx.x / WAVE_SIZE);
+  const int lane = threadIdx.x % WAVE_SIZE;
+  const uint64_t rows = params.rows;
+  const uint32_t cols = params.cols;
+  const uint64_t band_row0 = static_cast<uint64_t>(blockIdx.y) * mxfp8_tdm::CHUNK_DIM_Y +
+                             wave * BAND_Y;
+  const uint32_t tile_col = blockIdx.x * mxfp8_tdm::CHUNK_DIM_X;
+  if (band_row0 >= rows) {
+    return;
+  }
+  auto &tile = in_sh[wave];
+  const uint64_t valid_rows =
+      normalize_mxfp8_band<RMS, IType, WType>(params, tile, band_row0, tile_col, lane);
   const size_t first_scale = tile_col / SCALE_DIM;
   // Like the MXFP8 TDM quantize, compact scales also fill the scale padding.
   const size_t scales_end = out.rowwise_scales.preswizzled ? DIVUP<size_t>(cols, SCALE_DIM)
@@ -274,6 +291,62 @@ __global__ void __launch_bounds__(mxfp8_tdm::THREADS_PER_CHUNK)
     tdm::store_2d(static_cast<OType *>(out.colwise), out_sh[wave][COLWISE], rows, cols, cols,
                   band_row0, tile_col);
   }
+  // The block's LDS must outlive the stores.
+  tdm::wait<0>();
+#endif  // __GFX12__
+}
+
+// norm_mxfp8_kernel for the 128x256 pair of chunks (blockIdx.y, 2 * blockIdx.x + {0, 1}), quantized
+// with the band functions of the paired MXFP8 TDM quantize.
+template <bool RMS, typename IType, typename WType, typename OType, bool COLWISE>
+__global__ void __launch_bounds__(mxfp8_tdm::PAIR_THREADS)
+    norm_mxfp8_pair_kernel(const ForwardKernelParams params, const Mxfp8Out out) {
+#ifdef __GFX12__
+  using mxfp8_tdm::band_t;
+  using mxfp8_tdm::pair_band_t;
+  using mxfp8_tdm::PAIR_DIM_X;
+  using mxfp8_tdm::PAIR_SCALES;
+  constexpr int WAVES = mxfp8_tdm::WAVES;
+  constexpr int BAND_Y = mxfp8_tdm::BAND_Y;
+  constexpr int CHUNK_DIM_X = mxfp8_tdm::CHUNK_DIM_X;
+  constexpr int SCALE_DIM = 32;
+  __shared__ alignas(128) band_t<IType> in_sh[2 * WAVES];
+  __shared__ alignas(128) pair_band_t<OType> out_sh[WAVES][1 + COLWISE];
+  __shared__ alignas(16) e8m0_t rowwise_stage[mxfp8_tdm::CHUNK_DIM_Y][PAIR_SCALES];
+  __shared__ alignas(16) e8m0_t colwise_stage[COLWISE ? WAVES : 1][PAIR_DIM_X];
+
+  const int wave = __builtin_amdgcn_readfirstlane(threadIdx.x / WAVE_SIZE);
+  const int band = wave % WAVES;
+  const int half = wave / WAVES;
+  const int lane = threadIdx.x % WAVE_SIZE;
+  const uint64_t rows = params.rows;
+  const uint32_t cols = params.cols;
+  const uint64_t chunk_row = static_cast<uint64_t>(blockIdx.y) * mxfp8_tdm::CHUNK_DIM_Y;
+  const uint64_t band_row0 = chunk_row + band * BAND_Y;
+  const uint32_t pair_col = blockIdx.x * PAIR_DIM_X;
+  const uint32_t tile_col = pair_col + half * CHUNK_DIM_X;
+  // A wave's half of its band's pair tiles: its CHUNK_DIM_X columns, with the pair's row pitch.
+  using pair_view_t = OType[BAND_Y][PAIR_DIM_X];
+  // The block's second chunk may lie past the last column.
+  if (band_row0 < rows && tile_col < cols) {
+    auto &tile = in_sh[wave];
+    normalize_mxfp8_band<RMS, IType, WType>(params, tile, band_row0, tile_col, lane);
+    mxfp8_tdm::quantize_band_rowwise<IType, OType, SCALE_DIM>(
+        tile, *reinterpret_cast<pair_view_t *>(&out_sh[band][0][0][half * CHUNK_DIM_X]),
+        rowwise_stage[band * BAND_Y], dispatch::mxfp8::compact_scale_layout(PAIR_SCALES, false),
+        half * (CHUNK_DIM_X / SCALE_DIM), BAND_Y, CHUNK_DIM_X / SCALE_DIM);
+    if constexpr (COLWISE) {
+      mxfp8_tdm::quantize_band_colwise<IType, OType>(
+          tile, *reinterpret_cast<pair_view_t *>(&out_sh[band][COLWISE][0][half * CHUNK_DIM_X]),
+          &colwise_stage[band][half * CHUNK_DIM_X], 1, CHUNK_DIM_X);
+    }
+  }
+  __syncthreads();
+  mxfp8_tdm::store_pair<OType, true, COLWISE>(
+      static_cast<OType *>(out.rowwise), static_cast<OType *>(out.colwise), out_sh[band][0],
+      out_sh[band][COLWISE], &rowwise_stage[0][0], &colwise_stage[0][0], out.scales_rowwise,
+      out.scales_colwise, out.rowwise_scales, out.colwise_scales, rows, cols, chunk_row, pair_col,
+      band, half);
   // The block's LDS must outlive the stores.
   tdm::wait<0>();
 #endif  // __GFX12__

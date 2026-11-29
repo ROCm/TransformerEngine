@@ -78,15 +78,20 @@ FwdKernel fwd_stats_kernel(const bool rms, const DType itype) {
   return kernel;
 }
 
-template <bool COLWISE>
+template <bool COLWISE, bool PAIRED>
 Mxfp8Kernel mxfp8_kernel(const bool rms, const DType itype, const DType otype) {
   Mxfp8Kernel kernel = nullptr;
   TRANSFORMER_ENGINE_TYPE_SWITCH_NON_FP8ONLY(
       itype, IType,
       TRANSFORMER_ENGINE_TYPE_SWITCH_FP8ONLY(
           otype, OType,
-          kernel = rms ? norm_mxfp8_kernel<true, IType, IType, OType, COLWISE>
-                       : norm_mxfp8_kernel<false, IType, IType, OType, COLWISE>;););
+          if constexpr (PAIRED) {
+            kernel = rms ? norm_mxfp8_pair_kernel<true, IType, IType, OType, COLWISE>
+                         : norm_mxfp8_pair_kernel<false, IType, IType, OType, COLWISE>;
+          } else {
+            kernel = rms ? norm_mxfp8_kernel<true, IType, IType, OType, COLWISE>
+                         : norm_mxfp8_kernel<false, IType, IType, OType, COLWISE>;
+          }););
   return kernel;
 }
 
@@ -138,9 +143,14 @@ PlanKernel get_fwd_mxfp8_kernel(const bool rms, const DType itype, const DType o
   }
   const int stats_threads = block_waves(split) * WAVE_SIZE;
   const size_t stats_smem = block_slice_bytes(split);
-  const Mxfp8Kernel rowwise_kernel = mxfp8_kernel<false>(rms, itype, otype);
-  const Mxfp8Kernel both_kernel = mxfp8_kernel<true>(rms, itype, otype);
-  const dim3 grid(DIVUP(cols, mxfp8_tdm::CHUNK_DIM_X), DIVUP(rows, mxfp8_tdm::CHUNK_DIM_Y));
+  const bool paired = mxfp8_tdm::wide_tdm_blocks();
+  const Mxfp8Kernel rowwise_kernel = paired ? mxfp8_kernel<false, true>(rms, itype, otype)
+                                            : mxfp8_kernel<false, false>(rms, itype, otype);
+  const Mxfp8Kernel both_kernel = paired ? mxfp8_kernel<true, true>(rms, itype, otype)
+                                         : mxfp8_kernel<true, false>(rms, itype, otype);
+  const int threads = paired ? mxfp8_tdm::PAIR_THREADS : mxfp8_tdm::THREADS_PER_CHUNK;
+  const dim3 grid(DIVUP(cols, paired ? mxfp8_tdm::PAIR_DIM_X : mxfp8_tdm::CHUNK_DIM_X),
+                  DIVUP(rows, mxfp8_tdm::CHUNK_DIM_Y));
   return [=](LaunchParams<ForwardKernelParams> &lp, const bool configure) {
     if (configure || rows == 0) {
       return;
@@ -165,7 +175,7 @@ PlanKernel get_fwd_mxfp8_kernel(const bool rms, const DType itype, const DType o
                     : dispatch::mxfp8::ScaleLayout{}};
     padding.fill();
     const Mxfp8Kernel kernel = lp.training ? both_kernel : rowwise_kernel;
-    kernel<<<grid, mxfp8_tdm::THREADS_PER_CHUNK, 0, lp.stream>>>(lp.params, out);
+    kernel<<<grid, threads, 0, lp.stream>>>(lp.params, out);
     NVTE_CHECK_CUDA(hipGetLastError());
   };
 }

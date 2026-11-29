@@ -12,6 +12,8 @@
 
 #include <algorithm>
 #include <initializer_list>
+#include <mutex>
+#include <vector>
 
 #include "../../util/rocm_device_utils.cuh"
 #include "grouped_layout.cuh"
@@ -30,14 +32,33 @@ inline bool use_tdm(const size_t rows, const size_t cols,
          cols <= UINT32_MAX && std::all_of(tensors.begin(), tensors.end(), aligned);
 }
 
+// Whether the current device stores short TDM rows slowly (gfx1250 B0, not A0), so that quantize
+// kernels gain from blocks of several chunks that store wider rows.
+inline bool wide_tdm_blocks() {
+  static std::vector<int> cache(cuda::num_devices(), -1);
+  static std::vector<std::once_flag> flags(cuda::num_devices());
+  const int device_id = cuda::current_device();
+  std::call_once(flags[device_id], [device_id] {
+    hipDeviceProp_t prop;
+    NVTE_CHECK_CUDA(hipGetDeviceProperties(&prop, device_id));
+    cache[device_id] = prop.asicRevision > 0;
+  });
+  return cache[device_id] != 0;
+}
+
 // Stores the first n of the N bytes of src to dst, at once when that is all of them and dst is
 // aligned for it.
 template <int N, typename T>
 __device__ __forceinline__ void store_bytes(T *dst, const T (&src)[N], const int n) {
-  static_assert(sizeof(T) == 1 && (N == 4 || N == 8), "Stores 4 or 8 bytes");
-  using Word = std::conditional_t<N == 8, uint64_t, uint32_t>;
-  if (n >= N && reinterpret_cast<uintptr_t>(dst) % N == 0) {
-    *reinterpret_cast<Word *>(dst) = *reinterpret_cast<const Word *>(src);
+  static_assert(sizeof(T) == 1 && (N == 4 || N == 8 || N % 16 == 0),
+                "Stores 4, 8 or a multiple of 16 bytes");
+  using Word =
+      std::conditional_t<N % 16 == 0, uint4, std::conditional_t<N == 8, uint64_t, uint32_t>>;
+  if (n >= N && reinterpret_cast<uintptr_t>(dst) % sizeof(Word) == 0) {
+#pragma unroll
+    for (int i = 0; i < N / static_cast<int>(sizeof(Word)); i++) {
+      reinterpret_cast<Word *>(dst)[i] = reinterpret_cast<const Word *>(src)[i];
+    }
   } else {
     for (int i = 0; i < min(n, N); i++) {
       dst[i] = src[i];
