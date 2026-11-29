@@ -24,6 +24,8 @@ constexpr size_t THREADS_PER_CHUNK_X_COLWISE = CHUNK_DIM_X;                     
 constexpr size_t ITERATIONS = CHUNK_DIM_Y / BUFFER_DIM_Y;                       //    8 = 128 / 16
 static_assert(ITERATIONS >= 1);
 
+using common::cvt_from_float;
+
 template <typename IType, typename OType, size_t SCALE_DIM_Y, size_t SCALE_DIM_X, bool IS_ALIGNED,
           bool WITH_GEMM_SWIZZLED_SCALES>
 __device__ __forceinline__ void
@@ -116,14 +118,14 @@ __device__ __forceinline__ void
 
 #pragma unroll
       for (int j = 0; j < ELEMS_PER_THREAD; j++) {
-        out.data.elt[j] = static_cast<OType>(block_scale * static_cast<float>(in.data.elt[j]));
+        out.data.elt[j] = cvt_from_float<OType>(block_scale * static_cast<float>(in.data.elt[j]));
       }
       out.store_to(&out_sh[shmem_offset_y][shmem_offset_x]);
     } else {
 #pragma unroll
       for (int i = 0; i < BUFFER_DIM_Y; i++) {
         const float elt = static_cast<float>(in_sh[i][tid_colwise_X]);
-        out_sh[i][tid_colwise_X] = static_cast<OType>(block_scale * elt);
+        out_sh[i][tid_colwise_X] = cvt_from_float<OType>(block_scale * elt);
       }
     }
 

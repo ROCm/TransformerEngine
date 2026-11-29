@@ -1151,7 +1151,6 @@ void group_quantize(const GroupedTensor *input, const GroupedTensor *activations
   NVTE_CHECK(is_fp8_dtype(output->dtype()), "Output must have FP8 type.");
 
   const bool is_single_tensor = output->all_same_shape() || output->all_same_last_dim();
-  const bool use_2d_quantization = quant_config != nullptr && quant_config->mxfp8_2d_quantization;
 
   const size_t first_logical_dim = input->logical_shape.data[0];
   const size_t last_logical_dim  = input->logical_shape.data[1];
@@ -1198,6 +1197,12 @@ void group_quantize(const GroupedTensor *input, const GroupedTensor *activations
       workspace->data.dtype = DType::kFloat32;
       return;
     }
+  }
+
+  const bool use_2d_quantization = quant_config != nullptr && quant_config->mxfp8_2d_quantization;
+  if (group_quantize_tdm<IS_DBIAS, IS_DACT, IS_ACT, ParamOP, OP>(
+          input, activations, noop, output, dbias, workspace, use_2d_quantization, stream)) {
+    return;
   }
 
   TRANSFORMER_ENGINE_SWITCH_CONDITION(
