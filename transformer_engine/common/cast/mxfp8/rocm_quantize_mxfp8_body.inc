@@ -83,28 +83,15 @@
   constexpr size_t TILE_DIM_2D = 32;
   static_assert(!IS_2D_SCALING || THREADS_PER_CHUNK_Y_ROWWISE == TILE_DIM_2D,
       "2D scaling requires each rowwise step to cover exactly one tile row");
+  static_assert(!IS_2D_SCALING || THREADS_PER_WARP % THREADS_PER_CHUNK_X_ROWWISE == 0,
+      "2D scaling requires each warp to hold whole rows");
+  constexpr size_t WARPS_PER_CHUNK = THREADS_PER_CHUNK / THREADS_PER_WARP;
+  // Per-warp tile amaxes of a rowwise step; double-buffered unless the colwise barriers order reuse.
   constexpr bool USE_2D_AMAX_SH = IS_2D_SCALING && USE_ROWWISE_SCALING;
-  __shared__ float amax_2d_sh[USE_2D_AMAX_SH ? THREADS_PER_CHUNK_Y_ROWWISE : 1]
-                             [USE_2D_AMAX_SH ? SCALES_ROWWISE_PER_BLOCK_X : 1];
-  // Reduces the per-row amax of a rowwise step over the tile's rows. Called by all threads.
-  auto rowwise_scale_amax = [&](const float subwarp_amax) {
-    if constexpr (!IS_2D_SCALING) {
-      return subwarp_amax;
-    } else {
-      const int scale_X = tid_rowwise_X / THREADS_PER_SCALE_X_ROWWISE;
-      if (tid_rowwise_X % THREADS_PER_SCALE_X_ROWWISE == 0) {
-        amax_2d_sh[tid_rowwise_Y][scale_X] = subwarp_amax;
-      }
-      __syncthreads();
-      float tile_amax = 0;
-#pragma unroll
-      for (int i = 0; i < THREADS_PER_CHUNK_Y_ROWWISE; i++) {
-        tile_amax = fmaxf(tile_amax, amax_2d_sh[i][scale_X]);
-      }
-      __syncthreads();
-      return tile_amax;
-    }
-  };
+  constexpr size_t AMAX_2D_BUFFERS = USE_COLWISE_SCALING ? 1 : 2;
+  alignas(16) __shared__ float amax_2d_sh[USE_2D_AMAX_SH ? AMAX_2D_BUFFERS : 1]
+                                         [USE_2D_AMAX_SH ? SCALES_ROWWISE_PER_BLOCK_X : 1]
+                                         [USE_2D_AMAX_SH ? WARPS_PER_CHUNK : 1];
 
   if constexpr (USE_ROWWISE_SCALING && !USE_COLWISE_SCALING) {
     const size_t col_start = block_offset_X + thread_offset_X_rowwise;
@@ -172,8 +159,24 @@
       block_amax = fmaxf(block_amax, thread_amax);
 
       const float subwarp_amax = rocm_subwarp_allreduce<SUBWARP_WIDTH>(thread_amax, rocm_op::max{});
+      float scale_amax = subwarp_amax;
+      if constexpr (IS_2D_SCALING) {
+        // Tile amax: max over the warp's rows of the tile, then over the warps.
+        scale_amax = rocm_subwarp_allreduce<THREADS_PER_WARP, THREADS_PER_CHUNK_X_ROWWISE>(
+            subwarp_amax, rocm_op::max{});
+        const int tile_X = tid_rowwise_X / THREADS_PER_SCALE_X_ROWWISE;
+        if (threadIdx.x % THREADS_PER_WARP < THREADS_PER_CHUNK_X_ROWWISE &&
+            tid_rowwise_X % THREADS_PER_SCALE_X_ROWWISE == 0) {
+          amax_2d_sh[r % AMAX_2D_BUFFERS][tile_X][threadIdx.x / THREADS_PER_WARP] = scale_amax;
+        }
+        __syncthreads();
+#pragma unroll
+        for (int w = 0; w < WARPS_PER_CHUNK; w++) {
+          scale_amax = fmaxf(scale_amax, amax_2d_sh[r % AMAX_2D_BUFFERS][tile_X][w]);
+        }
+      }
       const e8m0_t biased_exponent =
-          ptx::float_to_e8m0(rowwise_scale_amax(subwarp_amax) * Quantized_Limits<OType>::max_norm_rcp);
+          ptx::float_to_e8m0(scale_amax * Quantized_Limits<OType>::max_norm_rcp);
 
       {
         constexpr size_t SCALES_PER_GROUP = THREADS_PER_CHUNK_X_ROWWISE / THREADS_PER_SCALE_X_ROWWISE;
@@ -326,8 +329,24 @@
           block_amax = fmaxf(block_amax, thread_amax);
 
           const float subwarp_amax = rocm_subwarp_allreduce<SUBWARP_WIDTH>(thread_amax, rocm_op::max{});
+          float scale_amax = subwarp_amax;
+          if constexpr (IS_2D_SCALING) {
+            // Tile amax: max over the warp's rows of the tile, then over the warps.
+            scale_amax = rocm_subwarp_allreduce<THREADS_PER_WARP, THREADS_PER_CHUNK_X_ROWWISE>(
+                subwarp_amax, rocm_op::max{});
+            const int tile_X = tid_rowwise_X / THREADS_PER_SCALE_X_ROWWISE;
+            if (threadIdx.x % THREADS_PER_WARP < THREADS_PER_CHUNK_X_ROWWISE &&
+                tid_rowwise_X % THREADS_PER_SCALE_X_ROWWISE == 0) {
+              amax_2d_sh[iter % AMAX_2D_BUFFERS][tile_X][threadIdx.x / THREADS_PER_WARP] = scale_amax;
+            }
+            __syncthreads();
+#pragma unroll
+            for (int w = 0; w < WARPS_PER_CHUNK; w++) {
+              scale_amax = fmaxf(scale_amax, amax_2d_sh[iter % AMAX_2D_BUFFERS][tile_X][w]);
+            }
+          }
           const e8m0_t biased_exponent =
-              ptx::float_to_e8m0(rowwise_scale_amax(subwarp_amax) * Quantized_Limits<OType>::max_norm_rcp);
+              ptx::float_to_e8m0(scale_amax * Quantized_Limits<OType>::max_norm_rcp);
 
           {
             constexpr size_t SCALES_PER_GROUP = THREADS_PER_CHUNK_X_ROWWISE / THREADS_PER_SCALE_X_ROWWISE;

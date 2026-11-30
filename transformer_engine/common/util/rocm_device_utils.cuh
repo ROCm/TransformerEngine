@@ -187,10 +187,11 @@ struct rocm_op {
 };
 
 // Butterfly all-reduce within a subwarp. All lanes get the result.
-template <int WIDTH, typename T, typename OP>
+// With MIN_OFFSET > 1, only lanes a multiple of MIN_OFFSET apart are reduced together.
+template <int WIDTH, int MIN_OFFSET = 1, typename T, typename OP>
 __device__ __forceinline__ T rocm_subwarp_allreduce(T val, const OP &op) {
 #pragma unroll
-    for (int offset = WIDTH / 2; offset > 0; offset >>= 1) {
+    for (int offset = WIDTH / 2; offset >= MIN_OFFSET; offset >>= 1) {
         val = op(val, __shfl_xor(val, offset, WIDTH));
     }
     return val;
