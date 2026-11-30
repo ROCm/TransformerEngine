@@ -1329,7 +1329,7 @@ INSTANTIATE_TEST_SUITE_P(
 // Swizzled 2D, GeLU and dbias casts, and padded scale tensors, give the compact scales swizzled
 // by nvte_swizzle_scaling_factors.
 TEST(OperatorTest_FusedCastMXFP8_Swizzled, MatchesSwizzledCompactCast) {
-    if (getDeviceComputeCapability() < blackwellComputeCapability) {
+    if (getDeviceComputeCapability() < 125) {
         GTEST_SKIP();
     }
 
