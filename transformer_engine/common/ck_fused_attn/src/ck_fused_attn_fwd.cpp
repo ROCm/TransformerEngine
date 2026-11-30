@@ -13,7 +13,12 @@
 #include <unordered_map>
 #include <vector>
 #include "ck_fused_attn/ck_fused_attn.hpp"
-#include "qola_mha_fwd.h"
+// aiter::mha_fwd_args etc. (dispatch.hpp only forward-declares them).
+#include "mha_fwd.h"
+// ArchDispatch + the per-device arch_dispatch() cache that resolves this
+// device's entry points from the generated per-arch-family fill functions.
+#include "arch_dispatch/dispatch.hpp"
+
 #include "ck_fused_attn_utils.hpp"
 
 namespace ck_fused_attn{
@@ -316,11 +321,6 @@ aiter::mha_fwd_args build_fwd_fmha_args(const CKAttnFwdArgs& args){
   return fmha_args;
 }
 
-// Split-KV and sink dispatchers do not honor v3_api_check, so a naive
-// mha_fwd(..., v3_api_check=true) can still launch a real kernel when those
-// paths are compiled in. Unused today; the FP8 probe in ck_attn_fwd clears
-// sink/split-KV fields before using the same dry-run.
-#if !(FA_WITH_SINK || FA_WITH_NATIVE_SPLITKV)
 // Probe whether AITER's v3 (asm) forward path will run for this config, without
 // launching any kernel. Builds the same args as ck_attn_fwd and relies on AITER's
 // v3_api_check dry-run (returns 1 when v3 is available, -1 otherwise).
@@ -329,9 +329,9 @@ bool ck_attn_fwd_uses_v3(const CKAttnFwdArgs& args){
   fmha_args.v3_api_check = true;
   // No kernel is launched in check mode, so the stream/log flags are irrelevant.
   ck_tile::stream_config stream_config{nullptr, false, false};
-  return QOLA_NS(mha_fwd)(fmha_args, stream_config) == 1;
+  return arch_dispatch().mha_fwd(fmha_args, stream_config) == 1;
 }
-#endif
+
 
 hipError_t ck_attn_fwd(const CKAttnFwdArgs& args, hipStream_t stream){
 
@@ -343,6 +343,7 @@ hipError_t ck_attn_fwd(const CKAttnFwdArgs& args, hipStream_t stream){
   ck_tile::stream_config stream_config{stream, dump_path!=nullptr, get_ck_log_stream() != nullptr};
 
   aiter::mha_fwd_args fmha_args = build_fwd_fmha_args(args);
+  const ArchDispatch& d = arch_dispatch();
 
   // This PR wires AITER gfx950 FP8 FMHA through the v3 ASM kernels only.
   // Upstream CK has an FP8 tile path, but it is not enabled here, so a failed
@@ -350,18 +351,14 @@ hipError_t ck_attn_fwd(const CKAttnFwdArgs& args, hipStream_t stream){
   // tile FP8 is a separate change.
   //
   // QoLA builds with FA_WITH_SINK and FA_WITH_NATIVE_SPLITKV, and those
-  // dispatchers run before fmha_fwd_v3 without honoring v3_api_check. Clear
-  // sink/split-KV fields so the probe reaches the v3 dry-run and cannot launch
-  // a real kernel (same reason ck_attn_fwd_uses_v3 is compiled out).
+  // dispatchers run before fmha_fwd_v3. They do not support FP8 dtype,
+  // so make sure they are not enabled for this probe.
   if(args.dtype == DType::kFloat8){
     aiter::mha_fwd_args probe_args = fmha_args;
     probe_args.v3_api_check = true;
-    probe_args.num_splits = 0;
-    probe_args.splitkv_workspace_ptr = nullptr;
-    probe_args.has_sink = false;
-    probe_args.sink_ptr = nullptr;
     ck_tile::stream_config probe_config{nullptr, false, false};
-    if(QOLA_NS(mha_fwd)(probe_args, probe_config) != 1){
+    if(!probe_args.use_asm_v3 || probe_args.has_sink || probe_args.num_splits > 0 ||
+      d.mha_fwd(probe_args, probe_config) != 1){
       throw std::runtime_error(
         "ck_fused_attn fwd: no AITER fp8bf16 ASM kernel for this configuration.");
     }
@@ -377,7 +374,7 @@ hipError_t ck_attn_fwd(const CKAttnFwdArgs& args, hipStream_t stream){
   }
 #if FA_WITH_SINK
   if (args.uses_fwd_v3 && !args.has_sink && args.h <= kSinkBufMaxHeads &&
-      QOLA_NS(mha_fwd_with_sink_supported)(fmha_args)) {
+      d.sm_arch == 125 && d.mha_fwd_with_sink_asm_supported(fmha_args)) {
     fmha_args.sink_ptr = get_gfx1250_sink_buf(device_for_stream(stream));
   }
 #endif
@@ -386,7 +383,7 @@ hipError_t ck_attn_fwd(const CKAttnFwdArgs& args, hipStream_t stream){
   if(log_file){
      log_fwd_config(__FUNCTION__, has_dropout, fmha_args, log_file);
   }
-  float average_runtime = QOLA_NS(mha_fwd)(fmha_args, stream_config);
+  float average_runtime = d.mha_fwd(fmha_args, stream_config);
   if(average_runtime < 0){
     //TODO: better error out system
     throw std::runtime_error("fused attn configs not supported in ck_fused_attn fwd pass.");
@@ -399,17 +396,19 @@ hipError_t ck_attn_fwd(const CKAttnFwdArgs& args, hipStream_t stream){
 
 int ck_attn_fwd_num_splits(const CKAttnFwdArgs& args){
 #if FA_WITH_NATIVE_SPLITKV
+  const ArchDispatch& d = arch_dispatch();
   aiter::mha_fwd_args fmha_args = build_fwd_fmha_args(args);
-  return QOLA_NS(mha_fwd_calculate_num_splits)(fmha_args);
+  return d.mha_fwd_calculate_num_splits(fmha_args);
 #else
-  return -1;
+  return 0;
 #endif
 }
 
 size_t ck_attn_fwd_workspace_size(const CKAttnFwdArgs& args){
 #if FA_WITH_NATIVE_SPLITKV
+  const ArchDispatch& d = arch_dispatch();
   aiter::mha_fwd_args fmha_args = build_fwd_fmha_args(args);
-  return QOLA_NS(mha_fwd_workspace_size)(fmha_args);
+  return d.mha_fwd_workspace_size(fmha_args);
 #else
   return 0;
 #endif

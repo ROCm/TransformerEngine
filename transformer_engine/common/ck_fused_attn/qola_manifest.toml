@@ -1,10 +1,14 @@
 [qola]
 aiter_commit = "2cc8c750461c035f0333711dfb3c02571161aa95"    # pinned AITER submodule commit
-namespace = "te"
+
+# namespace is deliberately NOT set here. CMakeLists.txt passes
+# `--namespace te_<family>` per arch family on the `qola.cli build` command line
+# (the namespace is also the .so name prefix: te_<family>_libmha_{fwd,bwd}.so)
+
 rocm_versions = ["7.14"]
 
-[build]
-architectures = ["gfx950", "gfx942", "gfx1250"]
+# [build].architectures is intentionally omitted: CMakeLists.txt's per-family build loop
+# always passes `qola.cli build --arch <family-members>` explicitly
 
 [[modules]]
 name = "libmha_fwd"

@@ -13,7 +13,12 @@
 #include <type_traits>
 #include <hip/hip_runtime.h>
 #include "ck_fused_attn/ck_fused_attn.hpp"
-#include "qola_mha_bwd.h"
+// aiter::mha_bwd_args etc. (dispatch.hpp only forward-declares them).
+#include "mha_bwd.h"
+// ArchDispatch + the per-device arch_dispatch() cache that resolves this
+// device's entry points from the generated per-arch-family fill functions.
+#include "arch_dispatch/dispatch.hpp"
+
 #include "ck_fused_attn_utils.hpp"
 
 namespace ck_fused_attn{
@@ -387,7 +392,7 @@ size_t ck_attn_bwd_workspace_size(const CkAttnBwdArgs& args){
   // host-side; v3 (asm) allocates only dq_acc. v3 is tried first but may fall
   // back to v2, so reserve the larger of the two. The launcher symbol is forced
   // local by QoLA's export script, so the v2 size is queried through QoLA.
-  const size_t v2_bytes = QOLA_NS(mha_bwd_workspace_size)(make_bwd_traits(args));
+  const size_t v2_bytes = arch_dispatch().mha_bwd_workspace_size(make_bwd_traits(args));
   const size_t v3_bytes = v3_dq_acc_bytes(args);
   return std::max(v2_bytes, v3_bytes);
 }
@@ -548,8 +553,9 @@ bool ck_attn_bwd_uses_v3(const CkAttnBwdArgs& args){
   fmha_args.v3_api_check = true;
   // No kernel is launched in check mode, so the stream/log flags are irrelevant.
   ck_tile::stream_config stream_config{nullptr, false, false};
-  return QOLA_NS(mha_bwd)(fmha_args, stream_config) == 1;
+  return arch_dispatch().mha_bwd(fmha_args, stream_config) == 1;
 }
+
 
 hipError_t ck_attn_bwd(const CkAttnBwdArgs& args, hipStream_t stream){
 
@@ -611,7 +617,7 @@ hipError_t ck_attn_bwd(const CkAttnBwdArgs& args, hipStream_t stream){
     log_bwd_config(__FUNCTION__, fmha_args, log_file);
   }
 
-  float average_runtime = QOLA_NS(mha_bwd)(fmha_args, stream_config);
+  float average_runtime = arch_dispatch().mha_bwd(fmha_args, stream_config);
   if(average_runtime < 0){
     //TODO: better error out system
     throw std::runtime_error("fused attn configs not supported in ck_fused_attn bwd pass.");
