@@ -735,7 +735,15 @@ void quantize(const Tensor &input, const Tensor *act_input, const Tensor *noop, 
   NVTE_CHECK(!swizzle_dim_colwise || output->columnwise_scale_inv.shape[0] % 4 == 0,
              "Swizzled columnwise MXFP8 scales must be padded to a multiple of 4.");
 
-  // Before either quantize kernel; a dbias workspace query launches nothing.
+  // TDM writes compact scales only.
+  if (!mx_preswizzle &&
+      quantize_tdm<IS_DBIAS, IS_DACT, IS_ACT, ParamOP, OP>(input, act_input, noop, output, dbias,
+                                                           workspace, use_2d_quantization,
+                                                           stream)) {
+    return;
+  }
+
+  // Before the generic kernel; a dbias workspace query launches nothing.
   if (!IS_DBIAS || (workspace != nullptr && workspace->data.dptr != nullptr)) {
     // The fill must be skipped whenever the quantize kernel skips on noop.
     const float *const fill_noop_ptr = (IS_DBIAS || IS_DACT || IS_ACT) ? nullptr : noop_ptr;
@@ -752,13 +760,6 @@ void quantize(const Tensor &input, const Tensor *act_input, const Tensor *noop, 
           scales_colwise_ptr, num_scales, MXFP8_SCALE_IDENTITY, fill_noop_ptr);
       NVTE_CHECK_CUDA(cudaGetLastError());
     }
-  }
-
-  if (quantize_tdm<IS_DBIAS, IS_DACT, IS_ACT, ParamOP, OP>(input, act_input, noop, output, dbias,
-                                                           workspace, use_2d_quantization,
-                                                           swizzle_dim_rowwise, swizzle_dim_colwise,
-                                                           stream)) {
-    return;
   }
 
   TRANSFORMER_ENGINE_SWITCH_CONDITION(
