@@ -299,7 +299,7 @@ void performTest(const ShapeRepresentation shape_rep, const size_t num_tensors,
     cudaMalloc((void **)&single_out_d, single_out_size);
 #ifdef __HIP_PLATFORM_AMD__
     // gfx1250's shape check needs the declared scale shape padded to a multiple of 4; over-allocate
-    // the buffer to match (padding entries are e8m0 identity and never read). Data stays compact.
+    // the buffer to match. Rows are scale_shape_vec[1] apart and the padding stays e8m0 identity.
     const size_t align =
         (getDeviceComputeCapability() == 125) ? mxfp8_gfx1250_scale_tensor_alignment : 1;
     std::vector<size_t> scale_shape_vec = {
@@ -314,8 +314,16 @@ void performTest(const ShapeRepresentation shape_rep, const size_t num_tensors,
 
     cudaMemcpy(single_in_d, in_data_h.data() + data_offset, single_data_size,
                cudaMemcpyHostToDevice);
+#ifdef __HIP_PLATFORM_AMD__
+    cudaMemcpy2D(single_scales_d, scale_shape_vec[1] * sizeof(fp8e8m0),
+                 in_scales_h.data() + scales_offset,
+                 per_tensor_scales_last_dim[t] * sizeof(fp8e8m0),
+                 per_tensor_scales_last_dim[t] * sizeof(fp8e8m0), per_tensor_scales_first_dim[t],
+                 cudaMemcpyHostToDevice);
+#else
     cudaMemcpy(single_scales_d, in_scales_h.data() + scales_offset, single_scales_size,
                cudaMemcpyHostToDevice);
+#endif
     cudaMemset(single_out_d, 0, single_out_size);
 
     // Build single-tensor NVTETensor using TensorWrapper directly
