@@ -85,7 +85,7 @@ __global__ void __launch_bounds__(THREADS_PER_CHUNK)
       size_t rows, size_t cols, size_t scale_stride_rowwise, size_t scale_stride_colwise,
       const size_t num_tensors, const int64_t *const offsets_ptr,
       const int64_t *const first_dims_ptr, const int64_t *const last_dims_ptr,
-      const size_t first_logical_dim) {
+      const size_t first_logical_dim, const bool swizzle_scales) {
   if constexpr (!IS_DBIAS && !IS_DACT && !IS_ACT) {
     if (noop != nullptr && noop[0] == 1.0f) return;
   }
@@ -165,8 +165,9 @@ __global__ void __launch_bounds__(THREADS_PER_CHUNK)
     if (scales_colwise) scales_colwise += colwise_offset;
   }
 
-  constexpr size_t swizzle_dim_rowwise = 0;
-  constexpr size_t swizzle_dim_colwise = 0;
+  // Swizzled scales: one block per tensor, at the compact base above.
+  const size_t swizzle_dim_rowwise = swizzle_scales ? rows : 0;
+  const size_t swizzle_dim_colwise = swizzle_scales ? cols : 0;
   const int dbias_y_offset = blockIdx.y;
 #include "rocm_quantize_mxfp8_body.inc"
 }
