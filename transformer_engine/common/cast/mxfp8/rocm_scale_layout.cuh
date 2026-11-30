@@ -31,8 +31,17 @@ __host__ __device__ __forceinline__ ScaleLayout compact_scale_layout(const size_
   return colwise ? ScaleLayout{1, 4 * stride, stride} : ScaleLayout{stride, 4, 1};
 }
 
+// The GEMM-swizzled layout of mx_preswizzle_scale_idx, with m padded to padded_dim.
+__host__ __device__ __forceinline__ ScaleLayout swizzled_scale_layout(const size_t padded_dim) {
+  return ScaleLayout{4, 4 * padded_dim, 1};
+}
+
 // The layout of the [rows, scale cols] rowwise or [scale rows, cols] colwise scales of a tensor.
-inline ScaleLayout scale_layout(const SimpleTensor &scales, const bool colwise) {
+inline ScaleLayout scale_layout(const SimpleTensor &scales, const bool colwise,
+                                const size_t swizzle_dim = 0) {
+  if (swizzle_dim != 0) {
+    return swizzled_scale_layout(swizzle_dim);
+  }
   return compact_scale_layout(scales.shape.size() == 2 ? scales.shape[1] : 1, colwise);
 }
 

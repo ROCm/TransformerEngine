@@ -185,6 +185,7 @@ __device__ __forceinline__ float quantize_band_colwise(const band_t<IType> &in, 
 
 // Quantizes chunk (chunk_Y, chunk_X) of a rows x cols tensor and writes its dbias partials to row
 // dbias_row of dbias_workspace. IS_2D scales TILE_2D x TILE_2D tiles instead of rows and columns.
+// Rowwise, it writes the first rowwise_scale_cols scales of each row, which may include padding.
 template <bool IS_DBIAS, bool IS_DACT, bool IS_ACT, typename ParamOP,
           float (*OP)(float, const ParamOP &), typename IType, typename OType, size_t SCALE_DIM_Y,
           size_t SCALE_DIM_X, bool IS_2D>
@@ -192,8 +193,9 @@ __device__ __forceinline__ void quantize_chunk(
     const IType *input_ptr, const IType *act_input_ptr, OType *output_rowwise,
     OType *output_colwise, e8m0_t *scales_rowwise, e8m0_t *scales_colwise,
     float *dbias_workspace, float *amax_ptr, const size_t rows, const size_t cols,
-    const ScaleLayout &rowwise_scales, const ScaleLayout &colwise_scales, const size_t chunk_Y,
-    const size_t chunk_X, const size_t dbias_row) {
+    const ScaleLayout &rowwise_scales, const size_t rowwise_scale_cols,
+    const ScaleLayout &colwise_scales, const size_t chunk_Y, const size_t chunk_X,
+    const size_t dbias_row) {
 #ifdef __GFX12__
   constexpr bool USE_ROWWISE_SCALING = SCALE_DIM_X > 1;
   constexpr bool USE_COLWISE_SCALING = SCALE_DIM_Y > 1;
@@ -292,12 +294,11 @@ __device__ __forceinline__ void quantize_chunk(
 
     if constexpr (USE_ROWWISE_SCALING) {
       const size_t first_scale = chunk_offset_X / SCALE_DIM_X;
-      // Like the 128-wide chunks of the generic kernel, this also fills the scale padding.
       amax = fmaxf(amax, quantize_band_rowwise<IType, OType, SCALE_DIM_X, IS_2D>(
                              in, out_rowwise,
                              scales_rowwise + rowwise_scales.offset(band_offset_Y, 0),
                              rowwise_scales, first_scale, rows - band_offset_Y,
-                             rowwise_scales.m_stride - first_scale, tile_exponents));
+                             rowwise_scale_cols - first_scale, tile_exponents));
       tdm::store_2d(output_rowwise, out_rowwise, rows, cols, cols, band_offset_Y, chunk_offset_X);
     }
     if constexpr (USE_COLWISE_SCALING) {
@@ -349,7 +350,8 @@ __global__ void __launch_bounds__(THREADS_PER_CHUNK)
                               OType *output_colwise, e8m0_t *scales_rowwise,
                               e8m0_t *scales_colwise, const float *noop, float *dbias_workspace,
                               float *amax, const size_t rows, const size_t cols,
-                              const ScaleLayout rowwise_scales, const ScaleLayout colwise_scales) {
+                              const ScaleLayout rowwise_scales, const size_t rowwise_scale_cols,
+                              const ScaleLayout colwise_scales) {
   if constexpr (!IS_DBIAS && !IS_DACT && !IS_ACT) {
     if (noop != nullptr && noop[0] == 1.0f) {
       return;
@@ -358,7 +360,7 @@ __global__ void __launch_bounds__(THREADS_PER_CHUNK)
   quantize_chunk<IS_DBIAS, IS_DACT, IS_ACT, ParamOP, OP, IType, OType, SCALE_DIM_Y, SCALE_DIM_X,
                  IS_2D>(input, act_input, output_rowwise, output_colwise, scales_rowwise,
                         scales_colwise, dbias_workspace, amax, rows, cols, rowwise_scales,
-                        colwise_scales, blockIdx.y, blockIdx.x, blockIdx.y);
+                        rowwise_scale_cols, colwise_scales, blockIdx.y, blockIdx.x, blockIdx.y);
 }
 
 // With a common last dimension, the tensors each have a multiple of CHUNK_DIM_Y rows, so no chunk
@@ -432,7 +434,8 @@ __global__ void __launch_bounds__(THREADS_PER_CHUNK)
                         COLWISE ? scales_colwise + scales_offset_colwise : nullptr,
                         dbias_workspace, amax, rows, cols,
                         compact_scale_layout(DIVUP(cols, SCALE_DIM_X), false),
-                        compact_scale_layout(cols, true), chunk_Y, chunk_X, blockIdx.y);
+                        DIVUP(cols, SCALE_DIM_X), compact_scale_layout(cols, true), chunk_Y,
+                        chunk_X, blockIdx.y);
 }
 
 struct MultiQuantizeArgs {
@@ -476,15 +479,18 @@ __global__ void __launch_bounds__(THREADS_PER_CHUNK)
       static_cast<OType *>(args.output_rowwise[t]), static_cast<OType *>(args.output_colwise[t]),
       static_cast<e8m0_t *>(args.scales_rowwise[t]), static_cast<e8m0_t *>(args.scales_colwise[t]),
       nullptr, args.amax[t], rows, cols, compact_scale_layout(args.scale_stride_rowwise[t], false),
-      compact_scale_layout(args.scale_stride_colwise[t], true), chunk_Y, blockIdx.x, 0);
+      args.scale_stride_rowwise[t], compact_scale_layout(args.scale_stride_colwise[t], true),
+      chunk_Y, blockIdx.x, 0);
 }
 
 }  // namespace tdm_kernel
 
+// Nonzero swizzle dims select GEMM-swizzled scales; the caller fills their padding.
 template <bool IS_DBIAS, bool IS_DACT, bool IS_ACT, typename ParamOP,
           float (*OP)(float, const ParamOP &)>
 bool quantize_tdm(const Tensor &input, const Tensor *act_input, const Tensor *noop, Tensor *output,
                   Tensor *dbias, Tensor *workspace, const bool use_2d_quantization,
+                  const size_t swizzle_dim_rowwise, const size_t swizzle_dim_colwise,
                   hipStream_t stream) {
   using namespace tdm_kernel;
   const bool rowwise = output->has_data();
@@ -505,9 +511,13 @@ bool quantize_tdm(const Tensor &input, const Tensor *act_input, const Tensor *no
   float *const workspace_ptr = IS_DBIAS ? reinterpret_cast<float *>(workspace->data.dptr) : nullptr;
   const dim3 grid(DIVUP(cols, CHUNK_DIM_X), DIVUP(rows, CHUNK_DIM_Y));
   const ScaleLayout rowwise_scales =
-      rowwise ? scale_layout(output->scale_inv, false) : ScaleLayout{};
+      rowwise ? scale_layout(output->scale_inv, false, swizzle_dim_rowwise) : ScaleLayout{};
   const ScaleLayout colwise_scales =
-      colwise ? scale_layout(output->columnwise_scale_inv, true) : ScaleLayout{};
+      colwise ? scale_layout(output->columnwise_scale_inv, true, swizzle_dim_colwise)
+              : ScaleLayout{};
+  // Compact scale padding is written too, as by the 128-wide chunks of the generic kernel.
+  const size_t rowwise_scale_cols =
+      swizzle_dim_rowwise ? DIVUP(cols, size_t{32}) : rowwise_scales.m_stride;
   TRANSFORMER_ENGINE_TYPE_SWITCH_NON_FP8ONLY(
       input.dtype(), IType,
       TRANSFORMER_ENGINE_TYPE_SWITCH_FP8ONLY(
@@ -530,7 +540,7 @@ bool quantize_tdm(const Tensor &input, const Tensor *act_input, const Tensor *no
                           reinterpret_cast<e8m0_t *>(output->columnwise_scale_inv.dptr),
                           reinterpret_cast<const float *>(noop->data.dptr), workspace_ptr,
                           reinterpret_cast<float *>(output->amax.dptr), rows, cols,
-                          rowwise_scales, colwise_scales);)))));  // NOLINT(*)
+                          rowwise_scales, rowwise_scale_cols, colwise_scales);)))));  // NOLINT(*)
   NVTE_CHECK_CUDA(hipGetLastError());
   if constexpr (IS_DBIAS) {
     TRANSFORMER_ENGINE_TYPE_SWITCH_NON_FP8ONLY(
@@ -557,9 +567,10 @@ bool group_quantize_tdm(const GroupedTensor *input, const GroupedTensor *activat
   const bool same_last_dim = output->all_same_last_dim();
   const int64_t *const offsets_ptr = reinterpret_cast<const int64_t *>(output->tensor_offsets.dptr);
   // Varying dimensions are device-side and, as upstream requires, divisible by 128. Upstream also
-  // has no dbias for varying last dimensions.
+  // has no dbias for varying last dimensions. GEMM-swizzled scales take the generic path.
   const size_t tensor_rows = same_shape ? first_logical_dim / num_tensors : first_logical_dim;
-  if ((!output->varying_both_dims() && tensor_rows % CHUNK_DIM_Y != 0) ||
+  if (output->with_gemm_swizzled_scales ||
+      (!output->varying_both_dims() && tensor_rows % CHUNK_DIM_Y != 0) ||
       (!same_last_dim && (IS_DBIAS || offsets_ptr == nullptr)) ||
       !use_tdm(first_logical_dim, last_logical_dim,
                {input->data.dptr, IS_DACT ? activations->data.dptr : nullptr,
