@@ -27,6 +27,7 @@ bool is_ck_backend_supported(
   NVTE_QKV_Layout qkv_layout,
   NVTE_Bias_Type bias_type,
   NVTE_Mask_Type attn_mask_type,
+  NVTE_Softmax_Type softmax_type,
   float dropout,
   size_t num_attn_heads, size_t num_gqa_groups,
   size_t max_seqlen_q, size_t max_seqlen_kv,
@@ -158,10 +159,12 @@ bool is_ck_backend_supported(
     if(cuda::sm_arch() != 95 || is_training || !fp8_hdim_supported ||
        !fp8_window_supported || dropout != 0.f ||
        bias_type != NVTE_Bias_Type::NVTE_NO_BIAS ||
+       softmax_type != NVTE_VANILLA_SOFTMAX ||
        (is_padding && !is_ragged)){
       if(nvte_log_ck_config){
         std::cout<<"AITER FP8 ASM fwd requires gfx950 inference, hd128/hd256, "
-                   "no bias/dropout/sliding-window, and THD for padding masks"<<std::endl;
+                   "no bias/dropout/sliding-window, vanilla softmax and "
+                   "THD for padding masks"<<std::endl;
       }
       return false;
     }
@@ -558,7 +561,6 @@ void fused_attn_ck_fwd_impl(
   // ASM v3 does not support sink; force CK tile path
   bool nvte_ck_uses_fwd_v3 = !has_sink && getenv<int>("NVTE_CK_USES_FWD_V3", 1) &&
                              (cuda::sm_arch() != 125 || !cuda::sm_arch_name().starts_with("gfx1250-strict"));
-  NVTE_CHECK(nvte_ck_uses_fwd_v3 || dtype != DType::kFloat8E4M3, "FP8 attention requires AITER V3 support");
   int nvte_ck_how_v3_bf16_cvt = getenv<int>("NVTE_CK_HOW_V3_BF16_CVT", 1);
   bool nvte_ck_zero_out_pad = getenv<int>("NVTE_CK_ZERO_OUT_PAD", 1);
   NVTE_QKV_Format qkv_format = nvte_get_qkv_format(layout);

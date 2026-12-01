@@ -42,39 +42,21 @@ constexpr int kSinkBufMaxHeads = 256;
 static std::mutex                      s_sink_mutex;
 static std::unordered_map<int, float*> s_sink_bufs;  // device id -> device buffer
 
-// Resolve the device a kernel launched on `stream` will execute on.
-int device_for_stream(hipStream_t stream){
-  hipDevice_t hip_dev = 0;
-  if(stream != nullptr) {
-    if (hipStreamGetDevice(stream, &hip_dev) == hipSuccess){
-      return static_cast<int>(hip_dev);
-    }
-  }
-  // Default/null stream, or query unsupported/failed: use the current device.
+// Returns the sink buffer for the current device. ck_attn_fwd has already verified
+// (check_stream_device) that the launch stream belongs to the current device, so the
+// allocation below lands on the right device.
+const void* get_gfx1250_sink_buf(){
   int dev = 0;
   if(hipGetDevice(&dev) != hipSuccess){
     throw std::runtime_error(
       "ck_fused_attn fwd: hipGetDevice failed while resolving gfx1250 sink buffer device.");
   }
-  return dev;
-}
 
-const void* get_gfx1250_sink_buf(int dev){
   std::lock_guard<std::mutex> lock(s_sink_mutex);
 
   auto it = s_sink_bufs.find(dev);
   if(it != s_sink_bufs.end()){
     return it->second;
-  }
-
-  // Allocate on the intended device regardless of the current device, then
-  // restore the previous current device so we don't perturb the caller.
-  int prev_dev = 0;
-  bool switched = false;
-  if(hipGetDevice(&prev_dev) == hipSuccess && prev_dev != dev){
-    if(hipSetDevice(dev) == hipSuccess){
-      switched = true;
-    }
   }
 
   float* buf = nullptr;
@@ -89,10 +71,6 @@ const void* get_gfx1250_sink_buf(int dev){
     }
   } else {
     buf = nullptr;
-  }
-
-  if(switched){
-    hipSetDevice(prev_dev);
   }
 
   if(buf == nullptr){
@@ -335,6 +313,9 @@ bool ck_attn_fwd_uses_v3(const CKAttnFwdArgs& args){
 
 hipError_t ck_attn_fwd(const CKAttnFwdArgs& args, hipStream_t stream){
 
+  // AITER dispatches on the current device; the stream must belong to it.
+  check_stream_device(stream);
+
   bool has_dropout = (args.is_training && args.dropout_probability > 0.f);
 
   const char* dump_path = std::getenv("NVTE_DUMP_AITER_RT");
@@ -373,9 +354,11 @@ hipError_t ck_attn_fwd(const CKAttnFwdArgs& args, hipStream_t stream){
     }
   }
 #if FA_WITH_SINK
+  // AITER ASM fwd with sink support enabled for gfx1250 only.
+  // Use it if no softmax sink is requested by caller.
   if (args.uses_fwd_v3 && !args.has_sink && args.h <= kSinkBufMaxHeads &&
       d.sm_arch == 125 && d.mha_fwd_with_sink_asm_supported(fmha_args)) {
-    fmha_args.sink_ptr = get_gfx1250_sink_buf(device_for_stream(stream));
+    fmha_args.sink_ptr = get_gfx1250_sink_buf();
   }
 #endif
 

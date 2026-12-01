@@ -21,8 +21,8 @@
 namespace ck_fused_attn {
 
 // Everything ck_fused_attn knows about one device, resolved once: the arch, and one function
-// pointer per QoLA entry point of the arch family's te_<family>_libmha_{fwd,bwd}.so that serves
-// it. Eveything is filled by generated arch_dispatch_fill();
+// pointer per QoLA entry point of the te_<family>_libmha_{fwd,bwd}.so that serves the device.
+// Everything is filled by generated arch_dispatch_fill().
 struct ArchDispatch {
   std::string arch_name;  // gcnArchName up to the first ':' -- e.g. "gfx950", "gfx1250-strict"
   int sm_arch = 0;        // 10*major + minor, as TE's cuda::sm_arch() -- e.g. 95, 125

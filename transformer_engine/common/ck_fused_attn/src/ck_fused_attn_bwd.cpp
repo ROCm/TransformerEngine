@@ -559,6 +559,9 @@ bool ck_attn_bwd_uses_v3(const CkAttnBwdArgs& args){
 
 hipError_t ck_attn_bwd(const CkAttnBwdArgs& args, hipStream_t stream){
 
+  // AITER dispatches on the current device; the stream must belong to it.
+  check_stream_device(stream);
+
   // build_bwd_fmha_args also derives the flags the post-dispatch MQA/GQA and dbias
   // reductions below need, so we unpack them here rather than recomputing.
   BwdFmhaArgs built = build_bwd_fmha_args(args);
@@ -705,4 +708,3 @@ hipError_t ck_attn_bwd(const CkAttnBwdArgs& args, hipStream_t stream){
 
 
 }//namespace ck_fused_attn
-

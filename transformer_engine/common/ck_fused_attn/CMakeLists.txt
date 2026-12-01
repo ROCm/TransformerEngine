@@ -122,7 +122,7 @@ foreach(arch IN LISTS CMAKE_HIP_ARCHITECTURES)
   # through unchanged), but AITER's validate_and_update_archs() rejects such
   # tokens outright, the runtime dispatch key is gcnArchName truncated at ':'
   # (a row keyed "gfx90a:xnack+" could never match), and ':' is the rpath list
-  # separator ($ORIGIN/<family> below). Fail once, here, at configure time.
+  # separator ($ORIGIN below). Fail once, here, at configure time.
   if(arch MATCHES ":")
     message(FATAL_ERROR
             "[AITER-BUILD] CMAKE_HIP_ARCHITECTURES entry '${arch}' carries a "
@@ -149,9 +149,6 @@ foreach(arch IN LISTS CMAKE_HIP_ARCHITECTURES)
   endif()
 endforeach()
 
-list(JOIN CMAKE_HIP_ARCHITECTURES ";" GPU_ARCHS_STR)
-message(STATUS "[AITER-BUILD] Building AITER kernels for ${GPU_ARCHS_STR} via QoLA with CK-JIT=${__USE_CK_JIT}.")
-
 if(NOT "$ENV{NVTE_CK_JIT}" STREQUAL "0")
   set(__USE_CK_JIT TRUE)
 
@@ -169,6 +166,9 @@ if(NOT "$ENV{NVTE_CK_JIT}" STREQUAL "0")
 else()
   set(__USE_CK_JIT FALSE)
 endif()
+
+list(JOIN CMAKE_HIP_ARCHITECTURES ";" GPU_ARCHS_STR)
+message(STATUS "[AITER-BUILD] Building AITER kernels for ${GPU_ARCHS_STR} via QoLA with CK-JIT=${__USE_CK_JIT}.")
 
 set(__QOLA_INCLUDE_DIR) # the first family's exported headers (see below)
 foreach(family IN LISTS __ARCH_FAMILIES)
@@ -227,7 +227,10 @@ foreach(family IN LISTS __ARCH_FAMILIES)
     if(NOT QOLA_BUILD_RESULT EQUAL 0)
       message(FATAL_ERROR "[AITER-BUILD] QoLA build failed for ${family_members_str}.")
     endif()
-    file(COPY te_${family_token}_libmha_fwd.so te_${family_token}_libmha_bwd.so DESTINATION "${AITER_MHA_INSTALL_DIR}")
+    file(COPY "${__family_qola_dir}/lib/te_${family_token}_libmha_fwd.so"
+              "${__family_qola_dir}/lib/te_${family_token}_libmha_bwd.so"
+        DESTINATION "${AITER_MHA_INSTALL_DIR}"
+    )
   endif()
 
   # One QoLA include dir for all families -- the first family's. Every family
