@@ -13,7 +13,7 @@ ci:
   submodules: false
   skip: []
 
-# A vendored copy, kept byte-identical to upstream (transformer_engine/common/kosmos/SHA256SUMS)
+# The vendored KOSMOS sources, kept unmodified
 exclude: ^transformer_engine/common/kosmos/
 
 repos:

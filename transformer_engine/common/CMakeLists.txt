@@ -854,7 +854,7 @@ else() # USE_ROCM
     add_subdirectory(gemm/kittens ${CMAKE_CURRENT_BINARY_DIR}/kittens)
   endif()
 
-  # kosmos/ is a byte-identical copy of KOSMOS (kosmos/UPSTREAM); its CMakeLists.txt builds libkosmos_moe.a with the
+  # kosmos/ holds the vendored KOSMOS sources, kept unmodified; its CMakeLists.txt builds libkosmos_moe.a with the
   # flags KOSMOS is validated with, against KOSMOS's own HipKittens pin (3rdparty/hipkittens_kosmos).
   if(USE_KOSMOS_MOE AND NOT "gfx950" IN_LIST CMAKE_HIP_ARCHITECTURES)
     message(STATUS "KOSMOS MoE disabled (gfx950 not in CMAKE_HIP_ARCHITECTURES)")
