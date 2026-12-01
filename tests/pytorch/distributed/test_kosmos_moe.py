@@ -38,6 +38,7 @@ CHECKS = [
     "forward_without_backward",
     "save_tiers",
     "saved_rows_below",
+    "saved_rows_rounding",
     "mutation_saved_xp",
     "mutation_saved_y",
     "inference_allocates_nothing",

@@ -41,7 +41,7 @@ The two sizing knobs have defaults chosen so that you do not need to touch them 
 | knob | default | what happens when a call does not fit |
 |---|---|---|
 | `capacity_rows` (receive rows per GPU) | 1.5 x the balanced load plus padding: `1.5 T k + 256 E_loc`, rounded up to 256 | the call still runs correctly, in rounds inside the same kernel, slower; `status()` bit 8 |
-| `saved_rows` (rows a training call keeps for its backward) | equal to `capacity_rows` | the call keeps nothing and its backward recomputes (correct, slower); `status()` bit 32 |
+| `saved_rows` (rows a training call keeps for its backward, rounded up to 256) | equal to `capacity_rows` | the call keeps nothing and its backward recomputes (correct, slower); `status()` bit 32 |
 
 So: start with the defaults, check `kosmos.status()` now and then (section 4), and tune only if it reports bits 8 or 32, or if you want to save memory.
 
@@ -80,7 +80,9 @@ It synchronizes with the GPU, so call it every few hundred steps, not every step
 
 ## 5. Tuning `capacity_rows` and `saved_rows`
 
-Both are in units of **received rows on the busiest GPU of the EP group**, each local expert's rows padded up to a multiple of 256 (that is how KOSMOS lays them out). Measure it from your own routing:
+Both are in units of **received rows on the busiest GPU of the EP group**, each local expert's rows padded up to a multiple of 256 (that is how KOSMOS lays them out).
+That count is always a multiple of 256, so both knobs are rounded up to one: `saved_rows=500` behaves like `saved_rows=512`, and a call whose busiest GPU needs exactly `saved_rows` keeps its tier.
+Measure it from your own routing:
 
 ```python
 def busiest_rank_rows(topk_idx, num_experts, ep_group, pad=256):

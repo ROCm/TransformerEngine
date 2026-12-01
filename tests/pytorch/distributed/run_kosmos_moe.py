@@ -487,6 +487,52 @@ def check_saved_rows_below(env, d):
     return ok, {"bitwise_vs_full": eq, "status": st, "saved_bytes": small, "full_bytes": big}
 
 
+def busiest_rank_rows(topk_idx, num_experts, ep_group, pad=256):
+    """Rows the busiest EP rank receives for this call, each local expert padded to `pad`.
+    README.md section 5's helper, statement for statement, so that check_saved_rows_rounding
+    validates it."""
+    ids = topk_idx[topk_idx >= 0].flatten().long()
+    # this rank's tokens per global expert, then all ranks'
+    counts = torch.bincount(ids, minlength=num_experts)
+    torch.distributed.all_reduce(counts, group=ep_group)
+    padded = (counts + pad - 1) // pad * pad
+    # expert e lives on rank e // E_loc
+    per_rank = padded.view(torch.distributed.get_world_size(ep_group), -1).sum(dim=1)
+    return int(per_rank.max())
+
+
+def check_saved_rows_rounding(env, d):
+    """saved_rows is rounded up to a multiple of 256. R: busiest_rank_rows. Expected: saved_rows
+    R - 255 (rounded up to R) keeps everything (no status bit 32) and its saved buffers are those of
+    R rows; R - 256 keeps nothing (bit 32); both bit for bit equal to the full save, no error bit.
+    The two outcomes together pin KOSMOS's own busiest-rank rows to R."""
+    inst = _main_instance(env)
+    x, idx, w, dy = d.tok[11]
+    full = d.solo(11)
+    rows = busiest_rank_rows(idx, env.E, env.group)
+    _status(env)
+    ok = 256 < rows <= inst.capacity_rows
+    details = {"busiest_rank_rows": rows, "capacity_rows": inst.capacity_rows}
+    for name, saved_rows, keep in (("rounded_up", rows - 255, True), ("below", rows - 256, False)):
+        y, leaves = forward(env, x, idx, w, d.w1k, d.w2, saved_rows=saved_rows)
+        nbytes = saved_nbytes(y)
+        res = backward(y, dy, leaves)
+        st = _status(env)
+        eq = bitwise(res, full)
+        kept = not st & kf.STATUS_KEPT_NOTHING
+        ok &= all(eq.values()) and kept == keep and not _errors(st)
+        details[name] = {
+            "saved_rows": saved_rows,
+            "status": st,
+            "saved_bytes": nbytes,
+            "bitwise_vs_full": eq,
+        }
+    want = inst.saved_bytes_per_call(rows)["all"]
+    details["rounded_up"]["saved_bytes_expected"] = want
+    ok &= details["rounded_up"]["saved_bytes"] == want
+    return ok, details
+
+
 def _mutated_backward(env, d, name):
     """Forward (tier all), zero saved buffer `name` behind autograd's back, backward."""
     x, idx, w, dy = d.tok[11]
@@ -1500,6 +1546,7 @@ CHECKS = {
     "forward_without_backward": check_forward_without_backward,
     "save_tiers": check_save_tiers,
     "saved_rows_below": check_saved_rows_below,
+    "saved_rows_rounding": check_saved_rows_rounding,
     "mutation_saved_xp": check_mutation_saved_xp,
     "mutation_saved_y": check_mutation_saved_y,
     "inference_allocates_nothing": check_inference_allocates_nothing,

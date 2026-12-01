@@ -376,7 +376,8 @@ def kosmos_moe(
     saved_rows : int, optional
         Rows ``Xp``, ``G`` and ``A`` are sized for, at most the capacity (default: the capacity). A
         call whose received rows do not fit keeps nothing (status bit 32) and its backward
-        recomputes; it stays correct.
+        recomputes; it stays correct. Rounded up to a multiple of 256, as every expert's received
+        rows are padded to 256 (500 behaves like 512).
     fuse_wgrad_accumulation : bool
         Add the weight gradients into ``w.main_grad`` (Megatron's protocol) instead of returning
         them. With fp32 or bf16 ``main_grad`` on both weights the kernel adds into it directly.
@@ -421,6 +422,9 @@ def kosmos_moe(
         raise ValueError(
             f"saved_rows must be in [1, capacity_rows={inst.capacity_rows}], got {rows}"
         )
+    # KOSMOS pads each expert's rows to 256, so the rows a call needs are a multiple of 256; the
+    # capacity is one too, so the rounded value stays within it
+    rows = -(-rows // _ROW) * _ROW
     x = x.contiguous()
     topk_weights = topk_weights.contiguous()
     topk_idx32 = _int32(topk_idx)
