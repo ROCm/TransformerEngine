@@ -3,10 +3,14 @@
 """A bounded, two-cache home for KOSMOS MoE saved state (proof of concept).
 
 The tiers nest: ``all = xp + (g, a)``. The pool splits a training call's saved state into two
-fixed-size block classes, allocated once:
+fixed-size block classes:
 
 - the **xp cache**: ``xp_blocks`` blocks, each one call's floor at the pool's rows: ``xp``, ``y`` and
-  the route record (what tier ``xp`` keeps). A call always gets one; it is never evicted.
+  the route record (what tier ``xp`` keeps). A call always gets one; it is never evicted. Without
+  ``xp_blocks`` the cache grows: a call that finds every block in use gets a new one, also during
+  CUDA graph capture (the block then belongs to the graphs). Each block is its own allocation, so
+  growing never moves a block a captured graph uses. The count reaches the schedule's peak of live
+  calls in the first step (or in the warm-up and capture of ``make_graphed_callables``) and stays.
 - the **ga cache**: ``ga_blocks`` blocks, each one call's ``g`` and ``a``. A call gets one if one is
   free, else (``evict="lru"``) it takes the least recently acquired one; the evicted call falls back
   to tier ``xp``. With ``evict="none"`` a call that finds the ga cache full keeps ``xp`` itself.
@@ -39,6 +43,7 @@ are gone.
 """
 
 import threading
+import warnings
 from collections import OrderedDict
 from typing import Dict, List, Optional
 
@@ -96,21 +101,25 @@ class _Lease:
 
 
 class SavedStatePool:
-    """A fixed budget for the saved state of the KOSMOS MoE calls of one configuration (one
-    instance), shared by every layer that passes it to :func:`kosmos_moe`.
+    """The saved state of the KOSMOS MoE calls of one configuration (one instance), in two caches
+    shared by every layer that passes it to :func:`kosmos_moe`.
 
     Parameters
     ----------
-    xp_blocks : int
-        Saved states that may be live at once (layers x microbatches in flight on this rank). Each
-        call holds one until autograd frees its saved tensors. A call that finds none free raises
-        (on every rank alike: the count depends on the call order only).
+    xp_blocks : int, optional
+        A fixed xp cache: saved states that may be live at once (layers x microbatches in flight on
+        this GPU). A call that finds every block in use raises (on every rank alike: it depends on
+        the call order only). Default: the cache grows to the schedule's peak of live calls (see the
+        module docstring); nothing to size.
     ga_blocks : int, optional
-        Calls that may hold ``g`` and ``a`` (tier ``all``) at once, at most ``xp_blocks``.
-        Default: as many as ``budget_bytes`` leaves after the xp cache, else ``xp_blocks``.
+        A fixed ga cache: calls that may hold ``g`` and ``a`` (tier ``all``) at once. Default: as
+        many as ``budget_bytes`` allows; without a budget, as many as the xp cache has (every call
+        keeps ``all``).
     budget_bytes : int, optional
-        With ``ga_blocks`` None: the bytes both caches may take together. Raises if the xp cache
-        alone (the floor) does not fit.
+        With ``ga_blocks`` None: the ga cache grows only while both caches together stay within it,
+        and only after the first step (until then every call keeps ``xp``, so the xp cache finds its
+        size first). The xp cache is never limited by it (the floor is always kept); with a fixed
+        ``xp_blocks`` that does not fit, raises.
     rows : int, optional
         Rows every block is sized for (default: the instance's capacity). A call whose busiest rank
         receives more keeps nothing (KOSMOS status bit 32); calls over the capacity run in rounds
@@ -124,35 +133,48 @@ class SavedStatePool:
 
     def __init__(
         self,
-        xp_blocks: int,
+        xp_blocks: Optional[int] = None,
         ga_blocks: Optional[int] = None,
         *,
         budget_bytes: Optional[int] = None,
         rows: Optional[int] = None,
         evict: str = "lru",
     ):
-        if xp_blocks < 1:
+        if xp_blocks is not None and xp_blocks < 1:
             raise ValueError(f"xp_blocks must be >= 1, got {xp_blocks}")
-        if ga_blocks is not None and not 0 <= ga_blocks <= xp_blocks:
+        if ga_blocks is not None and ga_blocks < 0:
+            raise ValueError(f"ga_blocks must be >= 0, got {ga_blocks}")
+        if xp_blocks is not None and ga_blocks is not None and ga_blocks > xp_blocks:
             raise ValueError(f"ga_blocks must be in [0, xp_blocks={xp_blocks}], got {ga_blocks}")
         if evict not in ("lru", "none"):
             raise ValueError(f"evict must be 'lru' or 'none', got {evict!r}")
-        self.xp_blocks = int(xp_blocks)
-        self.ga_blocks = ga_blocks
+        self.fixed_xp = xp_blocks
+        self.fixed_ga = ga_blocks
         self.budget_bytes = budget_bytes
         self.rows = rows
         self.evict = evict
         self.inst = None
+        self._settled = False  # no call has been live at some point since the first one
         self._lock = threading.RLock()
         self._serial = 0
         self.stats: Dict[str, int] = {}
         self.reset_stats()
 
+    @property
+    def xp_blocks(self) -> int:
+        """Blocks in the xp cache now."""
+        return len(self._xp_blk) if self.inst is not None else (self.fixed_xp or 0)
+
+    @property
+    def ga_blocks(self) -> int:
+        """Blocks in the ga cache now."""
+        return len(self._ga_blk) if self.inst is not None else (self.fixed_ga or 0)
+
     # ------------------------------------------------------------------ #
-    # binding: the slabs, allocated once, on the first call
+    # binding: sizes; fixed caches are allocated here, growing ones on demand
     # ------------------------------------------------------------------ #
     def bind(self, inst) -> None:
-        """Sizes and allocates both caches for ``inst`` (eager: the first call with this pool)."""
+        """Sizes the blocks for ``inst`` (eager: the first call with this pool)."""
         if self.inst is not None:
             if self.inst is not inst:
                 raise ValueError(
@@ -162,8 +184,8 @@ class SavedStatePool:
             return
         if torch.cuda.is_current_stream_capturing():
             raise RuntimeError(
-                "KOSMOS MoE: a SavedStatePool allocates its blocks on its first call, which cannot"
-                " be captured in a CUDA graph; make one eager call with the pool before capturing"
+                "KOSMOS MoE: a SavedStatePool is set up on its first call, which cannot be"
+                " captured in a CUDA graph; make one eager call with the pool before capturing"
             )
         rows = inst.capacity_rows if self.rows is None else -(-int(self.rows) // _ROW) * _ROW
         if not 1 <= rows <= inst.capacity_rows:
@@ -173,39 +195,19 @@ class SavedStatePool:
         self._fl_off = {"xp": 0}
         self._fl_off["y"] = _align(nb["xp"])
         self._fl_off["route"] = self._fl_off["y"] + _align(nb["y"])
-        floor = _align(self._fl_off["route"] + nb["route"])
+        self.floor_bytes = _align(self._fl_off["route"] + nb["route"])
         self._ga_off = {"g": 0, "a": _align(nb["g"])}
-        ga = _align(self._ga_off["a"] + nb["a"])
+        self.ga_bytes = _align(self._ga_off["a"] + nb["a"])
         self._nb = nb
-        n = self.xp_blocks
-        m = self.ga_blocks
-        if m is None:
-            if self.budget_bytes is None:
-                m = n
-            else:
-                if n * floor > self.budget_bytes:
-                    raise RuntimeError(
-                        f"KOSMOS MoE: the xp cache alone ({n} x {floor} bytes) exceeds"
-                        f" budget_bytes={self.budget_bytes}: fewer saved states must be live at"
-                        " once (activation checkpointing), or the budget raised"
-                    )
-                m = min(n, (self.budget_bytes - n * floor) // ga)
-        self.ga_blocks = int(m)
-        self.floor_bytes = floor
-        self.ga_bytes = ga
         self.tier_all = inst.tiers["all"]
         self.tier_xp = inst.tiers["xp"]
-        self._xp_slab = torch.empty(n * floor, dtype=torch.uint8, device=inst.device)
-        self._ga_slab = (
-            torch.empty(self.ga_blocks * ga, dtype=torch.uint8, device=inst.device)
-            if self.ga_blocks
-            else None
-        )
-        assert self._xp_slab.data_ptr() % _ALIGN == 0
-        # free lists (eager, and graph-private), the ga blocks held (block -> owner) in acquisition
-        # order for LRU, and per block the event its last eager release recorded
-        self._xp_free: List[int] = list(range(n))[::-1]  # pop() takes block 0 first
-        self._ga_free: List[int] = list(range(self.ga_blocks))[::-1]
+        self._device = inst.device
+        # blocks; free lists (eager, and graph-private); the ga blocks held (block -> owner) in
+        # acquisition order for LRU; per block the event its last eager release recorded
+        self._xp_blk: List[torch.Tensor] = []
+        self._ga_blk: List[torch.Tensor] = []
+        self._xp_free: List[int] = []
+        self._ga_free: List[int] = []
         self._xp_gfree: List[int] = []
         self._ga_gfree: List[int] = []
         self._xp_graph = set()
@@ -215,11 +217,64 @@ class SavedStatePool:
         self._ga_event: Dict[int, torch.cuda.Event] = {}
         self.rows_ = rows
         self.inst = inst
+        m = self.fixed_ga
+        if self.fixed_xp is not None:
+            n = self.fixed_xp
+            if self.budget_bytes is not None and n * self.floor_bytes > self.budget_bytes:
+                raise RuntimeError(
+                    f"KOSMOS MoE: the xp cache alone ({n} x {self.floor_bytes} bytes) exceeds"
+                    f" budget_bytes={self.budget_bytes}: fewer saved states must be live at"
+                    " once (activation checkpointing), or the budget raised"
+                )
+            if m is None:
+                m = n
+                if self.budget_bytes is not None:
+                    m = min(n, (self.budget_bytes - n * self.floor_bytes) // self.ga_bytes)
+                self.fixed_ga = m
+            for _ in range(n):
+                self._xp_free.insert(0, self._new_block(self._xp_blk, self.floor_bytes))
+        if m is not None:
+            for _ in range(m):
+                self._ga_free.insert(0, self._new_block(self._ga_blk, self.ga_bytes))
+
+    def _new_block(self, blocks, nbytes) -> int:
+        """Allocates one block (its own allocation: growing never moves another block). Under
+        capture it comes from the graph's memory pool; the caller marks it as the graphs'."""
+        blocks.append(torch.empty(nbytes, dtype=torch.uint8, device=self._device))
+        return len(blocks) - 1
+
+    def _ga_may_grow(self) -> bool:
+        if self.fixed_ga is not None:
+            return False
+        if self.budget_bytes is None:
+            return len(self._ga_blk) < len(self._xp_blk)
+        if not self._settled:
+            # the first step: the xp cache is still finding its size, and the floor comes first
+            return False
+        total = len(self._xp_blk) * self.floor_bytes + (len(self._ga_blk) + 1) * self.ga_bytes
+        return total <= self.budget_bytes
+
+    def _grown(self, kind: str, capturing: bool, graph_set) -> int:
+        blocks, nbytes = (
+            (self._xp_blk, self.floor_bytes) if kind == "xp" else (self._ga_blk, self.ga_bytes)
+        )
+        b = self._new_block(blocks, nbytes)
+        if capturing:
+            graph_set.add(b)
+        self.stats["grown_" + kind] += 1
+        if kind == "xp" and self._settled:
+            warnings.warn(
+                f"KOSMOS MoE: SavedStatePool xp cache grew to {len(blocks)} blocks: more calls are"
+                " live at once than earlier (the schedule changed, e.g. more microbatches in"
+                " flight)",
+                stacklevel=4,
+            )
+        return b
 
     # ------------------------------------------------------------------ #
     # acquire / release
     # ------------------------------------------------------------------ #
-    def _take(self, free, gfree, graph_set, capturing, events, blk_hint=None) -> Optional[int]:
+    def _take(self, free, gfree, graph_set, capturing, events) -> Optional[int]:
         if capturing:
             if gfree:
                 return gfree.pop()
@@ -248,8 +303,9 @@ class SavedStatePool:
         return None
 
     def _kept_word(self, xp_blk: int) -> torch.Tensor:
-        off = xp_blk * self.floor_bytes + self._fl_off["route"]
-        return self._xp_slab[off : off + 4].view(torch.int32)[_ROUTE_HDR_KEPT : _ROUTE_HDR_KEPT + 1]
+        off = self._fl_off["route"]
+        word = self._xp_blk[xp_blk][off : off + 4].view(torch.int32)
+        return word[_ROUTE_HDR_KEPT : _ROUTE_HDR_KEPT + 1]
 
     def acquire(self, save: str):
         """The saved state of one training call: tier ``all`` with a ga block, else ``xp``."""
@@ -262,16 +318,21 @@ class SavedStatePool:
             xp = self._take(
                 self._xp_free, self._xp_gfree, self._xp_graph, capturing, self._xp_event
             )
+            if xp is None and self.fixed_xp is None:
+                xp = self._grown("xp", capturing, self._xp_graph)
             if xp is None:
                 raise RuntimeError(
-                    f"KOSMOS MoE: SavedStatePool xp cache exhausted: {self.xp_blocks} saved states"
-                    " are live; raise xp_blocks to the layers x microbatches in flight"
+                    f"KOSMOS MoE: SavedStatePool xp cache exhausted: {self.fixed_xp} saved states"
+                    " are live; raise xp_blocks to the layers x microbatches in flight, or leave it"
+                    " unset to let the cache grow"
                 )
             ga = None
             if save == "all":
                 ga = self._take(
                     self._ga_free, self._ga_gfree, self._ga_graph, capturing, self._ga_event
                 )
+                if ga is None and self._ga_may_grow():
+                    ga = self._grown("ga", capturing, self._ga_graph)
                 if ga is None and self.evict == "lru":
                     ga = self._evict_lru(capturing)
             self._serial += 1
@@ -284,16 +345,16 @@ class SavedStatePool:
             self.stats["live"] += 1
             self.stats["peak_live"] = max(self.stats["peak_live"], self.stats["live"])
 
-        def view(slab, base, off, name):
+        def view(block, off, name):
             return torch.as_tensor(
-                _View(slab.data_ptr() + base + off[name], self._nb[name], lease), device=slab.device
+                _View(block.data_ptr() + off[name], self._nb[name], lease), device=block.device
             )
 
-        fb = xp * self.floor_bytes
-        bufs = {n: view(self._xp_slab, fb, self._fl_off, n) for n in ("xp", "y", "route")}
+        fb = self._xp_blk[xp]
+        bufs = {n: view(fb, self._fl_off, n) for n in ("xp", "y", "route")}
         if ga is not None:
-            gb = ga * self.ga_bytes
-            bufs.update({n: view(self._ga_slab, gb, self._ga_off, n) for n in ("g", "a")})
+            gb = self._ga_blk[ga]
+            bufs.update({n: view(gb, self._ga_off, n) for n in ("g", "a")})
             tier = self.tier_all
         else:
             bufs.update(g=None, a=None)
@@ -321,6 +382,7 @@ class SavedStatePool:
                     self._ga_event[lease.ga] = ev
             self.stats["live"] -= 1
             if self.stats["live"] == 0:
+                self._settled = True
                 # Nothing held: back to a canonical order, so the blocks (not only the tiers) a step
                 # gets are a function of the call order alone, the same at every step.
                 for lst in (self._xp_free, self._ga_free, self._xp_gfree, self._ga_gfree):
@@ -335,7 +397,7 @@ class SavedStatePool:
             if len(self._xp_gfree) != len(self._xp_graph):
                 raise RuntimeError("KOSMOS MoE: captured calls still hold pool blocks")
             self._xp_free += self._xp_gfree
-            self._ga_free += [b for b in self._ga_gfree]
+            self._ga_free += self._ga_gfree
             self._xp_gfree, self._ga_gfree = [], []
             self._xp_graph, self._ga_graph = set(), set()
 
@@ -348,6 +410,8 @@ class SavedStatePool:
             "calls_all": 0,
             "calls_xp": 0,
             "evictions": 0,
+            "grown_xp": 0,
+            "grown_ga": 0,
             "live": live,
             "peak_live": live,
         }
@@ -356,13 +420,15 @@ class SavedStatePool:
         """Bytes both caches hold (0 before the first call)."""
         if self.inst is None:
             return 0
-        return self.xp_blocks * self.floor_bytes + self.ga_blocks * self.ga_bytes
+        return len(self._xp_blk) * self.floor_bytes + len(self._ga_blk) * self.ga_bytes
 
     def memory_report(self) -> dict:
         return {
             "rows": getattr(self, "rows_", None),
             "xp_blocks": self.xp_blocks,
             "ga_blocks": self.ga_blocks,
+            "xp_graph_blocks": len(self._xp_graph) if self.inst is not None else 0,
+            "growing": self.fixed_xp is None,
             "floor_bytes": getattr(self, "floor_bytes", None),
             "ga_bytes": getattr(self, "ga_bytes", None),
             "total_bytes": self.total_bytes(),

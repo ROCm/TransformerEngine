@@ -1868,6 +1868,253 @@ def check_pool_graph_split(env, d):
     return ok and not _errors(st), dict(results, status=st)
 
 
+def _auto_steps(env, d, pool, seeds, order, steps=3):
+    """Steps of forwards then backwards with a pool that measures its size: bitwise vs solo every
+    step; the pool's report and the allocator's bytes after each step."""
+    for s in seeds:
+        d.solo(s)
+    _status(env)
+    eqs, reps, mem = [], [], []
+    for _ in range(steps):
+        pool.reset_stats()
+        eqs.append(_pool_calls(env, d, pool, seeds, order))
+        reps.append(pool.memory_report())
+        mem.append(allocated())
+    st = _status(env)
+    bit = all(all(all(e.values()) for e in eq.values()) for eq in eqs)
+    return bit, reps, mem, st
+
+
+def check_pool_auto_size(env, d):
+    """No xp_blocks: the xp cache grows to three blocks in the first step (ga too) and stays; every
+    step bitwise vs solo, no eviction; later steps allocate nothing."""
+    _main_instance(env)
+    pool = kosmos.SavedStatePool()
+    bit, reps, mem, st = _auto_steps(env, d, pool, (11, 12, 13), (13, 12, 11))
+    ok = bit and st == 0 and mem[1] == mem[2] and reps[1]["grown_xp"] == reps[2]["grown_xp"] == 0
+    ok &= pool.xp_blocks == 3 and pool.ga_blocks == 3 and reps[-1]["evictions"] == 0
+    return ok, {"reports": reps, "allocated_after_step": mem, "status": st}
+
+
+def check_pool_auto_inflight(env, d):
+    """No xp_blocks, two microbatches in flight (FIFO backwards): the xp cache grows to 2."""
+    _main_instance(env)
+    pool = kosmos.SavedStatePool()
+    bit, reps, mem, st = _auto_steps(env, d, pool, (11, 12), (11, 12))
+    ok = bit and st == 0 and mem[1] == mem[2] and pool.xp_blocks == 2
+    return ok, {"reports": reps, "allocated_after_step": mem, "status": st}
+
+
+def check_pool_auto_budget(env, d):
+    """No xp_blocks, budget_bytes for three floors and one g/a block: the first step keeps xp
+    only (the xp cache finds its size first); then the ga cache grows to 1, and later steps evict
+    twice per step (LIFO); bitwise vs solo throughout; never above the budget."""
+    _main_instance(env)
+    probe = kosmos.SavedStatePool(1, 0)
+    run_layer(env, *d.tok[11][:3], d.w1k, d.w2, d.tok[11][3], pool=probe)
+    budget = 3 * probe.floor_bytes + probe.ga_bytes
+    del probe
+    pool = kosmos.SavedStatePool(budget_bytes=budget)
+    bit, reps, mem, st = _auto_steps(env, d, pool, (11, 12, 13), (13, 12, 11))
+    ok = bit and st == 0 and mem[1] == mem[2]
+    ok &= reps[0]["calls_all"] == 0 and pool.xp_blocks == 3 and pool.ga_blocks == 1
+    ok &= reps[1]["evictions"] == 2 and pool.total_bytes() <= budget
+    return ok, {"budget": budget, "reports": reps, "allocated_after_step": mem, "status": st}
+
+
+def check_pool_graph_grow_in_capture(env, d):
+    """No xp_blocks, one eager call (the cache has 1 xp block), then a graph capturing two
+    microbatches in flight: the capture needs a second block and grows it inside the capture (it
+    belongs to the graph). Expected: replays bitwise vs the same calls run eagerly without a pool;
+    an eager call afterwards gets a block of its own (the cache grows again) and the replays after
+    it are still bitwise."""
+    toks = [d.tok[11], d.tok[12]]
+    w1p, w2p, _ = _graph_params(env, d)
+    eager = _eager(env, toks, [0, 1], w1p, w2p)
+    solo13 = _eager(env, [d.tok[13]], [0], w1p, w2p)[0]
+    pool = _pool(env, None, None)
+    _eager(env, [d.tok[13]], [0], w1p, w2p, pool=pool)  # one eager call: 1 xp block
+    before = pool.memory_report()
+    mbs = [_Microbatch(*t) for t in toks]
+    torch.cuda.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        static = _layer_calls(env, mbs, [0, 1], w1p, w2p, pool=pool)
+    torch.cuda.synchronize()
+    after_capture = pool.memory_report()
+    replays = []
+    for _ in range(GRAPH_REPLAYS):
+        _replay(graph)
+        replays.append([_same(static[i], eager[i]) for i in range(2)])
+    mid = _eager(env, [d.tok[13]], [0], w1p, w2p, pool=pool)[0]
+    after_eager = pool.memory_report()
+    for _ in range(GRAPH_REPLAYS):
+        _replay(graph)
+        replays.append([_same(static[i], eager[i]) for i in range(2)])
+    st = _status(env)
+    ok = all(_all_same(r) for r in replays) and all(_same(mid, solo13).values()) and st == 0
+    ok &= before["xp_blocks"] == 1 and after_capture["xp_blocks"] == 2
+    ok &= after_capture["xp_graph_blocks"] == 2 and after_eager["xp_blocks"] == 3
+    del graph, static, mbs
+    return ok, {
+        "pool_before": before,
+        "pool_after_capture": after_capture,
+        "pool_after_eager": after_eager,
+        "replays": replays,
+        "status": st,
+    }
+
+
+class _KosmosLayer(torch.nn.Module):
+    """One MoE layer as a module for make_graphed_callables: forward(x, topk_weights, topk_idx)."""
+
+    def __init__(self, env, w1, w2, pool):
+        super().__init__()
+        self.group = env.group
+        self.pool = pool
+        self.w1 = torch.nn.Parameter(w1.clone())
+        self.w2 = torch.nn.Parameter(w2.clone())
+
+    def forward(self, x, w, idx):
+        kw = {} if self.pool is None else {"pool": self.pool}
+        return kosmos.kosmos_moe(self.group, x, idx, w, self.w1, self.w2, **kw)
+
+
+# 1F1B on the first of two pipeline stages, three microbatches: forward 1, forward 2, backward 1,
+# forward 3, backward 2, backward 3 (Megatron's _order: chunk ids, negative for a backward)
+_ORDER_1F1B = [1, 1, -1, 1, -1, -1]
+_MB_SEEDS = ((11, 12), (12, 13), (13, 11))  # per microbatch, the routing of layer 1 and layer 2
+
+
+def _schedule_step(env, d, layers, order, params):
+    """One step of two chained MoE layers over three microbatches in ``order`` (``layers[mb][l]``
+    callables); per microbatch y and the input gradients. ``params``' gradients are reset first and
+    hold the step's accumulated gradients after."""
+    for p in params:
+        p.grad = None
+    pending, out = {}, {}
+    fwd = bwd = 0
+    for c in order:
+        if c > 0:
+            mb = fwd
+            fwd += 1
+            x = d.tok[_MB_SEEDS[mb][0]][0].detach().clone().requires_grad_(True)
+            ws = [d.tok[s][2].detach().clone().requires_grad_(True) for s in _MB_SEEDS[mb]]
+            h = x
+            for l, layer in enumerate(layers[mb]):
+                h = layer(h, ws[l], d.tok[_MB_SEEDS[mb][l]][1])
+            pending[mb] = (h, x, ws)
+        else:
+            mb = bwd
+            bwd += 1
+            h, x, ws = pending.pop(mb)
+            h.backward(d.tok[_MB_SEEDS[mb][0]][3])
+            out[f"mb{mb}.y"] = h.detach().clone()
+            out[f"mb{mb}.dx"] = x.grad.clone()
+            for l, w in enumerate(ws):
+                out[f"mb{mb}.dtw{l}"] = w.grad.clone()
+    torch.cuda.synchronize()
+    return out
+
+
+def check_pool_te_graphed_1f1b(env, d):
+    """TE's make_graphed_callables with Megatron's 1F1B _order (two layers sharing one pool, three
+    microbatches, up to two in flight), the pool left to grow: its warm-up follows the order, so the
+    xp cache grows to the peak (2 layers x 2 microbatches = 4) and the capture takes those blocks.
+    Expected, for three steps: every microbatch's y, dx and dtopk_w and the parameters' gradients
+    bitwise equal to the same schedule run eagerly without a pool; the pool does not grow and the
+    allocator's bytes do not change across steps. Twice: with a ga block per call, and with two ga
+    blocks and evict="none" (decisions baked into the graphs)."""
+    from transformer_engine.pytorch import make_graphed_callables
+
+    w1b = (d.w1k.float() * 0.9).bfloat16()
+    w2b = (d.w2.float() * 1.1).bfloat16()
+    weights = ((d.w1k, d.w2), (w1b, w2b))
+    ref_layers = [_KosmosLayer(env, w1, w2, None) for w1, w2 in weights]
+    ref_params = [p for m in ref_layers for p in m.parameters()]
+    ref = [_schedule_step(env, d, [ref_layers] * 3, _ORDER_1F1B, ref_params) for _ in range(2)]
+    ref_grads = None
+    results = {}
+    ok = all(torch.equal(ref[0][k], ref[1][k]) for k in ref[0])
+    for label, pool_kw in (
+        ("ga_per_call", {}),
+        ("ga2_evict_none", {"ga_blocks": 2, "evict": "none"}),
+    ):
+        _main_instance(env)
+        pool = kosmos.SavedStatePool(**pool_kw)
+        layers = [_KosmosLayer(env, w1, w2, pool) for w1, w2 in weights]
+        sample_args = []
+        for mb in range(3):
+            for l in range(2):
+                x, idx, w, _ = d.tok[_MB_SEEDS[mb][l]]
+                sample_args.append(
+                    (
+                        x.detach().clone().requires_grad_(True),
+                        w.detach().clone().requires_grad_(True),
+                        idx.clone(),
+                    )
+                )
+        graphed = make_graphed_callables(
+            tuple(layers), tuple(sample_args), num_warmup_iters=2, _order=_ORDER_1F1B
+        )
+        per_mb = [[graphed[mb * 2 + l] for l in range(2)] for mb in range(3)]
+        after_capture = pool.memory_report()
+        pool.reset_stats()
+        steps, mem = [], []
+        for _ in range(3):
+            got = _schedule_step(
+                env, d, per_mb, _ORDER_1F1B, [p for m in layers for p in m.parameters()]
+            )
+            eq = {k: bool(torch.equal(got[k], ref[0][k])) for k in ref[0]}
+            grads = {}
+            for i, (lg, lr) in enumerate(zip(layers, ref_layers)):
+                grads[f"layer{i}.dw1"] = bool(
+                    torch.equal(lg.w1.grad, _ref_grad(env, d, ref_layers, i, "w1"))
+                )
+                grads[f"layer{i}.dw2"] = bool(
+                    torch.equal(lg.w2.grad, _ref_grad(env, d, ref_layers, i, "w2"))
+                )
+            steps.append(
+                {
+                    "outputs": all(eq.values()),
+                    "param_grads": grads,
+                    "mismatch": [k for k, v in eq.items() if not v],
+                }
+            )
+            mem.append(allocated())
+        rep = pool.memory_report()
+        st = _status(env)
+        good = all(s["outputs"] and all(s["param_grads"].values()) for s in steps)
+        good &= after_capture["xp_blocks"] == 4 and rep["grown_xp"] == 0 and rep["grown_ga"] == 0
+        good &= len(set(mem)) == 1 and st == 0
+        if label == "ga2_evict_none":
+            good &= after_capture["ga_blocks"] == 2
+        ok &= good
+        results[label] = {
+            "pool_after_capture": after_capture,
+            "pool_after_steps": rep,
+            "steps": steps,
+            "allocated_after_step": mem,
+            "status": st,
+        }
+        del graphed, per_mb, layers, sample_args
+    return ok, results
+
+
+_REF_GRADS = {}
+
+
+def _ref_grad(env, d, ref_layers, i, name):
+    """Parameter gradient of layer i after one eager schedule step (no pool), computed once."""
+    if not _REF_GRADS:
+        params = [p for m in ref_layers for p in m.parameters()]
+        _schedule_step(env, d, [ref_layers] * 3, _ORDER_1F1B, params)
+        for j, m in enumerate(ref_layers):
+            _REF_GRADS[(j, "w1")] = m.w1.grad.clone()
+            _REF_GRADS[(j, "w2")] = m.w2.grad.clone()
+    return _REF_GRADS[(i, name)]
+
+
 POOL_CHECKS = {
     "pool_all_fits": check_pool_all_fits,
     "pool_evict_lifo": check_pool_evict_lifo,
@@ -1882,6 +2129,11 @@ POOL_CHECKS = {
     "pool_saved_tensor_hooks": check_pool_saved_tensor_hooks,
     "pool_graph_two_microbatches": check_pool_graph_two_microbatches,
     "pool_graph_split": check_pool_graph_split,
+    "pool_auto_size": check_pool_auto_size,
+    "pool_auto_inflight": check_pool_auto_inflight,
+    "pool_auto_budget": check_pool_auto_budget,
+    "pool_graph_grow_in_capture": check_pool_graph_grow_in_capture,
+    "pool_te_graphed_1f1b": check_pool_te_graphed_1f1b,
 }
 
 

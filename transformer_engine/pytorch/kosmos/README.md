@@ -125,19 +125,19 @@ Measured per GPU at H = I = 4096, 256 experts, top-8, 8192 tokens per GPU (MI355
 
 "In flight" means forwards whose backward has not run yet, over all MoE layers of that configuration (with pipeline parallelism: layers per stage x microbatches in flight). That memory is ordinary PyTorch memory, freed when each backward finishes.
 
-### A fixed budget: `SavedStatePool` (proof of concept)
+### A bounded alternative: `SavedStatePool` (proof of concept)
 
-Per-call saved state grows with the calls in flight and can run out of memory. A `SavedStatePool` bounds it instead, with two caches allocated once on the first call:
+A `SavedStatePool` keeps the saved state of every MoE layer of one configuration in two caches of fixed-size blocks. Pass the same pool to every layer with that configuration:
 
-- the **xp cache**: `xp_blocks` blocks, each one call's floor (`xp`, `y` and the route record). Every call gets one and keeps it until its backward.
-- the **ga cache**: `ga_blocks` blocks, each one call's `g` and `a`. A call gets one if it can and keeps `all`; otherwise it keeps `xp`, and its backward recomputes GEMM1 locally (bit-for-bit the same results). A call never drops to `none` because of memory.
+- the **xp cache**: one block per forward whose backward has not run yet, each holding that call's floor (`xp`, `y` and the route record). A call always gets one. By default the cache grows when every block is in use, so it reaches the schedule's peak of forwards waiting at once (layers x microbatches in flight) during the first step, or during the warm-up and capture of `make_graphed_callables`, and then stays there. Pass `xp_blocks=N` for a fixed size instead (a call that finds it full then raises).
+- the **ga cache**: blocks holding a call's `g` and `a`. A call that gets one keeps `all`; otherwise it keeps `xp`, and its backward recomputes GEMM1 locally (bit-for-bit the same results). By default it has as many blocks as the xp cache (every call keeps `all`); `ga_blocks=M` or `budget_bytes=` makes it smaller. A call never drops to `none` because of memory.
 
 ```python
-pool = kosmos.SavedStatePool(xp_blocks=layers * microbatches_in_flight, ga_blocks=M)  # or budget_bytes=...
+pool = kosmos.SavedStatePool()                       # or ga_blocks=M, budget_bytes=..., evict="none"
 y = kosmos.kosmos_moe(ep_group, x, topk_idx, topk_weights, w1, w2, pool=pool)  # every layer of this shape
 ```
 
-Total saved-state memory is `xp_blocks * floor_bytes + ga_blocks * ga_bytes` (`pool.memory_report()`), whatever the routing or the forward/backward order. Which calls keep `all` depends only on the call order and the block counts, so it is identical on every EP rank and at every step. `evict="lru"` gives a newcomer the least recently acquired `g`/`a` block, so the latest calls keep `all`; this suits backwards that run last-in first-out, as layers do. `evict="none"` makes a newcomer keep `xp`, so the earliest calls keep `all`; this suits backwards that run first-in first-out, as 1F1B microbatches do. The pool's blocks go back to it when autograd frees the saved tensors, so pipelining, checkpointing, offload and dropped forwards work as without a pool. Blocks used inside a CUDA graph capture stay reserved for the captured graphs. Calls that run in rounds (over capacity) still keep nothing, as without a pool.
+After the first step the pool allocates nothing; it grows again only if a later step has more forwards waiting at once (it then warns). Each block is its own allocation, so growing never moves a block a captured CUDA graph uses; a capture that needs a block takes or allocates one that then belongs to the graphs, and replays write exactly where the capture did. Which calls keep `all` depends only on the call order and the block counts, so it is identical on every EP rank and at every step. When the ga cache is full, `evict="lru"` (default) takes the block of the call that got its block longest ago: right when backwards run newest first (no pipelining). `evict="none"` makes the new call keep `xp`: right for 1F1B, where a stage's backwards run oldest microbatch first. The pool's blocks go back to it when autograd frees the saved tensors, so pipelining, checkpointing, offload and dropped forwards work as without a pool. Calls that run in rounds (over capacity) still keep nothing, as without a pool. `pool.memory_report()` gives the block counts and bytes.
 
 ## 7. Other settings
 

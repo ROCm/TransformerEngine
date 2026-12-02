@@ -91,6 +91,20 @@ def simulate(ops, L, M, evict, steps=3):
                     del sv
         per_step.append((assign, tiers))
         # the forward "kernel": headers written at acquire time below
+    # the default: the xp cache grows; two steps, it must reach the peak and then stay there
+    auto = SavedStatePool(None, M, evict=evict)
+    auto.bind(FakeInst())
+    sizes = []
+    for _ in range(2):
+        held = {}
+        for op, c, mb in ops:
+            for l in range(L) if op == "F" else reversed(range(L)):
+                if op == "F":
+                    held[(c, l, mb)] = auto.acquire("all")
+                else:
+                    del held[(c, l, mb)]
+        sizes.append(auto.xp_blocks)
+    auto_ok = sizes == [peak, peak]
     blocks = all(per_step[i][0] == per_step[0][0] for i in range(1, steps))
     tiers = all(per_step[i][1] == per_step[0][1] for i in range(1, steps))
     return {
@@ -98,6 +112,7 @@ def simulate(ops, L, M, evict, steps=3):
         "share_all": round(kept_all / total / 1, 3),
         "same_blocks_every_step": blocks,
         "same_tiers_every_step": tiers,
+        "grown_xp_blocks_is_peak": auto_ok,
     }
 
 

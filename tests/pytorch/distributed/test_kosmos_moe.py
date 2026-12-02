@@ -77,6 +77,11 @@ POOL_CHECKS = [
     "pool_saved_tensor_hooks",
     "pool_graph_two_microbatches",
     "pool_graph_split",
+    "pool_auto_size",
+    "pool_auto_inflight",
+    "pool_auto_budget",
+    "pool_graph_grow_in_capture",
+    "pool_te_graphed_1f1b",
 ]
 
 
