@@ -106,6 +106,31 @@ std::ostream* get_ck_log_stream() {
   return log_stream;
 }
 
+void check_stream_device(hipStream_t stream){
+  // The default (null) stream always runs on the current device.
+  if(stream == nullptr){
+    return;
+  }
+  hipDevice_t hip_dev = 0;
+  // If the stream's device cannot be queried, assume it is the current device.
+  if(hipStreamGetDevice(stream, &hip_dev) != hipSuccess){
+    return;
+  }
+  const int stream_dev = static_cast<int>(hip_dev);
+
+  int current_dev = 0;
+  if(hipGetDevice(&current_dev) != hipSuccess){
+    throw std::runtime_error("ck_fused_attn: hipGetDevice failed while checking the stream device.");
+  }
+  if(stream_dev != current_dev){
+    throw std::runtime_error(
+      "ck_fused_attn: stream belongs to device " + std::to_string(stream_dev) +
+      " but the current device is " + std::to_string(current_dev) +
+      "; AITER dispatches on the current device, so call hipSetDevice(" +
+      std::to_string(stream_dev) + ") before launching on this stream.");
+  }
+}
+
 // Return AITER's data_type kernel-selection tag. The tag may encode a
 // combination of input and output types rather than the input dtype alone.
 std::string get_data_type_str(DType dtype){

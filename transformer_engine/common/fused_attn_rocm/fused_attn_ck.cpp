@@ -27,6 +27,7 @@ bool is_ck_backend_supported(
   NVTE_QKV_Layout qkv_layout,
   NVTE_Bias_Type bias_type,
   NVTE_Mask_Type attn_mask_type,
+  NVTE_Softmax_Type softmax_type,
   float dropout,
   size_t num_attn_heads, size_t num_gqa_groups,
   size_t max_seqlen_q, size_t max_seqlen_kv,
@@ -158,10 +159,12 @@ bool is_ck_backend_supported(
     if(cuda::sm_arch() != 95 || is_training || !fp8_hdim_supported ||
        !fp8_window_supported || dropout != 0.f ||
        bias_type != NVTE_Bias_Type::NVTE_NO_BIAS ||
+       softmax_type != NVTE_VANILLA_SOFTMAX ||
        (is_padding && !is_ragged)){
       if(nvte_log_ck_config){
         std::cout<<"AITER FP8 ASM fwd requires gfx950 inference, hd128/hd256, "
-                   "no bias/dropout/sliding-window, and THD for padding masks"<<std::endl;
+                   "no bias/dropout/sliding-window, vanilla softmax and "
+                   "THD for padding masks"<<std::endl;
       }
       return false;
     }
