@@ -859,6 +859,8 @@ else() # USE_ROCM
   list(APPEND transformer_engine_LINKER_LIBS hiprtc)
   find_package(hipblaslt)
   list(APPEND transformer_engine_LINKER_LIBS roc::hipblaslt)
+  find_package(hipcub)
+  list(APPEND transformer_engine_LINKER_LIBS hip::hipcub)
   if(USE_FUSED_ATTN_AOTRITON)
     target_compile_definitions(transformer_engine PUBLIC USE_FUSED_ATTN_AOTRITON)
     list(APPEND transformer_engine_LINKER_LIBS aotriton)

@@ -165,7 +165,7 @@ py() {
 }
 
 run_test_config() {
-    MXFP8="OperatorTest_FusedCastMXFP8*:OperatorTest_CastMXFP8_2DQuantization*:OperatorTest/DequantizeMXFP8*"
+    MXFP8="OperatorTest_FusedCastMXFP8*:OperatorTest_CastMXFP8_2DQuantization*:OperatorTest/*DequantizeMXFP8*"
     MXFP8="$MXFP8:OperatorTest/CastMXFP8_GatedActTestSuite.*:OperatorTest/MultiQuantizeMXFP8TestSuite.*"
     MXFP8="$MXFP8:OperatorTest/MxNormTestSuite.*:OperatorTest/MxSwizzleTestSuite.*"
     FP8="OperatorTest/CTTestSuite.*:OperatorTest/CastTestSuite.*:OperatorTest/CTDBias*:OperatorTest/CastDBias*"
