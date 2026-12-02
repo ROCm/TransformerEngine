@@ -150,9 +150,12 @@ def main():
                 "pool_M=0": 0,
                 "pool_M=1": 1,
                 "pool_none_M=L/2": L // 2,
+                "pool_auto": L,
             }[name]
             evict = "none" if "_none_" in name else "lru"
             pools[name] = kosmos.SavedStatePool(L, m, evict=evict)
+            if name == "pool_auto":
+                pools[name] = kosmos.SavedStatePool()  # the default: the xp cache sizes itself
             kw = dict(cap_kw, pool=pools[name])
         try:
             r = run_config(a, group, x0, routes, layers, dy, kw, a.iters, a.warm)
