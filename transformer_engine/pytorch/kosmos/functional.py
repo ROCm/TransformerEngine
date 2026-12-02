@@ -9,8 +9,9 @@ import torch.distributed as dist
 
 from . import _ext
 from ._instance import EP_SIZE, KosmosInstance, SavedState, resolve_allocator
+from ._pool import SavedStatePool
 
-__all__ = ["kosmos_moe", "status", "memory_report", "destroy", "is_available"]
+__all__ = ["kosmos_moe", "status", "memory_report", "destroy", "is_available", "SavedStatePool"]
 
 _TOPK_SUPPORTED = (1, 2, 4, 6, 8, 10)
 _MAX_LOCAL_EXPERTS = 64
@@ -265,10 +266,14 @@ class _KosmosMoeFn(torch.autograd.Function):
     """One KOSMOS forward launch and one backward launch; the saved state is autograd's."""
 
     @staticmethod
-    def forward(ctx, x, topk_weights, w1, w2, topk_idx32, inst, save, saved_rows, fuse_acc):
+    def forward(
+        ctx, x, topk_weights, w1, w2, topk_idx32, inst, save, saved_rows, fuse_acc, pool=None
+    ):
         # pylint: disable=missing-function-docstring
         y = torch.empty_like(x)
-        saved = inst.empty_saved(save, saved_rows)
+        # With a pool, the buffers are views of its blocks whose storage holds the lease: freed by
+        # autograd like any saved tensor, the blocks go back to the pool.
+        saved = pool.acquire(save) if pool is not None else inst.empty_saved(save, saved_rows)
         inst.forward(x, w1, w2, topk_idx32, topk_weights, y, saved)
         ctx.inst = inst
         ctx.tier = saved.tier
@@ -328,6 +333,7 @@ class _KosmosMoeFn(torch.autograd.Function):
             None,
             None,
             None,
+            None,
         )
 
 
@@ -344,6 +350,7 @@ def kosmos_moe(
     fuse_wgrad_accumulation: bool = False,
     capacity_rows: Optional[int] = None,
     wgcap: int = 256,
+    pool: Optional[SavedStatePool] = None,
 ) -> torch.Tensor:
     """An expert-parallel MoE layer (routed experts, SwiGLU, bf16) as one KOSMOS kernel per pass.
 
@@ -386,6 +393,11 @@ def kosmos_moe(
         to 256). A routing that needs more runs correctly, in rounds, and slower (status bit 8).
     wgcap : int
         Workgroups per KOSMOS launch, in [9, 256]; fewer leave CUs to other kernels.
+    pool : SavedStatePool, optional
+        A bounded home for the saved state, shared by the layers of this configuration: every call
+        keeps at least ``xp`` in a block of the pool's xp cache, and ``all`` when the pool's ga
+        cache has a block for it (see :class:`SavedStatePool`). ``save`` is then ``"all"`` or
+        ``"xp"`` and ``saved_rows`` is the pool's. None: the saved state is allocated per call.
 
     Returns
     -------
@@ -417,6 +429,10 @@ def kosmos_moe(
         capacity_rows=capacity_rows,
         wgcap=wgcap,
     )
+    if pool is not None:
+        if save == "none" or saved_rows is not None:
+            raise ValueError("with a pool, save must be 'all' or 'xp' and saved_rows None")
+        pool.bind(inst)
     rows = inst.capacity_rows if saved_rows is None else int(saved_rows)
     if not 1 <= rows <= inst.capacity_rows:
         raise ValueError(
@@ -431,7 +447,7 @@ def kosmos_moe(
     training = torch.is_grad_enabled() and any(t.requires_grad for t in (x, topk_weights, w1, w2))
     if training:
         return _KosmosMoeFn.apply(
-            x, topk_weights, w1, w2, topk_idx32, inst, save, rows, fuse_wgrad_accumulation
+            x, topk_weights, w1, w2, topk_idx32, inst, save, rows, fuse_wgrad_accumulation, pool
         )
     # No backward will follow: nothing is kept.
     y = torch.empty_like(x)

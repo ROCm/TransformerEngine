@@ -125,6 +125,20 @@ Measured per GPU at H = I = 4096, 256 experts, top-8, 8192 tokens per GPU (MI355
 
 "In flight" means forwards whose backward has not run yet, over all MoE layers of that configuration (with pipeline parallelism: layers per stage x microbatches in flight). That memory is ordinary PyTorch memory, freed when each backward finishes.
 
+### A fixed budget: `SavedStatePool` (proof of concept)
+
+Per-call saved state grows with the calls in flight and can run out of memory. A `SavedStatePool` bounds it instead, with two caches allocated once on the first call:
+
+- the **xp cache**: `xp_blocks` blocks, each one call's floor (`xp`, `y` and the route record). Every call gets one and keeps it until its backward.
+- the **ga cache**: `ga_blocks` blocks, each one call's `g` and `a`. A call gets one if it can and keeps `all`; otherwise it keeps `xp`, and its backward recomputes GEMM1 locally (bit-for-bit the same results). A call never drops to `none` because of memory.
+
+```python
+pool = kosmos.SavedStatePool(xp_blocks=layers * microbatches_in_flight, ga_blocks=M)  # or budget_bytes=...
+y = kosmos.kosmos_moe(ep_group, x, topk_idx, topk_weights, w1, w2, pool=pool)  # every layer of this shape
+```
+
+Total saved-state memory is `xp_blocks * floor_bytes + ga_blocks * ga_bytes` (`pool.memory_report()`), whatever the routing or the forward/backward order. Which calls keep `all` depends only on the call order and the block counts, so it is identical on every EP rank and at every step. `evict="lru"` gives a newcomer the least recently acquired `g`/`a` block, so the latest calls keep `all`; this suits backwards that run last-in first-out, as layers do. `evict="none"` makes a newcomer keep `xp`, so the earliest calls keep `all`; this suits backwards that run first-in first-out, as 1F1B microbatches do. The pool's blocks go back to it when autograd frees the saved tensors, so pipelining, checkpointing, offload and dropped forwards work as without a pool. Blocks used inside a CUDA graph capture stay reserved for the captured graphs. Calls that run in rounds (over capacity) still keep nothing, as without a pool.
+
 ## 7. Other settings
 
 - `wgcap` (default 256): workgroups per KOSMOS kernel; a lower value leaves CUs for kernels on other streams (e.g. pipeline or data-parallel collectives running at the same time, which is supported).

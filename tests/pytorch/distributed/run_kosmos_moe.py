@@ -1533,6 +1533,358 @@ def check_graph_first_call_in_capture(env, d):
     }
 
 
+# --------------------------------------------------------------------------- #
+# SavedStatePool: the two-cache (xp floor + best-effort g/a) bounded saved state
+# --------------------------------------------------------------------------- #
+def _pool(env, xp_blocks, ga_blocks, evict="lru"):
+    _main_instance(env)
+    return kosmos.SavedStatePool(xp_blocks, ga_blocks, evict=evict)
+
+
+def _pool_calls(env, d, pool, seeds, order):
+    """Forwards of `seeds` with `pool`, then backwards in `order`; per seed bitwise vs solo."""
+    pending = {}
+    for s in seeds:
+        x, idx, w, _ = d.tok[s]
+        pending[s] = forward(env, x, idx, w, d.w1k, d.w2, pool=pool)
+    eq = {}
+    for s in order:
+        y, leaves = pending.pop(s)
+        eq[s] = bitwise(backward(y, d.tok[s][3], leaves), d.solo(s))
+    return eq
+
+
+def _pool_case(env, d, xp_blocks, ga_blocks, evict, seeds, order, want_evictions, steps=2):
+    """Every step: every call bit for bit equal to its solo run (tier all), status 0, the pool's
+    eviction count as expected, nothing live after the step and the allocator's bytes unchanged
+    across steps (the pool is the only saved-state memory)."""
+    for s in seeds:
+        d.solo(s)
+    pool = _pool(env, xp_blocks, ga_blocks, evict)
+    _status(env)
+    ok = True
+    details = {}
+    mem = []
+    for step in range(steps):
+        pool.reset_stats()
+        eq = _pool_calls(env, d, pool, seeds, order)
+        st = _status(env)
+        rep = pool.memory_report()
+        ok &= all(all(e.values()) for e in eq.values()) and st == 0
+        ok &= rep["evictions"] == want_evictions and rep["live"] == 0
+        details[f"step{step + 1}"] = {"bitwise_vs_solo": eq, "status": st, "pool": rep}
+        mem.append(allocated())
+    ok &= len(set(mem)) == 1
+    details["allocated_after_step"] = mem
+    return ok, details
+
+
+def check_pool_all_fits(env, d):
+    """Three layers, xp_blocks = ga_blocks = 3: every call keeps all, no eviction."""
+    return _pool_case(env, d, 3, 3, "lru", (11, 12, 13), (13, 12, 11), 0)
+
+
+def check_pool_evict_lifo(env, d):
+    """Three layers, one ga block, LRU: layers 11 and 12 are evicted to xp (the clamp of their
+    route header), layer 13 keeps all; backwards last-in first-out. Bitwise equal to solo."""
+    return _pool_case(env, d, 3, 1, "lru", (11, 12, 13), (13, 12, 11), 2)
+
+
+def check_pool_evict_fifo(env, d):
+    """Two microbatches in flight, one ga block, both orders and both policies."""
+    ok = True
+    details = {}
+    for evict, want in (("lru", 1), ("none", 0)):
+        for label, order in (("fifo", (11, 12)), ("lifo", (12, 11))):
+            o, det = _pool_case(env, d, 2, 1, evict, (11, 12), order, want)
+            ok &= o
+            details[f"{evict}_{label}"] = det
+    return ok, details
+
+
+def check_pool_ga_zero(env, d):
+    """ga_blocks 0: every call keeps xp only (the floor), bitwise equal to all."""
+    return _pool_case(env, d, 3, 0, "lru", (11, 12, 13), (11, 13, 12), 0)
+
+
+def check_pool_mutation_no_clamp(env, d):
+    """The eviction clamp disabled: layer 11's G and A are overwritten by layer 12 while its route
+    header still says all. Expected: layer 11's gradients differ from solo (the check can fail),
+    layer 12's do not."""
+    for s in (11, 12):
+        d.solo(s)
+    pool = _pool(env, 2, 1, "lru")
+    pool._kept_word = lambda xp_blk: torch.zeros(1, dtype=torch.int32, device=env.dev)
+    eq = _pool_calls(env, d, pool, (11, 12), (12, 11))
+    _status(env)
+    ok = all(eq[12].values()) and not eq[11]["dw1"] and not all(eq[11].values())
+    return ok, {"bitwise_vs_solo": eq}
+
+
+def check_pool_exhausted(env, d):
+    """xp_blocks 1: a second forward while the first is live raises on every rank; after the first
+    backward the pool serves again. Bitwise equal to solo."""
+    pool = _pool(env, 1, 1)
+    x, idx, w, dy = d.tok[11]
+    y, leaves = forward(env, x, idx, w, d.w1k, d.w2, pool=pool)
+    raised = False
+    try:
+        xb, idxb, wb, _ = d.tok[12]
+        forward(env, xb, idxb, wb, d.w1k, d.w2, pool=pool)
+    except RuntimeError as e:
+        raised = "exhausted" in str(e)
+    a = bitwise(backward(y, dy, leaves), d.solo(11))
+    del y, leaves
+    b = bitwise(run_layer(env, *d.tok[12][:3], d.w1k, d.w2, d.tok[12][3], pool=pool), d.solo(12))
+    st = _status(env)
+    ok = raised and all(a.values()) and all(b.values()) and st == 0
+    return ok, {"raised": raised, "first": a, "after": b, "status": st}
+
+
+def check_pool_forward_without_backward(env, d):
+    """A pooled forward dropped without backward returns its blocks (the views' storage holds the
+    lease): live back to 0, the allocator's bytes unchanged, later calls bitwise equal to solo."""
+    pool = _pool(env, 2, 2)
+    run_layer(env, *d.tok[13][:3], d.w1k, d.w2, d.tok[13][3], pool=pool)  # binds the pool
+    before = allocated()
+    x, idx, w, _ = d.tok[11]
+    y, leaves = forward(env, x, idx, w, d.w1k, d.w2, pool=pool)
+    live = pool.stats["live"]
+    del y, leaves
+    after = allocated()
+    live_after = pool.stats["live"]
+    eq = _pool_calls(env, d, pool, (12, 11), (11, 12))
+    st = _status(env)
+    ok = live == 1 and live_after == 0 and after == before and st == 0
+    ok &= all(all(e.values()) for e in eq.values())
+    return ok, {
+        "live": [live, live_after],
+        "allocated": [before, after],
+        "bitwise": eq,
+        "status": st,
+    }
+
+
+def check_pool_bounded(env, d):
+    """Four layers in flight. Expected: during the forwards, per-call saved state (no pool, save
+    all) grows the allocator by four calls' saved bytes more than the pool does: with the pool the
+    saved state adds nothing to the slabs allocated once."""
+    inst = _main_instance(env)
+    per_call = inst.saved_bytes_per_call(inst.capacity_rows)
+    seeds = (11, 12, 13, 11)
+    grow = {}
+    pool = _pool(env, 4, 1)
+    run_layer(env, *d.tok[13][:3], d.w1k, d.w2, d.tok[13][3], pool=pool)
+    for label, kw in (("pool", {"pool": pool}), ("per_call", {})):
+        torch.cuda.synchronize()
+        before = allocated()
+        pend = [forward(env, *d.tok[s][:3], d.w1k, d.w2, **kw) for s in seeds]
+        grow[label] = allocated() - before
+        for (y, leaves), s in zip(reversed(pend), reversed(seeds)):
+            backward(y, d.tok[s][3], leaves)
+        del pend
+    _status(env)
+    # both grow by the same leaves and outputs; per call also by four calls' saved state, the
+    # pool by nothing (to the allocator's rounding)
+    extra = grow["per_call"] - grow["pool"]
+    ok = abs(extra - 4 * per_call["all"]) < (1 << 20)
+    return ok, {
+        "growth": grow,
+        "per_call_minus_pool": extra,
+        "four_calls_saved_all": 4 * per_call["all"],
+        "pool": pool.memory_report(),
+        "per_call": per_call,
+    }
+
+
+def _pool_checkpointed(env, d, use_reentrant):
+    """Two layers in one checkpointed region, one ga block: the recompute's second layer evicts
+    the first, whose backward must then recompute GEMM1 (the clamp lands in the record the
+    recompute filled). Three steps, bitwise vs solo; nothing live after each step."""
+    from torch.utils.checkpoint import checkpoint
+
+    pool = _pool(env, 2, 1)
+    xa, idxa, wa, _ = d.tok[11]
+    _, idxb, wb, dy = d.tok[12]
+    # solo: the same two-layer function without checkpoint nor pool
+    ok = True
+    details = []
+    for step in range(3):
+        outs = []
+        for ck in (False, True):
+            leaves = [t.detach().clone().requires_grad_(True) for t in (xa, wa, wb, d.w1k, d.w2)]
+
+            def region(xx, w1_, w2_, wa_, wb_, ck=ck):
+                kw = {"pool": pool} if ck else {}
+                h = kosmos.kosmos_moe(env.group, xx, idxa, wa_, w1_, w2_, **kw)
+                return kosmos.kosmos_moe(env.group, h, idxb, wb_, w1_, w2_, **kw)
+
+            args = (leaves[0], leaves[3], leaves[4], leaves[1], leaves[2])
+            if ck:
+                y = checkpoint(region, *args, use_reentrant=use_reentrant)
+            else:
+                y = region(*args)
+            y.backward(dy)
+            torch.cuda.synchronize()
+            outs.append([y.detach()] + [t.grad for t in leaves])
+            del y, leaves
+        eq = [bool(torch.equal(a, b)) for a, b in zip(*outs)]
+        details.append({"bitwise": eq, "pool": pool.memory_report()})
+        ok &= all(eq) and pool.stats["live"] == 0
+    st = _status(env)
+    return ok and st == 0, {"steps": details, "status": st}
+
+
+def check_pool_checkpoint_reentrant(env, d):
+    return _pool_checkpointed(env, d, True)
+
+
+def check_pool_checkpoint_nonreentrant(env, d):
+    return _pool_checkpointed(env, d, False)
+
+
+def check_pool_saved_tensor_hooks(env, d):
+    """CPU offload of every saved tensor: the pool's blocks are returned at pack time (live 0 right
+    after the forward), and the backward on the unpacked copies is bitwise equal to solo."""
+    pool = _pool(env, 1, 1)
+
+    def pack(t):
+        return t.to("cpu", copy=True)
+
+    def unpack(t):
+        return t.to(env.dev)
+
+    x, idx, w, dy = d.tok[11]
+    with torch.autograd.graph.saved_tensors_hooks(pack, unpack):
+        y, leaves = forward(env, x, idx, w, d.w1k, d.w2, pool=pool)
+    torch.cuda.synchronize()
+    live = pool.stats["live"]
+    # the one xp block is free again: another call may run in between
+    other = bitwise(
+        run_layer(env, *d.tok[12][:3], d.w1k, d.w2, d.tok[12][3], pool=pool), d.solo(12)
+    )
+    eq = bitwise(backward(y, dy, leaves), d.solo(11))
+    st = _status(env)
+    ok = live == 0 and all(eq.values()) and all(other.values()) and st == 0
+    return ok, {"live_after_forward": live, "bitwise": eq, "between": other, "status": st}
+
+
+def check_pool_graph_two_microbatches(env, d):
+    """Two microbatches in flight inside one captured graph with a pool of one ga block (the second
+    forward evicts the first, under capture): every replay bitwise equal to the eager calls (with
+    the pool) and to the solo runs, also queued; status 0."""
+    toks = [d.tok[11], d.tok[12]]
+    w1p, w2p, _ = _graph_params(env, d)
+    solo = [_eager(env, [t], [0], w1p, w2p)[0] for t in toks]
+    ok = True
+    details = {}
+    for label, order in (("fifo", [0, 1]), ("lifo", [1, 0])):
+        pool = _pool(env, 2, 1)
+        eager = _eager(env, toks, order, w1p, w2p, pool=pool)
+        mbs = [_Microbatch(*t) for t in toks]
+        graph, static = _capture(
+            lambda mbs=mbs, order=order, pool=pool: _layer_calls(
+                env, mbs, order, w1p, w2p, pool=pool
+            )
+        )
+        _status(env)
+        replays = []
+        for _ in range(GRAPH_REPLAYS):
+            _replay(graph)
+            replays.append([_same(static[i], eager[i]) for i in range(2)])
+        queued = [
+            _same(q, _flat(eager))
+            for q in _replays_queued(graph, lambda static=static: _flat(static), GRAPH_REPLAYS)
+        ]
+        st = _status(env)
+        vs_solo = [_same(eager[i], solo[i]) for i in range(2)]
+        ok &= all(_all_same(r) for r in replays) and _all_same(queued) and _all_same(vs_solo)
+        ok &= st == 0
+        details[label] = {
+            "replays": replays,
+            "queued": queued,
+            "eager_vs_solo": vs_solo,
+            "status": st,
+            "pool": pool.memory_report(),
+        }
+        del graph, static, mbs
+    return ok, details
+
+
+def _split_graphs(env, d, pool, w1p, w2p):
+    """Forward and backward of one microbatch captured as two graphs (make_graphed_callables'
+    shape); returns (forward graph, backward graph, static results)."""
+    mb = _Microbatch(*d.tok[11])
+    # warm-up: one eager forward and backward on a side stream
+    side = torch.cuda.Stream()
+    side.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(side):
+        _layer_calls(env, [mb], [0], w1p, w2p, pool=pool)
+    torch.cuda.current_stream().wait_stream(side)
+    torch.cuda.synchronize()
+    gf = torch.cuda.CUDAGraph()
+    gb = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(gf):
+        y = kosmos.kosmos_moe(env.group, mb.x, mb.idx, mb.w, w1p, w2p, pool=pool)
+    with torch.cuda.graph(gb, pool=gf.pool()):
+        grads = torch.autograd.grad(y, (mb.x, mb.w, w1p, w2p), grad_outputs=mb.dy)
+    torch.cuda.synchronize()
+    static = {"y": y.detach(), "dx": grads[0], "dtw": grads[1], "dw1": grads[2], "dw2": grads[3]}
+    return gf, gb, static, mb
+
+
+def check_pool_graph_split(env, d):
+    """Forward graph, then an eager training call with the same pool, then the backward graph: the
+    blocks the capture took are the graph's alone, so the eager call (which gets the remaining xp
+    block and, with the one ga block the graph's, keeps xp) cannot overwrite the saved state the
+    forward replay wrote. Expected: every replay pair bitwise equal to solo, the eager call too.
+    Mutation: the graphs' blocks handed back to eager calls while the graphs live must differ (the
+    check can fail)."""
+    w1p, w2p, _ = _graph_params(env, d)
+    solo11 = _eager(env, [d.tok[11]], [0], w1p, w2p)[0]
+    solo12 = _eager(env, [d.tok[12]], [0], w1p, w2p)[0]
+    results = {}
+    for label in ("graph_private", "mutation_shared"):
+        pool = _pool(env, 2, 1)
+        gf, gb, static, mb = _split_graphs(env, d, pool, w1p, w2p)
+        if label == "mutation_shared":
+            # the graphs' blocks handed back to eager calls while the graphs live
+            pool.release_graph_blocks()
+        eqs = []
+        for _ in range(GRAPH_REPLAYS):
+            gf.replay()
+            eager = _eager(env, [d.tok[12]], [0], w1p, w2p, pool=pool)[0]
+            gb.replay()
+            torch.cuda.synchronize()
+            eqs.append({"graph": _same(static, solo11), "eager": _same(eager, solo12)})
+        results[label] = {
+            "replays": eqs,
+            "all_equal": all(all(e["graph"].values()) and all(e["eager"].values()) for e in eqs),
+            "pool": pool.memory_report(),
+        }
+        del gf, gb, static, mb
+    st = _status(env)
+    ok = results["graph_private"]["all_equal"] and not results["mutation_shared"]["all_equal"]
+    return ok and not _errors(st), dict(results, status=st)
+
+
+POOL_CHECKS = {
+    "pool_all_fits": check_pool_all_fits,
+    "pool_evict_lifo": check_pool_evict_lifo,
+    "pool_evict_fifo": check_pool_evict_fifo,
+    "pool_ga_zero": check_pool_ga_zero,
+    "pool_mutation_no_clamp": check_pool_mutation_no_clamp,
+    "pool_exhausted": check_pool_exhausted,
+    "pool_forward_without_backward": check_pool_forward_without_backward,
+    "pool_bounded": check_pool_bounded,
+    "pool_checkpoint_reentrant": check_pool_checkpoint_reentrant,
+    "pool_checkpoint_nonreentrant": check_pool_checkpoint_nonreentrant,
+    "pool_saved_tensor_hooks": check_pool_saved_tensor_hooks,
+    "pool_graph_two_microbatches": check_pool_graph_two_microbatches,
+    "pool_graph_split": check_pool_graph_split,
+}
+
+
 CHECKS = {
     "layout": check_layout,
     "numerics": check_numerics,
@@ -1568,6 +1920,7 @@ CHECKS = {
     "graph_save_tiers": check_graph_save_tiers,
     "graph_mutation": check_graph_mutation,
     "graph_first_call_in_capture": check_graph_first_call_in_capture,
+    **POOL_CHECKS,
 }
 
 

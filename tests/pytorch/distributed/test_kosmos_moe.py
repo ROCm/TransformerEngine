@@ -62,6 +62,23 @@ CHECKS = [
     "graph_first_call_in_capture",
 ]
 
+# SavedStatePool: the two-cache bounded saved state (xp floor + best-effort g/a)
+POOL_CHECKS = [
+    "pool_all_fits",
+    "pool_evict_lifo",
+    "pool_evict_fifo",
+    "pool_ga_zero",
+    "pool_mutation_no_clamp",
+    "pool_exhausted",
+    "pool_forward_without_backward",
+    "pool_bounded",
+    "pool_checkpoint_reentrant",
+    "pool_checkpoint_nonreentrant",
+    "pool_saved_tensor_hooks",
+    "pool_graph_two_microbatches",
+    "pool_graph_split",
+]
+
 
 def _run(check: str, shape: str) -> None:
     # torchrun first, so conftest.py bounds it with `timeout` (SIGTERM lets torchrun reap its
@@ -79,14 +96,24 @@ def _run(check: str, shape: str) -> None:
     assert result.returncode == 0
 
 
-@pytest.mark.parametrize("check", CHECKS)
+@pytest.mark.parametrize("check", CHECKS + POOL_CHECKS)
 def test_kosmos_moe(check):
     _run(check, "small")
 
 
 @pytest.mark.parametrize(
     "check",
-    ["numerics", "mutation", "three_layers", "skew_rounds", "save_tiers", "saved_rows_below"],
+    [
+        "numerics",
+        "mutation",
+        "three_layers",
+        "skew_rounds",
+        "save_tiers",
+        "saved_rows_below",
+        "pool_evict_lifo",
+        "pool_mutation_no_clamp",
+        "pool_graph_split",
+    ],
 )
 def test_kosmos_moe_small_inter(check):
     """I < 1024 takes other padding and crew sizes inside KOSMOS."""
