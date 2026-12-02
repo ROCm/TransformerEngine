@@ -1105,6 +1105,9 @@ public:
     int index;
     size_t ws_size_min;
     size_t ws_size_max;
+    // Pick of an accumulating GEMM whose tuning was skipped. It's kept apart from the other entries and isn't saved, so
+    // a later GEMM of the shape without accumulation still tunes it.
+    bool untuned = false;
     Algo(): algo(), index(-1), algoId(), ws_size_min(0), ws_size_max(0) {}
     Algo(int idx, int64_t id, size_t ws_min, size_t ws_max): algo(), index(idx), algoId(id), ws_size_min(ws_min), ws_size_max(ws_max) {}
     inline bool hasId() { return index>=0; } const
@@ -1118,9 +1121,10 @@ public:
   {
     std::lock_guard<std::mutex> lock(mt);
     auto *pentry = find_(cfg, ws_size, ws_size);
+    // An accumulating GEMM falls back to its untuned pick, e.g. when a loaded algo couldn't be resolved
     if (accumulate && (pentry == nullptr || !pentry->algo.has_value()))
     {
-      if (auto *puntuned = find_(untuned, cfg, ws_size, ws_size); puntuned != nullptr)
+      if (auto *puntuned = find_(cfg, ws_size, ws_size, true); puntuned != nullptr)
       {
         pentry = puntuned;
       }
@@ -1133,20 +1137,18 @@ public:
     return false;
   }
 
-  // Picks for accumulating GEMMs whose tuning was skipped. They are kept in memory only, so the shape isn't saved
-  // untuned and a later non-accumulating call still tunes it.
-  void store_untuned(const Key &cfg, const Algo &algo)
-  {
-    std::lock_guard<std::mutex> lock(mt);
-    untuned.emplace(cfg, algo);
-  }
-
   void store(const Key &cfg, const Algo &algo)
   {
     size_t ws_size_min = algo.ws_size_min;
     size_t ws_size_max = algo.ws_size_max;
     NVTE_CHECK(ws_size_max >= ws_size_min, "Invalid WS size");
     std::lock_guard<std::mutex> lock(mt);
+
+    if (algo.untuned)
+    {
+      d.emplace(cfg, algo);
+      return;
+    }
 
     //Remove overlapping with existing entries;
     while (auto* pentry = find_(cfg, ws_size_min, ws_size_max)) {
@@ -1197,17 +1199,13 @@ public:
 
 protected:
 
-  Algo* find_(const Key &cfg, size_t ws_min, size_t ws_max)
+  // Untuned entries are only found when asked for, so they don't take part in merging the WS size ranges of the others
+  Algo* find_(const Key &cfg, size_t ws_min, size_t ws_max, bool untuned = false)
   {
-    return find_(d, cfg, ws_min, ws_max);
-  }
-
-  static Algo* find_(std::multimap<Key, Algo, Key::Comp> &m, const Key &cfg, size_t ws_min, size_t ws_max)
-  {
-    const auto key_range = m.equal_range(cfg);
+    const auto key_range = d.equal_range(cfg);
     for (auto i = key_range.first; i != key_range.second; i++)
     {
-      if (ws_min <= i->second.ws_size_max && ws_max >= i->second.ws_size_min)
+      if (i->second.untuned == untuned && ws_min <= i->second.ws_size_max && ws_max >= i->second.ws_size_min)
       {
         return &i->second;
       }
@@ -1424,7 +1422,7 @@ protected:
 
   void save_(const Key &cfg, const Algo &algo)
   {
-    if (!can_save_())
+    if (algo.untuned || !can_save_())
     {
       return;
     }
@@ -1452,7 +1450,6 @@ private:
    * for requested WS size be between Algo.ws_size and pair.first
    */
   std::multimap<Key, Algo, Key::Comp> d;
-  std::multimap<Key, Algo, Key::Comp> untuned;
 } algoCache;
 
 static inline int getIntEnv(const char *name, int defval, int minval)
@@ -2002,15 +1999,9 @@ void hipblaslt_gemm(const Tensor *inputA,
       cached_algo.algoId = cached_algo.getAlgoId(algoArr[bestAlgo].algo);
       cached_algo.ws_size_min = algoArr[bestAlgo].workspaceSize;
       cached_algo.ws_size_max = workspaceSize;
+      cached_algo.untuned = skipTuning;
 
-      if (skipTuning)
-      {
-        algoCache.store_untuned(gemm_cfg, cached_algo);
-      }
-      else
-      {
-        algoCache.store(gemm_cfg, cached_algo);
-      }
+      algoCache.store(gemm_cfg, cached_algo);
     }
 
     if (logTuning) {

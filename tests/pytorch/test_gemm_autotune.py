@@ -16,6 +16,8 @@ from torch.utils.cpp_extension import IS_HIP_EXTENSION
 from transformer_engine.pytorch.cpp_extensions import general_gemm
 
 
+pytestmark = pytest.mark.skipif(not IS_HIP_EXTENSION, reason="Autotune requires ROCm TE")
+
 storage_fname = "te_algo"
 
 
@@ -52,7 +54,6 @@ def write_storage(fname, head, data):
         writer.writerows(data)
 
 
-@pytest.mark.skipif(not IS_HIP_EXTENSION, reason="Autotune requires ROCm TE")
 def test_gemm_autotune():
     storage_dir = tempfile.mkdtemp();
     fname = storage_dir+"/"+storage_fname
@@ -72,11 +73,11 @@ def test_gemm_autotune():
         ofile = fname+".1"
         os.environ["TE_HIPBLASLT_ALGO_SAVE"] = ofile
 
-        #Stored algo is resolved once and reused
+        #Two GEMM calls in one process: the first resolves the stored algo, the second must reuse it
         out = subprocess.run(run_args + ["2"], capture_output=True, text=True,
                              env=dict(os.environ, TE_HIPBLASLT_LOG_TUNING="1")).stdout
         assert "Cannot get corresponding solution" not in out, "Stored algo was rejected"
-        assert out.count("Use hipBLASLt algo") == 1, "Stored algo was not cached"
+        assert out.count("Use hipBLASLt algo") == 1, "Second GEMM call resolved the stored algo again"
 
         #Unused cache entries
         algos[0]["m"] = "999"+algos[0]["m"] # fake record for different shape
@@ -108,7 +109,6 @@ def test_gemm_autotune():
         pass
 
 
-@pytest.mark.skipif(not IS_HIP_EXTENSION, reason="Autotune requires ROCm TE")
 def test_gemm_autotune_accumulate():
     storage_dir = tempfile.mkdtemp()
     fname = storage_dir+"/"+storage_fname
