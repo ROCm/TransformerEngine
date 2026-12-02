@@ -64,6 +64,15 @@
 #ifdef USE_ROCM
 // to borrow te_fp8_fnuz()
 #include "common/amd_detail/hip_float8.h"
+
+// PyTorch on ROCm provides at::cuda::CUDAGuard only from 2.11; before that,
+// alias it to the HIP guard so upstream code can name it unchanged.
+#include <torch/version.h>
+#if TORCH_VERSION_MAJOR < 2 || (TORCH_VERSION_MAJOR == 2 && TORCH_VERSION_MINOR < 11)
+namespace at::cuda {
+using CUDAGuard = at::hip::HIPGuardMasqueradingAsCUDA;
+}  // namespace at::cuda
+#endif
 #endif // USE_ROCM
 namespace transformer_engine::pytorch {
 
