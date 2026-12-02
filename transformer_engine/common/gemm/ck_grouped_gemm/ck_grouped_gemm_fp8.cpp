@@ -28,7 +28,11 @@ struct TileCfg_256x256x128_16x16x128_2x2x1 {
 
   static constexpr ck_tile::index_t M_Warp_Tile = 16;
   static constexpr ck_tile::index_t N_Warp_Tile = 16;
+#if defined(__gfx1250_strict__)
+  static constexpr ck_tile::index_t K_Warp_Tile = 64;
+#else
   static constexpr ck_tile::index_t K_Warp_Tile = 128;
+#endif
 
   static constexpr bool kPadM = false;
   static constexpr bool kPadN = false;
