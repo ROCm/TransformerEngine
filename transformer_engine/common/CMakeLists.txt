@@ -492,7 +492,8 @@ if(USE_ROCM)
       gemm/ck_grouped_gemm/ck_grouped_gemm_fp16_tn.cpp
       gemm/ck_grouped_gemm/ck_grouped_gemm_fp16_tt.cpp
       gemm/ck_grouped_gemm/ck_mx_grouped_gemm.cpp
-      gemm/rocm_gemm.cu)
+      gemm/rocm_gemm.cu
+      util/rocm_amax_slots.cu)
 endif()
 
 if(USE_CUDA)
@@ -872,6 +873,8 @@ else() # USE_ROCM
   if(NVTE_HIPBLASLT_DEVICE_SCALAR_ALPHA)
     target_compile_definitions(transformer_engine PRIVATE NVTE_HIPBLASLT_DEVICE_SCALAR_ALPHA)
   endif()
+  find_package(hipcub)
+  list(APPEND transformer_engine_LINKER_LIBS hip::hipcub)
   if(USE_FUSED_ATTN_AOTRITON)
     target_compile_definitions(transformer_engine PUBLIC USE_FUSED_ATTN_AOTRITON)
     list(APPEND transformer_engine_LINKER_LIBS aotriton)
