@@ -57,9 +57,7 @@ namespace ffi {
 // already reported through its return value.
 //
 // Caveat: a handler that reaches an error check without binding .Ctx<FFI_Stream_Type>() is not
-// covered and needs `(void)cudaGetLastError();` at its entry. Every ROCm-built handler binds it
-// today; the three that do not (CublasHandleInitFFI, CudnnHandleInitFFI, GemmInitV2FFI) are
-// inside #ifndef USE_ROCM.
+// covered and needs `(void)cudaGetLastError();` at its entry.
 template <typename T>
 struct CtxDecoding<transformer_engine::jax::detail::PlatformStreamWithStaleErrorReset<T>> {
   using Type = T;
