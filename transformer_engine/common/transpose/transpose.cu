@@ -213,9 +213,12 @@ bool try_transpose_tdm(const Tensor &input, const Tensor &noop, Tensor *output, 
   }
   const auto *noop_ptr = static_cast<const fp32 *>(noop.data.dptr);
   if (type_size == 1) {
+    // gfx1250 B0 stores 256-byte rows faster, from about 16 MiB (see transpose_tdm::launch).
+    const bool wide =
+        dispatch::common::wide_tdm_blocks() && num_rows * row_length > (size_t{16} << 20);
     transpose_tdm::launch(static_cast<const uint8_t *>(input.data.dptr),
                           static_cast<uint8_t *>(output->data.dptr), num_rows, row_length, noop_ptr,
-                          stream);
+                          stream, wide);
   } else if (type_size == 2) {
     transpose_tdm::launch(static_cast<const uint16_t *>(input.data.dptr),
                           static_cast<uint16_t *>(output->data.dptr), num_rows, row_length, noop_ptr,
