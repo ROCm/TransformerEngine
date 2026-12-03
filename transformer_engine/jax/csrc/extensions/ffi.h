@@ -39,34 +39,27 @@ namespace ffi {
 // thread. Successful calls do not clear it; only a read does. So TE's error checks -- both
 // ffi_with_cuda_error_check() at handler exit and the NVTE_CHECK_CUDA sites the handler reaches
 // in the common library -- only report this handler's own work if the slot was empty on entry.
-//
-// It frequently is not. XLA sizes its device memory pool by letting hipMalloc fail and retrying
-// 10% smaller until one succeeds; it handles those failures by return value and never drains the
-// slot. hipErrorOutOfMemory then sits there until the next TE handler reads it and reports it as
-// its own failure, which is the JAX CI flake that kills one random test per process (reading
-// clears the slot, so only the first handler after the probe is affected).
+// It frequently is not: XLA sizes its device memory pool by letting hipMalloc fail and retrying
+// 10% smaller until one succeeds, handles those failures by return value, and never drains the
+// slot.
 //
 // CtxDecoding runs once per handler invocation, before the handler body, for every handler that
-// binds .Ctx<FFI_Stream_Type>(). Hooking it here covers the whole TE-JAX surface -- current and
-// future handlers alike -- from one place, instead of an explicit drain at every handler entry.
-//
-// CUDA does not need this: XLA allocates through the driver API (cuMemAlloc), which has no
-// last-error slot, while TE reads the runtime API slot. Two independent channels. HIP
-// deliberately unifies driver and runtime into one API with one error channel, so the hipified
-// XLA executor dirties the exact slot TE reads.
+// binds .Ctx<FFI_Stream_Type>(), so one specialization covers the whole TE-JAX surface, current
+// and future handlers alike. CUDA does not need it: XLA allocates through the driver API
+// (cuMemAlloc), which has no last-error slot, while TE reads the runtime API slot. HIP unifies
+// the two into a single channel.
 //
 // When this can be removed
 // ------------------------
-// Delete this specialization and point FFI_Stream_Type back at xla::ffi::PlatformStream<T> once
-// ROCm's XLA fork stops leaving handled failures in the slot -- concretely, when
-// RocmExecutor::Allocate (xla/stream_executor/rocm/rocm_executor.cc) clears the last error after
-// a hipMalloc it has already reported through its return value. Any other XLA-side fix that
-// guarantees the slot is clean on entry to an FFI handler has the same effect.
+// Delete it and point FFI_Stream_Type back at xla::ffi::PlatformStream<T> once ROCm's XLA fork
+// stops leaving handled failures in the slot -- concretely, when RocmExecutor::Allocate
+// (xla/stream_executor/rocm/rocm_executor.cc) clears the last error after a hipMalloc it has
+// already reported through its return value.
 //
-// Caveat for future handlers: a handler that reaches an error check without binding
-// .Ctx<FFI_Stream_Type>() is not covered and needs `(void)cudaGetLastError();` at its entry. As
-// of this writing every such handler in the ROCm build binds the stream; the three that do not
-// (CublasHandleInitFFI, CudnnHandleInitFFI, GemmInitV2FFI) are inside #ifndef USE_ROCM.
+// Caveat: a handler that reaches an error check without binding .Ctx<FFI_Stream_Type>() is not
+// covered and needs `(void)cudaGetLastError();` at its entry. Every ROCm-built handler binds it
+// today; the three that do not (CublasHandleInitFFI, CudnnHandleInitFFI, GemmInitV2FFI) are
+// inside #ifndef USE_ROCM.
 template <typename T>
 struct CtxDecoding<transformer_engine::jax::detail::PlatformStreamWithStaleErrorReset<T>> {
   using Type = T;
