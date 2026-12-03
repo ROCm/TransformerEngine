@@ -977,8 +977,8 @@ void fused_attn_ck_bwd_impl(
   bool bshd_to_thd = is_BSHD && is_padding;
   NVTE_QKV_Layout_Group layout_group = nvte_get_qkv_layout_group(layout);
 
-  // The backward does not know whether the forward returned the max logit, and the backend
-  // selection keeps those configs off ck where this choice would not match the forward.
+  // The backward does not know whether the forward returned the max logit. It need not: every
+  // ck forward saves the LSE in the layout the small-seq backward reads.
   const bool ck_small_seq_enabled =
       is_small_seq_supported_static(dtype, layout, bias_type, mask_type, dropout_probability, s_q,
                                     s_kv, d_qk, d_v, h, hg, softmax_type, window_size_left,

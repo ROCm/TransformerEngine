@@ -311,6 +311,7 @@ to the regular CK/AITER fused-attention path:
 * head dimension is 128 or 256, with matching Q/K and V head dimensions;
 * number of attention heads is 16 or 32, with no GQA/MQA (num_heads == num_gqa_groups);
 * no attention bias and no dropout;
+* in the forward pass, ``return_max_logit`` is not set (the backward pass may use them either way);
 * Q, K and V in separate tensors (no packed QKV or KV layouts);
 * mask type is ``no_mask`` or ``padding`` (no causal masks), without a sliding window;
 

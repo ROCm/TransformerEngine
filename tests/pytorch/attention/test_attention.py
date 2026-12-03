@@ -1119,19 +1119,25 @@ def test_dpa_max_logit_exact_variants(
 
 @pytest.mark.skipif(not IS_HIP_EXTENSION, reason="ROCm backend selection.")
 @pytest.mark.parametrize(
-    "config_kwargs, qkv_layout",
+    "smallseq, config_kwargs, qkv_layout",
     [
-        ({}, "bshd_bshd_bshd"),
-        ({"attn_mask_type": "padding_causal", "num_gqa_groups": 4}, "thd_thd_thd"),
-        ({"attn_mask_type": "causal", "softmax_type": "learnable"}, "sbhd_sbhd_sbhd"),
+        (False, {}, "bshd_bshd_bshd"),
+        (False, {"attn_mask_type": "padding_causal", "num_gqa_groups": 4}, "thd_thd_thd"),
+        (False, {"attn_mask_type": "causal", "softmax_type": "learnable"}, "sbhd_sbhd_sbhd"),
+        (True, {}, "bshd_bshd_bshd"),
+        (True, {"attn_mask_type": "padding"}, "thd_thd_thd"),
     ],
-    ids=["bshd", "thd_gqa", "sbhd_sink"],
+    ids=["bshd", "thd_gqa", "sbhd_sink", "smallseq-bshd", "smallseq-thd"],
 )
-def test_dpa_max_logit_ck_selected(config_kwargs, qkv_layout):
-    """CK returns max_logit for plain configs, so the max_logit tests cannot pass by skipping"""
+def test_dpa_max_logit_ck_selected(smallseq, config_kwargs, qkv_layout, monkeypatch):
+    """CK returns max_logit for plain configs, also with the small-seq kernels enabled, so the
+    max_logit tests cannot pass by skipping"""
     if get_device_compute_capability() not in ((9, 4), (9, 5)):
         pytest.skip("CK returns the max logit on gfx942 and gfx950.")
-    config = ModelConfig(2, 1024, 16, 128, return_max_logit=True, **config_kwargs)
+    if smallseq:
+        monkeypatch.setenv("NVTE_FUSED_ATTN_CK_SMALLSEQ", "1")
+    seqlen = 16 if smallseq else 1024
+    config = ModelConfig(2, seqlen, 16, 128, return_max_logit=True, **config_kwargs)
     _, _, fused_attn_backends = get_available_attention_backends(
         config, qkv_dtype=torch.bfloat16, qkv_layout=qkv_layout
     )
@@ -1140,36 +1146,25 @@ def test_dpa_max_logit_ck_selected(config_kwargs, qkv_layout):
 
 @pytest.mark.skipif(not IS_HIP_EXTENSION, reason="ROCm backend selection.")
 @pytest.mark.parametrize(
-    "smallseq, qkv_layout, unsupported",
+    "unsupported",
     [
-        (False, "bshd_bshd_bshd", {"attn_bias_type": "post_scale_bias"}),
-        (False, "bshd_bshd_bshd", {"attn_bias_type": "alibi", "attn_mask_type": "causal"}),
-        (False, "bshd_bshd_bshd", {"dropout_p": 0.1}),
-        (True, "thd_thd_thd", {"attn_mask_type": "padding"}),
-        (True, "bshd_bshd_bshd", {}),
+        {"attn_bias_type": "post_scale_bias"},
+        {"attn_bias_type": "alibi", "attn_mask_type": "causal"},
+        {"dropout_p": 0.1},
     ],
-    ids=[
-        "post_scale_bias",
-        "alibi",
-        "dropout",
-        "smallseq-thd",
-        "smallseq-bshd",
-    ],
+    ids=["post_scale_bias", "alibi", "dropout"],
 )
-def test_dpa_max_logit_ck_fallback(smallseq, qkv_layout, unsupported, monkeypatch):
-    """CK returns max_logit only without bias or dropout, and not when the small-seq kernels may
-    run, since the backward picks them on its own"""
-    if smallseq:
-        monkeypatch.setenv("NVTE_FUSED_ATTN_CK_SMALLSEQ", "1")
-    config = ModelConfig(2, 16 if smallseq else 1024, 16, 128, **unsupported)
+def test_dpa_max_logit_ck_fallback(unsupported):
+    """CK returns max_logit only without bias or dropout"""
+    config = ModelConfig(2, 1024, 16, 128, **unsupported)
     _, _, fused_attn_backends = get_available_attention_backends(
-        config, qkv_dtype=torch.bfloat16, qkv_layout=qkv_layout
+        config, qkv_dtype=torch.bfloat16, qkv_layout="bshd_bshd_bshd"
     )
     if FusedAttnBackend["CK"] not in fused_attn_backends:
         pytest.skip("CK does not support this configuration.")
     config.return_max_logit = True
     available_backends, _, fused_attn_backends = get_available_attention_backends(
-        config, qkv_dtype=torch.bfloat16, qkv_layout=qkv_layout
+        config, qkv_dtype=torch.bfloat16, qkv_layout="bshd_bshd_bshd"
     )
     assert not fused_attn_backends and available_backends[2]
 
@@ -4867,7 +4862,8 @@ def test_dpa_ck_smallseq(qkv_layout, attn_mask_type, swa, smallseq, request, mon
 )
 def test_ck_smallseq_lse(qkv_format, short_cu_seqlens, monkeypatch, capfd):
     """The CK small-seq kernels save the softmax LSE in the same layout as the regular CK kernels,
-    so either forward can be followed by either backward. BSHD without a mask ignores cu_seqlens,
+    so either forward can be followed by either backward. A forward that returns max_logit runs
+    the regular kernels with the small-seq ones enabled. BSHD without a mask ignores cu_seqlens,
     as the regular kernels do."""
     _ck_smallseq_setup(monkeypatch)
     batch, seqlen, num_heads, head_dim = 2, 16, 16, 128
@@ -4898,9 +4894,11 @@ def test_ck_smallseq_lse(qkv_format, short_cu_seqlens, monkeypatch, capfd):
 
     qf, kf, vf = (x.float().requires_grad_() for x in (q, k, v))
     ref_out, ref_lse = [], []
+    ref_max = torch.full((num_heads,), float("-inf"), device="cuda")
     for i in range(batch):
         scores = torch.einsum("shd,thd->hst", tokens(qf, i), tokens(kf, i)) * scale
         ref_lse.append(torch.logsumexp(scores, -1).detach())
+        ref_max = torch.maximum(ref_max, scores.detach().amax(dim=(1, 2)))
         ref_out.append(torch.einsum("hst,thd->shd", torch.softmax(scores, -1), tokens(vf, i)))
     torch.autograd.backward(ref_out, [tokens(d_o, i).float() for i in range(batch)])
     ref_grads = [qf.grad, kf.grad, vf.grad]
@@ -4920,13 +4918,16 @@ def test_ck_smallseq_lse(qkv_format, short_cu_seqlens, monkeypatch, capfd):
         capfd.readouterr()
         result = fn(*args, **kwargs, **extra)
         ran_smallseq = _ck_smallseq_ran(capfd.readouterr().out)
-        assert ran_smallseq == smallseq, "the small-seq kernels did not run as expected"
+        expected = smallseq and not extra.get("return_max_logit", False)
+        assert ran_smallseq == expected, "the small-seq kernels did not run as expected"
         return result
 
     backend = FusedAttnBackend["CK"]
     fwd_args = (True, seqlen, seqlen, cu_seqlens, cu_seqlens, q, k, v, dtype, backend)
-    for fwd_smallseq in (False, True):
-        out, aux = run(fwd_smallseq, fused_attn_fwd, *fwd_args)[:2]
+    for fwd_smallseq, return_max_logit in ((False, False), (True, False), (True, True)):
+        out, aux, *max_logit = run(
+            fwd_smallseq, fused_attn_fwd, *fwd_args, return_max_logit=return_max_logit
+        )
         # [b, h, s] for BSHD, [tokens, h] for THD
         lse = aux[0].squeeze(-1)
         for i in range(batch):
@@ -4935,6 +4936,8 @@ def test_ck_smallseq_lse(qkv_format, short_cu_seqlens, monkeypatch, capfd):
             )
             lse_i = lse[i, :, : seqlens[i]] if qkv_format == "bshd" else tokens(lse, i).T
             torch.testing.assert_close(lse_i, ref_lse[i], atol=1e-3, rtol=1e-3)
+        if return_max_logit:
+            torch.testing.assert_close(max_logit[0].float(), ref_max, atol=5e-2, rtol=1e-2)
         bwd_args = (seqlen, seqlen, cu_seqlens, cu_seqlens, q, k, v, out, d_o, dtype, aux, backend)
         for bwd_smallseq in (False, True):
             grads = run(
