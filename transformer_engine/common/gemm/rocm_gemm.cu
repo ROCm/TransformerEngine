@@ -2393,8 +2393,13 @@ void cublas_gemm(const Tensor *inputA, const Tensor *inputB, Tensor *outputD,
       warned = true;
     }
   }
+  // On gfx1250, HipKittens is opt-in (NVTE_ROCM_USE_HIPBLASLT=0), except for the MXFP8 GEMMs that
+  // hipBLASLt cannot run there: with bias, or accumulating in a layout other than TN.
+  const bool hipblaslt_unsupported = is_mxfp8 && (inputBias->data.dptr != nullptr ||
+                                                  (beta != 0.0f && !(is_transa && !is_transb)));
+  const bool hipblaslt_default = gfx1250 && !hipblaslt_unsupported;
   bool use_hipkittens = (is_16bit ? kittens_bf16_supported() : is_mxfp8 && kittens_mxfp8_supported()) &&
-                        !getenv<bool>("NVTE_ROCM_USE_HIPBLASLT", false) &&
+                        !getenv<bool>("NVTE_ROCM_USE_HIPBLASLT", hipblaslt_default) &&
                         !(legacy != nullptr && strcmp(legacy, "1") == 0);
 
   if (use_hipkittens) {
