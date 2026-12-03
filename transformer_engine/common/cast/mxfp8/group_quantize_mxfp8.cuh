@@ -890,7 +890,13 @@ __global__ void __launch_bounds__(CastTraits::THREADS_PER_CHUNK) group_quantize_
         DIVUP_TO_MULTIPLE(DIVUP(cols, static_cast<size_t>(SCALE_DIM_X)), scale_alignment_X_rowwise);
     const size_t scale_stride_colwise = DIVUP_TO_MULTIPLE(cols, scale_alignment_X_colwise);
 
-    const size_t tensor_base_for_scales = is_single_tensor ? tensor_start_offset : tensor_base;
+    // When is single tensor:
+    // - tensor_base_for_scales: offset of this tensor in the whole grouped tensor
+    // - scales_rowwise & scales_colwise: points to the scale of the whole grouped tensor
+    // When not single tensor:
+    // - tensor_base_for_scales: 0
+    // - scales_rowwise & scales_colwise: points to the scale of this tensor
+    const size_t tensor_base_for_scales = is_single_tensor ? tensor_start_offset : 0;
     e8m0_t *const scales_rowwise =
         scales_rowwise_ptr + (is_single_tensor ? 0 : tensor_base / SCALE_DIM_X);
     e8m0_t *const scales_colwise =
@@ -1191,6 +1197,12 @@ void group_quantize(const GroupedTensor *input, const GroupedTensor *activations
       workspace->data.dtype = DType::kFloat32;
       return;
     }
+  }
+
+  const bool use_2d_quantization = quant_config != nullptr && quant_config->mxfp8_2d_quantization;
+  if (group_quantize_tdm<IS_DBIAS, IS_DACT, IS_ACT, ParamOP, OP>(
+          input, activations, noop, output, dbias, workspace, use_2d_quantization, stream)) {
+    return;
   }
 
   TRANSFORMER_ENGINE_SWITCH_CONDITION(
