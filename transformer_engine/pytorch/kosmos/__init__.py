@@ -19,16 +19,20 @@ KOSMOS is part of libtransformer_engine (the C API ``nvte_rocm_moe_*``), bound a
 """
 
 from .functional import (
+    SavedSlot,
     destroy,
     is_available,
     kosmos_moe,
     memory_report,
+    saved_slot,
     status,
 )
 from .layout import GLU_INTERLEAVE, from_kosmos_w1, to_kosmos_w1
 
 __all__ = [
     "kosmos_moe",
+    "SavedSlot",
+    "saved_slot",
     "to_kosmos_w1",
     "from_kosmos_w1",
     "status",

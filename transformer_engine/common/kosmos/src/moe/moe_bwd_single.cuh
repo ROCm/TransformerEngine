@@ -27,7 +27,8 @@ constexpr int SC_DOUT = 0, SC_G = 1, SC_W1 = 2, SC_W2 = 3, SC_DX = 4, SC_DTK = 5
               SC_N = 9;
 
 // Training backward operands: the forward's saved Xp, G, A, Y, X and record; the instance's counters, record segments
-// and the re-plan's count slots and epochs. acc: 0 bf16 overwritten, 1 fp32 added into, 2 bf16 added into.
+// and the re-plan's count slots and epochs. acc: 0 bf16 overwritten, 1 fp32 added into, 2 bf16 added into. slot
+// non-null (a slot call, variant 2f): xp, g and a are at the slot plus the record's ROUTE_HDR_*OFF.
 struct TrainApiBwdCall {
   const bf16 *xp, *g, *a, *y, *x;
   const uint8_t *route;
@@ -36,6 +37,7 @@ struct TrainApiBwdCall {
   int *scnt;
   unsigned *sep;
   int nseg, off_slot, acc;
+  const uint8_t *slot;
 };
 // Its copy in LDS: the pointers xp, a, y, x, ctr (s_tbcp, TRAIN_BWD_*), and the route record's header then acc
 // (s_rhdr, acc at TRAIN_BWD_ACC).

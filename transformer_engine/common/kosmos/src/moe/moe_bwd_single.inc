@@ -22,7 +22,11 @@
     s_rhdr[fs_tid()] = fs_g((const int *)tbc.route)[fs_tid()];
   }
   if (fs_tid() == 0) {
-    s_tbcp[TRAIN_BWD_XP] = (unsigned long long)tbc.xp, s_tbcp[TRAIN_BWD_A] = (unsigned long long)tbc.a;
+    const auto *rh = fs_g((const int *)tbc.route);
+    s_tbcp[TRAIN_BWD_XP] = tbc.slot ? (unsigned long long)(tbc.slot + (size_t)rh[ROUTE_HDR_XPOFF] * 256)
+                                    : (unsigned long long)tbc.xp;
+    s_tbcp[TRAIN_BWD_A] = tbc.slot ? (unsigned long long)(tbc.slot + (size_t)rh[ROUTE_HDR_AOFF] * 256)
+                                   : (unsigned long long)tbc.a;
     s_tbcp[TRAIN_BWD_Y] = (unsigned long long)tbc.y, s_tbcp[TRAIN_BWD_X] = (unsigned long long)tbc.x;
     s_tbcp[TRAIN_BWD_CTR] = (unsigned long long)tbc.ctr, s_rhdr[TRAIN_BWD_ACC] = tbc.acc;
   }
@@ -43,7 +47,9 @@
       // The record's kept tier: 2 all (G is the caller's), 1 Xp only, 0 nothing (G recomputed into dG's buffer).
       const int kept = s_rhdr[ROUTE_HDR_KEPT];
       s_rg = kept == 2 ? 0 : kept == 1 ? 1 : 2;
-      s_call[SC_G] = (unsigned long long)(kept == 2 ? tbc.g : pa->dg);
+      const bf16 *g = tbc.slot ? (const bf16 *)(tbc.slot + (size_t)fs_g((const int *)tbc.route)[ROUTE_HDR_GOFF] * 256)
+                               : tbc.g;
+      s_call[SC_G] = (unsigned long long)(kept == 2 ? g : pa->dg);
     }
   }
   __syncthreads();

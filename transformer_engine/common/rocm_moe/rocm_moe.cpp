@@ -143,10 +143,33 @@ KosmosMoeSaved saved_of(const NVTERocmMoeInstance_ *in, const NVTERocmMoeSaved *
   const NVTERocmMoeSaved s = read_versioned(user, "saved");
   NVTE_CHECK(s.tier >= kNVTERocmMoeSaveNone && s.tier <= kNVTERocmMoeSaveAll,
              "nvte_rocm_moe: saved.tier must be 0, 1 or 2, got ", s.tier);
+  if (s.slot != nullptr) {
+    // Variant 2f: xp, g and a live in the slot at offsets the forward chooses on the device.
+    static_assert(NVTE_ROCM_MOE_SLOT_STATE_INTS == KOSMOS_MOE_SLOT_STATE_INTS, "slot state ints");
+    NVTE_CHECK(s.xp == nullptr && s.g == nullptr && s.a == nullptr,
+               "nvte_rocm_moe: a slot call takes no saved.xp, g or a");
+    KosmosMoeSavedBytes b;
+    NVTE_CHECK(kosmos_moe_saved_bytes(&in->cfg, 1, &b) == hipSuccess, "nvte_rocm_moe: saved bytes");
+    const Tensor *ts = transformer_engine::convertNVTETensorCheck(s.slot);
+    NVTE_CHECK(ts->data.dptr != nullptr && ts->data.dtype == DType::kByte,
+               "nvte_rocm_moe: saved.slot must be a byte tensor");
+    NVTE_CHECK(reinterpret_cast<uintptr_t>(ts->data.dptr) % 256 == 0,
+               "nvte_rocm_moe: saved.slot must be 256-byte aligned");
+    KosmosMoeSaved k{};
+    k.tier = s.tier;
+    k.rows = s.rows;
+    k.y = saved_buffer(s.y, "y", b.y, true);
+    k.route = saved_buffer(s.route, "route", b.route, true);
+    k.slot = ts->data.dptr;
+    k.slot_bytes = ts->data.numel();
+    k.slot_state = static_cast<int *>(
+        data_of(s.slot_state, "saved.slot_state", DType::kInt32, {NVTE_ROCM_MOE_SLOT_STATE_INTS}));
+    return k;
+  }
   KosmosMoeSavedBytes b;
   NVTE_CHECK(kosmos_moe_saved_bytes(&in->cfg, s.rows, &b) == hipSuccess,
              "nvte_rocm_moe: saved.rows must be in [1, the capacity rows], got ", s.rows);
-  KosmosMoeSaved k;
+  KosmosMoeSaved k{};
   k.tier = s.tier;
   k.rows = s.rows;
   k.xp = saved_buffer(s.xp, "xp", b.xp, s.tier >= kNVTERocmMoeSaveXp);

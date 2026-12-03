@@ -6,6 +6,7 @@
 #pragma once
 
 #include <algorithm>
+#include <climits>
 #include <cstddef>
 #include <cstdio>
 #include <cstring>
@@ -701,6 +702,16 @@ namespace kosmos_moe_impl {
 // A saved state's pointers against its tier (every one 256-byte aligned) and rows.
 static hipError_t saved_ok(KosmosMoeInstance *in, const KosmosMoeSaved *sv) {
   const auto al = [](const void *p) { return (uintptr_t)p % 256 == 0; };
+  if (sv->slot) {
+    static_assert(KOSMOS_MOE_SLOT_STATE_INTS == SLOT_STATE_N, "the slot state's ints");
+    if (sv->tier < KOSMOS_MOE_SAVE_NONE || sv->tier > KOSMOS_MOE_SAVE_ALL || !sv->y || !sv->route ||
+        !sv->slot_state || sv->xp || sv->g || sv->a || !al(sv->slot) || !al(sv->y) || !al(sv->route) ||
+        sv->slot_bytes / 256 > (size_t)INT_MAX) {
+      return set_error(in->err, hipErrorInvalidValue, "saved slot: tier in [0, 2], y, route and slot_state set, xp, g"
+                       " and a null, every pointer 256-byte aligned, slot_bytes < 512 GiB");
+    }
+    return hipSuccess;
+  }
   if (sv->tier < KOSMOS_MOE_SAVE_NONE || sv->tier > KOSMOS_MOE_SAVE_ALL || sv->rows < 1 || sv->rows > in->rows ||
       !sv->y || !sv->route || (sv->tier >= KOSMOS_MOE_SAVE_XP && !sv->xp) ||
       (sv->tier == KOSMOS_MOE_SAVE_ALL && (!sv->g || !sv->a)) || !al(sv->xp) || !al(sv->g) || !al(sv->a) ||
@@ -734,7 +745,9 @@ hipError_t kosmos_moe_train_forward(KosmosMoeInstance *in, const void *X, const 
   const TrainApiCall v = {saved ? (bf16 *)saved->xp : nullptr, saved ? (bf16 *)saved->g : nullptr,
                           saved ? (bf16 *)saved->a : nullptr, saved ? (bf16 *)saved->y : nullptr,
                           saved ? (uint8_t *)saved->route : nullptr, in->ctr, in->seg, in->nseg,
-                          saved ? saved->tier : -1, saved ? saved->rows : 0, (int)in->off_slot};
+                          saved ? saved->tier : -1, saved ? saved->rows : 0, (int)in->off_slot,
+                          saved ? (uint8_t *)saved->slot : nullptr, saved ? saved->slot_state : nullptr,
+                          saved && saved->slot ? (int)(saved->slot_bytes / 256) : 0};
   const bf16 *x = (const bf16 *)X, *w1 = (const bf16 *)W1, *w2 = (const bf16 *)W2;
   bf16 *o = (bf16 *)out;
   if (small_k(g) && g.act) {
@@ -775,7 +788,7 @@ hipError_t kosmos_moe_train_backward(KosmosMoeInstance *in, const void *dout, co
                            (bf16 *)dX, w->dtk, (bf16 *)dW1, (bf16 *)dW2, dprobs};
   const TrainApiBwdCall v = {(const bf16 *)saved->xp, (const bf16 *)saved->g, (const bf16 *)saved->a,
                              (const bf16 *)saved->y, (const bf16 *)X, (const uint8_t *)saved->route, in->ctr, in->seg,
-                             in->scnt, in->sep, in->nseg, (int)in->off_slot, acc};
+                             in->scnt, in->sep, in->nseg, (int)in->off_slot, acc, (const uint8_t *)saved->slot};
   if (small_k(g) && g.act) {
     moe_train_api_launch_bwd_ks<GluClamp10>(g.wgcap, s, dY_gl, w->t, c->b.args, call, v);
   } else if (small_k(g)) {

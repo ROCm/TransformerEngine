@@ -2,6 +2,7 @@
 # License for AMD contributions = MIT. See LICENSE for more information
 """``kosmos_moe``: the KOSMOS fused expert-parallel MoE layer as one differentiable PyTorch op."""
 
+import contextlib
 from typing import Dict, Iterable, List, Optional, Tuple
 
 import torch
@@ -10,7 +11,15 @@ import torch.distributed as dist
 from . import _ext
 from ._instance import EP_SIZE, KosmosInstance, SavedState, resolve_allocator
 
-__all__ = ["kosmos_moe", "status", "memory_report", "destroy", "is_available"]
+__all__ = [
+    "kosmos_moe",
+    "SavedSlot",
+    "saved_slot",
+    "status",
+    "memory_report",
+    "destroy",
+    "is_available",
+]
 
 _TOPK_SUPPORTED = (1, 2, 4, 6, 8, 10)
 _MAX_LOCAL_EXPERTS = 64
@@ -29,6 +38,82 @@ STATUS_DUPLICATE = 2
 STATUS_ROUNDS = 8
 STATUS_KEPT_NOTHING = 32
 STATUS_ERROR = 64
+# A slot call (variant 2f) kept Xp only, less than its save tier allowed: G and A did not fit.
+STATUS_KEPT_XP = 16
+
+_SLOT_STATE_INTS = 16  # transformer_engine_torch.rocm_moe.SLOT_STATE_INTS
+
+
+class SavedSlot:
+    """Variant 2f (prototype): the saved-state slot of one (pipeline stage, microbatch).
+
+    One ``torch.empty`` byte buffer shared by the KOSMOS calls of one microbatch, plus a tiny device
+    state (every rank's used bytes / 256, alike on every rank, then the calls placed). Each call puts
+    this rank's ``Xp``, ``G`` and ``A`` at the cursor, advanced on the device by this rank's actual
+    padded rows; ``Y`` and the routing record stay per call. Per call, on the device: ``Xp`` is kept
+    iff it fits on every rank (dropping it means re-dispatch, which must be alike on every rank);
+    then each rank keeps ``G`` and ``A`` iff they also fit on its own; else that call keeps less
+    (status 16 or 32), never more than its ``save``. The cursor never moves back.
+
+    Lifetime: each call's autograd context holds the buffer, so it returns to the caching allocator
+    when the last of them goes (the microbatch's last backward on this stage, or its graph freed)
+    and this object no longer holds it (:meth:`release`, done by :func:`saved_slot` on exit). The
+    slot is not a saved tensor: saved-tensor hooks (offload) do not see it.
+
+    Every rank of the EP group creates its slot with the same ``nbytes`` and makes the same slot
+    calls in the same order. Creation is capture-safe (the state's zeroing is a captured memset)."""
+
+    def __init__(self, nbytes: int, device=None):
+        if device is None:
+            device = torch.device("cuda", torch.cuda.current_device())
+        nbytes = int(nbytes) // _ROW * _ROW
+        if nbytes <= 0:
+            raise ValueError(f"slot bytes must be at least {_ROW}, got {nbytes}")
+        self.nbytes = nbytes
+        self.buffer = torch.empty(nbytes, dtype=torch.uint8, device=device)
+        self.state = torch.zeros(_SLOT_STATE_INTS, dtype=torch.int32, device=device)
+
+    def tensors(self) -> Tuple[torch.Tensor, torch.Tensor]:
+        """``(buffer, state)``; raises after :meth:`release`."""
+        if self.buffer is None:
+            raise RuntimeError("KOSMOS MoE: slot used after release()")
+        return self.buffer, self.state
+
+    def release(self) -> None:
+        """Drops this object's reference to the buffer (autograd keeps its own); the state stays for
+        :meth:`used_bytes`."""
+        self.buffer = None
+
+    def used_bytes(self) -> List[int]:
+        """Host-blocking: every rank's used bytes, as this rank's copy of the state has them."""
+        return [int(v) * _ROW for v in self.state[:EP_SIZE].tolist()]
+
+    def calls(self) -> int:
+        """Host-blocking: the slot calls placed so far."""
+        return int(self.state[EP_SIZE].item())
+
+
+_SLOT_STACK: List[SavedSlot] = []
+
+
+@contextlib.contextmanager
+def saved_slot(nbytes: int):
+    """A :class:`SavedSlot` that every :func:`kosmos_moe` training call inside the block uses (unless
+    it passes its own ``slot``)::
+
+        with kosmos.saved_slot(slot_bytes):
+            y = model_chunk(x)   # its KOSMOS layers stack into one slot
+        ...
+        y.backward(dy)           # the slot returns to the allocator after the last layer's backward
+
+    On exit the object releases its buffer reference, so autograd's references alone keep it."""
+    slot = SavedSlot(nbytes)
+    _SLOT_STACK.append(slot)
+    try:
+        yield slot
+    finally:
+        _SLOT_STACK.pop()
+        slot.release()
 
 
 def is_available() -> bool:
@@ -265,11 +350,19 @@ class _KosmosMoeFn(torch.autograd.Function):
     """One KOSMOS forward launch and one backward launch; the saved state is autograd's."""
 
     @staticmethod
-    def forward(ctx, x, topk_weights, w1, w2, topk_idx32, inst, save, saved_rows, fuse_acc):
+    def forward(
+        ctx, x, topk_weights, w1, w2, topk_idx32, inst, save, saved_rows, fuse_acc, slot=None
+    ):
         # pylint: disable=missing-function-docstring
         y = torch.empty_like(x)
-        saved = inst.empty_saved(save, saved_rows)
-        inst.forward(x, w1, w2, topk_idx32, topk_weights, y, saved)
+        if slot is None:
+            saved = inst.empty_saved(save, saved_rows)
+            ctx.slot = None
+        else:
+            saved = inst.empty_saved_slot(save)
+            # The slot's tensors, not saved tensors: this reference is what keeps the slot alive.
+            ctx.slot = slot.tensors()
+        inst.forward(x, w1, w2, topk_idx32, topk_weights, y, saved, ctx.slot)
         ctx.inst = inst
         ctx.tier = saved.tier
         ctx.saved_rows = saved.rows
@@ -311,7 +404,10 @@ class _KosmosMoeFn(torch.autograd.Function):
         else:
             dw1 = torch.empty_like(w1)
             dw2 = torch.empty_like(w2)
-        inst.backward(saved, dy, x, w1, w2, topk_idx32, topk_weights, dx, dprobs, dw1, dw2, acc)
+        inst.backward(
+            saved, dy, x, w1, w2, topk_idx32, topk_weights, dx, dprobs, dw1, dw2, acc, ctx.slot
+        )
+        ctx.slot = None
         if acc:
             g1 = _after_main_grad(w1p)
             g2 = _after_main_grad(w2p)
@@ -323,6 +419,7 @@ class _KosmosMoeFn(torch.autograd.Function):
             _dtopk_weights(dprobs, topk_idx32) if needs[1] else None,
             g1,
             g2,
+            None,
             None,
             None,
             None,
@@ -344,6 +441,7 @@ def kosmos_moe(
     fuse_wgrad_accumulation: bool = False,
     capacity_rows: Optional[int] = None,
     wgcap: int = 256,
+    slot: Optional[SavedSlot] = None,
 ) -> torch.Tensor:
     """An expert-parallel MoE layer (routed experts, SwiGLU, bf16) as one KOSMOS kernel per pass.
 
@@ -386,6 +484,10 @@ def kosmos_moe(
         to 256). A routing that needs more runs correctly, in rounds, and slower (status bit 8).
     wgcap : int
         Workgroups per KOSMOS launch, in [9, 256]; fewer leave CUs to other kernels.
+    slot : SavedSlot, optional
+        Variant 2f (prototype): place ``Xp``, ``G`` and ``A`` in this microbatch's slot at their
+        actual size instead of per-call buffers (``saved_rows`` is then ignored); default: the
+        innermost :func:`saved_slot` block's, if any. ``save`` stays the most a call keeps.
 
     Returns
     -------
@@ -430,8 +532,10 @@ def kosmos_moe(
     topk_idx32 = _int32(topk_idx)
     training = torch.is_grad_enabled() and any(t.requires_grad for t in (x, topk_weights, w1, w2))
     if training:
+        if slot is None and _SLOT_STACK:
+            slot = _SLOT_STACK[-1]
         return _KosmosMoeFn.apply(
-            x, topk_weights, w1, w2, topk_idx32, inst, save, rows, fuse_wgrad_accumulation
+            x, topk_weights, w1, w2, topk_idx32, inst, save, rows, fuse_wgrad_accumulation, slot
         )
     # No backward will follow: nothing is kept.
     y = torch.empty_like(x)

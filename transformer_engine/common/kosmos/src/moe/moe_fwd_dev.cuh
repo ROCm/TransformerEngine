@@ -566,6 +566,11 @@ struct RouteSeg {
 constexpr int ROUTE_COUNTS_OFF = 256;
 constexpr int ROUTE_HDR_KEPT = 0, ROUTE_HDR_NR = 1, ROUTE_HDR_NROW = 2, ROUTE_HDR_MPAD = 3, ROUTE_HDR_MPADX = 4,
               ROUTE_HDR_STATUS = 5, ROUTE_HDR_EPOCH = 6, ROUTE_HDR_CROWS = 7, ROUTE_HDR_MAGIC = 8;
+// A slot call's (TrainApiCall::slot) record also holds where Xp, G and A sit in the slot and this rank's used units
+// after the call, in 256-byte units; ROUTE_HDR_SLOT is 1. Written only by a slot call, read only by its backward.
+constexpr int ROUTE_HDR_XPOFF = 9, ROUTE_HDR_GOFF = 10, ROUTE_HDR_AOFF = 11, ROUTE_HDR_SUSED = 12, ROUTE_HDR_SLOT = 13;
+// A slot's device state: used[d] (256-byte units, alike on every rank), then the calls placed.
+constexpr int SLOT_STATE_CALLS = 8, SLOT_STATE_N = 16;
 constexpr int ROUTE_MAGIC = 0x4B4D5632;
 // The instance's counters: copy claims and finished plan workgroups (forward), the start barrier (backward).
 constexpr int INST_CTR_CLAIM = 0, INST_CTR_LATE = 1, INST_CTR_BWD = 2, INST_CTR_N = 4;
@@ -576,12 +581,17 @@ constexpr int XP_GEMM1_PERIOD = 4, XP_GEMM1_BLOCKS = 3;
 
 // A training forward's operands: the caller's saved buffers (written by tier), the route record (null: inference), the
 // tier cap and the rows the buffers hold; the instance's counters and the record's table segments.
+// slot non-null (variant 2f): xp, g and a are null and the forward places them in the slot at its device state's cursor
+// (slot_place); sunits: the slot's 256-byte units.
 struct TrainApiCall {
   bf16 *xp, *g, *a, *y;
   uint8_t *route;
   int *ctr;
   const RouteSeg *seg;
   int nseg, tier, rows, off_slot;
+  uint8_t *slot;
+  int *sstate;
+  int sunits;
 };
 
 // The TrainApiCall in LDS: pointers (train_ptrs, TRAIN_PTR_*) and ints (train_ints, TRAIN_INT_*). From the first
@@ -589,10 +599,13 @@ struct TrainApiCall {
 // (TRAIN_PTR_A_OUT) and the fold copies Y (TRAIN_PTR_Y_OUT, null: nowhere).
 constexpr int TRAIN_PTR_XP = 0, TRAIN_PTR_G = 1, TRAIN_PTR_A = 2, TRAIN_PTR_Y = 3, TRAIN_PTR_ROUTE = 4,
               TRAIN_PTR_CTR = 5, TRAIN_PTR_SEG = 6, TRAIN_PTR_G_OUT = 7, TRAIN_PTR_A_OUT = 8, TRAIN_PTR_Y_OUT = 9,
-              TRAIN_PTR_N = 10;
+              TRAIN_PTR_SLOT = 10, TRAIN_PTR_SSTATE = 11, TRAIN_PTR_N = 12;
+// Slot calls: TRAIN_INT_SUNITS from the call; the offsets and every rank's used units after it (TRAIN_INT_SUSED + d)
+// from slot_place.
 constexpr int TRAIN_INT_NSEG = 0, TRAIN_INT_TIER = 1, TRAIN_INT_ROWS = 2, TRAIN_INT_OFFSLOT = 3, TRAIN_INT_KEPT = 4,
               TRAIN_INT_MPAD = 5, TRAIN_INT_MPADX = 6, TRAIN_INT_NR = 7, TRAIN_INT_CROWS = 8, TRAIN_INT_ITEM = 9,
-              TRAIN_INT_N = 10;
+              TRAIN_INT_SUNITS = 10, TRAIN_INT_XPOFF = 11, TRAIN_INT_GOFF = 12, TRAIN_INT_AOFF = 13,
+              TRAIN_INT_SUSED = 14, TRAIN_INT_N = TRAIN_INT_SUSED + MOE_EP;
 __device__ __forceinline__ unsigned long long (&train_ptrs())[TRAIN_PTR_N] {
   __shared__ unsigned long long s[TRAIN_PTR_N];
   return s;
@@ -633,6 +646,8 @@ struct MoeLayout {
   int colp[PLAN_MAXU], ppart[PLAN_MAXU], uofp[PLAN_MAXU];
   int cur, gr, ar;
   int nr, wa[MOE_EP], wb[MOE_EP], wn[MOE_EP], wo[MOE_EP], wm[SIG_STRIDE], cpar;
+  // Each rank's padded receive rows (plan_derive), for a slot call's decision.
+  int mp[MOE_EP];
 };
 
 typedef gl<bf16, 1, 1, -1, -1> FsGl;
@@ -680,6 +695,64 @@ __device__ __forceinline__ T *train_ptr(int i) {
 
 __device__ __forceinline__ int train_int(int i) {
   return __builtin_amdgcn_readfirstlane(*fs_lds(&train_ints()[i]));
+}
+
+// Variant 2f, a slot call's decision from the first pass's layout, by one thread (every workgroup's, alike): with
+// used[d] the slot's used units of rank d (256-byte units, the same on every rank), Xp is kept iff it fits on every
+// rank (tier 0 re-dispatches, so it must be alike everywhere); then each rank keeps G and A iff they fit on its own
+// copy. Sets this rank's Xp, G and A pointers at its cursor and every rank's used units after the call. Returns the
+// kept tier (rq: the call's tier cap).
+__device__ __forceinline__ int slot_place(const MoeLayout *L, int rq, int H, int I, int me) {
+  int *vi = train_ints();
+  unsigned long long *vp = train_ptrs();
+  const gint *st = fs_g((int *)vp[TRAIN_PTR_SSTATE]);
+  const long long cap = vi[TRAIN_INT_SUNITS];
+  // Units of Xp ((n + 1) H bf16, the zero row included), G (n 2I) and A (n I); exact as H and I are multiples of 256.
+  bool xp_ok = L->nr == 1 && rq >= 1;
+  for (int d = 0; d < MOE_EP; d++) {
+    xp_ok = xp_ok && st[d] + (L->mp[d] + 1ll) * H / 128 <= cap;
+  }
+  int kept = 0;
+  for (int d = 0; d < MOE_EP; d++) {
+    const long long n = L->mp[d];
+    const long long u = st[d];
+    const long long xu = (n + 1) * H / 128;
+    const long long gu = n * I / 64;
+    const long long au = n * I / 128;
+    const int kd = !xp_ok ? 0 : rq >= 2 && u + xu + gu + au <= cap ? 2 : 1;
+    vi[TRAIN_INT_SUSED + d] = (int)(u + (kd >= 1 ? xu : 0) + (kd == 2 ? gu + au : 0));
+    if (d == me) {
+      kept = kd;
+      vi[TRAIN_INT_XPOFF] = (int)u;
+      vi[TRAIN_INT_GOFF] = (int)(u + xu);
+      vi[TRAIN_INT_AOFF] = (int)(u + xu + gu);
+    }
+  }
+  const unsigned long long base = vp[TRAIN_PTR_SLOT];
+  vp[TRAIN_PTR_XP] = kept >= 1 ? base + (unsigned long long)vi[TRAIN_INT_XPOFF] * 256 : 0ull;
+  vp[TRAIN_PTR_G] = kept == 2 ? base + (unsigned long long)vi[TRAIN_INT_GOFF] * 256 : 0ull;
+  vp[TRAIN_PTR_A] = kept == 2 ? base + (unsigned long long)vi[TRAIN_INT_AOFF] * 256 : 0ull;
+  return kept;
+}
+
+// A slot call's last workgroup: the slot's state after the call (every workgroup has read it), and the offsets into the
+// record for the backward.
+__device__ __forceinline__ void slot_commit(int me) {
+  const int t = fs_tid();
+  const int *vi = train_ints();
+  gint *st = fs_g((int *)train_ptrs()[TRAIN_PTR_SSTATE]);
+  if (t < MOE_EP) {
+    st[t] = vi[TRAIN_INT_SUSED + t];
+  }
+  if (t == 0) {
+    st[SLOT_STATE_CALLS] = st[SLOT_STATE_CALLS] + 1;
+    gint *h = fs_g((int *)train_ptrs()[TRAIN_PTR_ROUTE]);
+    h[ROUTE_HDR_XPOFF] = vi[TRAIN_INT_XPOFF];
+    h[ROUTE_HDR_GOFF] = vi[TRAIN_INT_GOFF];
+    h[ROUTE_HDR_AOFF] = vi[TRAIN_INT_AOFF];
+    h[ROUTE_HDR_SUSED] = vi[TRAIN_INT_SUSED + me];
+    h[ROUTE_HDR_SLOT] = 1;
+  }
 }
 
 // 16-byte words [lo, hi) of src to dst, by the workgroup.
@@ -1625,6 +1698,9 @@ void moe_fwd_single(const FsGl A0, const bf16 *__restrict__ X, const bf16 *__res
     train_ints()[TRAIN_INT_NSEG] = call.nseg, train_ints()[TRAIN_INT_TIER] = call.tier,
         train_ints()[TRAIN_INT_ROWS] = call.rows;
     train_ints()[TRAIN_INT_OFFSLOT] = call.off_slot;
+    train_ptrs()[TRAIN_PTR_SLOT] = (unsigned long long)call.slot;
+    train_ptrs()[TRAIN_PTR_SSTATE] = (unsigned long long)call.sstate;
+    train_ints()[TRAIN_INT_SUNITS] = call.sunits;
   }
   __syncthreads();
   static_assert(PLAN_LAYOUT_OFF + sizeof(MoeLayout) <= sizeof(As), "the start phase's scratch fits in As");

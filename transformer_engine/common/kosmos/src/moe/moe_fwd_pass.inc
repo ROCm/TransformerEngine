@@ -32,7 +32,11 @@
         int *vi = train_ints();
         unsigned long long *vp = train_ptrs();
         const int rq = vp[TRAIN_PTR_ROUTE] ? vi[TRAIN_INT_TIER] : -1;
-        const int kept = rq < 0 ? -1 : L->nr > 1 || L->mpad_max > vi[TRAIN_INT_ROWS] ? 0 : rq;
+        int kept = rq < 0 ? -1 : L->nr > 1 || L->mpad_max > vi[TRAIN_INT_ROWS] ? 0 : rq;
+        if (rq >= 0 && vp[TRAIN_PTR_SLOT]) {
+          // A slot call: the slot's room decides instead of the rows (slot_place).
+          kept = slot_place(L, rq, ka->H, ka->I, ka->my_rank);
+        }
         vi[TRAIN_INT_KEPT] = kept;
         vi[TRAIN_INT_MPAD] = L->mpad, vi[TRAIN_INT_MPADX] = L->mpad_max, vi[TRAIN_INT_NR] = L->nr,
             vi[TRAIN_INT_CROWS] = L->crows;
@@ -702,6 +706,9 @@ FWD_RMID:
                      train_int(TRAIN_INT_TIER), train_int(TRAIN_INT_MPAD), train_int(TRAIN_INT_MPADX),
                      train_int(TRAIN_INT_NR), train_int(TRAIN_INT_CROWS),
                      (unsigned)fk_epoch<true>(epoch, s_kp, 0));
+    if (train_ptr<uint8_t>(TRAIN_PTR_SLOT) != nullptr && train_int(TRAIN_INT_KEPT) >= 0) {
+      slot_commit(rp->my_rank);
+    }
     fs_reset_words<true>(fs_g(tile_counter), NUM_XCDS_AFF + 1);
     fs_reset_words<true>(fs_g(rp->p.ctr), PC_N);
     fs_reset_words<true>(fs_g(rp->g2_ctr), 1);

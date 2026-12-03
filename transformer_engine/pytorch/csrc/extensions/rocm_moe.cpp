@@ -141,9 +141,10 @@ class RocmMoeInstance {
                const at::Tensor &topk_idx, const at::Tensor &topk_w, const at::Tensor &out,
                int tier, int rows, const std::optional<at::Tensor> &xp,
                const std::optional<at::Tensor> &g, const std::optional<at::Tensor> &a,
-               const std::optional<at::Tensor> &y, const std::optional<at::Tensor> &route) {
+               const std::optional<at::Tensor> &y, const std::optional<at::Tensor> &route,
+               const std::optional<at::Tensor> &slot, const std::optional<at::Tensor> &slot_state) {
     std::vector<TensorWrapper> keep;
-    NVTERocmMoeSaved sv = saved(tier, rows, xp, g, a, y, route, &keep);
+    NVTERocmMoeSaved sv = saved(tier, rows, xp, g, a, y, route, slot, slot_state, &keep);
     TensorWrapper tx = wrap(x, "x");
     TensorWrapper tw1 = wrap(w1, "w1");
     TensorWrapper tw2 = wrap(w2, "w2");
@@ -163,9 +164,10 @@ class RocmMoeInstance {
                 const std::optional<at::Tensor> &g, const std::optional<at::Tensor> &a,
                 const std::optional<at::Tensor> &y, const std::optional<at::Tensor> &route,
                 const at::Tensor &dx, const at::Tensor &dprobs, const at::Tensor &dw1,
-                const at::Tensor &dw2, int acc) {
+                const at::Tensor &dw2, int acc, const std::optional<at::Tensor> &slot,
+                const std::optional<at::Tensor> &slot_state) {
     std::vector<TensorWrapper> keep;
-    NVTERocmMoeSaved sv = saved(tier, rows, xp, g, a, y, route, &keep);
+    NVTERocmMoeSaved sv = saved(tier, rows, xp, g, a, y, route, slot, slot_state, &keep);
     TensorWrapper tdout = wrap(dout, "dout");
     TensorWrapper tx = wrap(x, "x");
     TensorWrapper tw1 = wrap(w1, "w1");
@@ -247,12 +249,14 @@ class RocmMoeInstance {
                                 const std::optional<at::Tensor> &a,
                                 const std::optional<at::Tensor> &y,
                                 const std::optional<at::Tensor> &route,
+                                const std::optional<at::Tensor> &slot,
+                                const std::optional<at::Tensor> &slot_state,
                                 std::vector<TensorWrapper> *keep) {
     NVTERocmMoeSaved sv{};
     sv.struct_size = sizeof(sv);
     sv.tier = tier;
     sv.rows = rows;
-    keep->reserve(5);
+    keep->reserve(7);
     auto t = [keep](const std::optional<at::Tensor> &o, const char *name) -> NVTETensor {
       if (!o.has_value()) {
         return nullptr;
@@ -265,6 +269,8 @@ class RocmMoeInstance {
     sv.a = t(a, "a");
     sv.y = t(y, "y");
     sv.route = t(route, "route");
+    sv.slot = t(slot, "slot");
+    sv.slot_state = t(slot_state, "slot_state");
     return sv;
   }
 
@@ -284,6 +290,7 @@ void register_rocm_moe_bindings(py::module_ &m) {
   mod.attr("SAVE_NONE") = static_cast<int>(kNVTERocmMoeSaveNone);
   mod.attr("SAVE_XP") = static_cast<int>(kNVTERocmMoeSaveXp);
   mod.attr("SAVE_ALL") = static_cast<int>(kNVTERocmMoeSaveAll);
+  mod.attr("SLOT_STATE_INTS") = NVTE_ROCM_MOE_SLOT_STATE_INTS;
   mod.def("symmetric_buffer_bytes", &symmetric_buffer_bytes, py::arg("H"), py::arg("I"),
           py::arg("E_loc"), py::arg("k"), py::arg("T"), py::arg("capacity_rows"),
           py::arg("wgcap") = 256, py::arg("act") = static_cast<int>(kNVTERocmMoeSwiGLU),
@@ -299,11 +306,13 @@ void register_rocm_moe_bindings(py::module_ &m) {
       .def("saved_bytes", &RocmMoeInstance::saved_bytes, py::arg("rows"))
       .def("forward", &RocmMoeInstance::forward, py::arg("x"), py::arg("w1"), py::arg("w2"),
            py::arg("topk_idx"), py::arg("topk_w"), py::arg("out"), py::arg("tier"), py::arg("rows"),
-           py::arg("xp"), py::arg("g"), py::arg("a"), py::arg("y"), py::arg("route"))
+           py::arg("xp"), py::arg("g"), py::arg("a"), py::arg("y"), py::arg("route"),
+           py::arg("slot") = py::none(), py::arg("slot_state") = py::none())
       .def("backward", &RocmMoeInstance::backward, py::arg("dout"), py::arg("x"), py::arg("w1"),
            py::arg("w2"), py::arg("topk_idx"), py::arg("topk_w"), py::arg("tier"), py::arg("rows"),
            py::arg("xp"), py::arg("g"), py::arg("a"), py::arg("y"), py::arg("route"), py::arg("dx"),
-           py::arg("dprobs"), py::arg("dw1"), py::arg("dw2"), py::arg("acc"))
+           py::arg("dprobs"), py::arg("dw1"), py::arg("dw2"), py::arg("acc"),
+           py::arg("slot") = py::none(), py::arg("slot_state") = py::none())
       .def("status", &RocmMoeInstance::status)
       .def("info", &RocmMoeInstance::info)
       .def("error", &RocmMoeInstance::error)

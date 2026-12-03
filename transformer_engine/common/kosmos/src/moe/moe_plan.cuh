@@ -419,6 +419,9 @@ __device__ __forceinline__ void plan_derive(FsArgsC *a, MoeLayout *L, CS cs, int
     L->mpad_max = mx, L->ovf = ovf, L->mpad = ovf ? 0 : mine;
     L->drows = td, L->crows = tr;
     L->cur = L->gr = L->ar = 0;
+    for (int d = 0; d < MOE_EP; d++) {
+      L->mp[d] = (d + 1 < MOE_EP ? L->pof[(d + 1) * E] : tp) - L->pof[d * E];
+    }
     if (a->pool) {
       const int cur = fs_g(a->pool)[0], R = (ovf ? 0 : mx) + BLOCK_ROW;
       L->cur = cur, L->gr = cur + R, L->ar = pool_a_row(cur, R, a->pgq);

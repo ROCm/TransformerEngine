@@ -107,7 +107,18 @@ typedef struct {
   NVTETensor a;     /*!< activation */
   NVTETensor y;     /*!< GEMM2's output per routed token; always */
   NVTETensor route; /*!< the route record: layout, receive slots, the tier kept, status; always */
+  /*! Variant 2f (prototype): a kNVTEByte slot shared by the calls of one microbatch, or null. Set: xp, g
+   *  and a are null, rows is ignored, and the forward places Xp, G and A in the slot at this rank's
+   *  cursor (actual size); it keeps Xp iff it fits on every rank, G and A iff they also fit on this
+   *  rank. slot_state: kNVTEInt32 [NVTE_ROCM_MOE_SLOT_STATE_INTS], zero for a new slot. The same slot
+   *  bytes, calls and order on every rank. */
+  NVTETensor slot;
+  NVTETensor slot_state;
 } NVTERocmMoeSaved;
+
+/*! \brief Ints of a slot's device state (NVTERocmMoeSaved::slot_state): every rank's used bytes / 256,
+ *         then the calls placed. */
+#define NVTE_ROCM_MOE_SLOT_STATE_INTS 16
 
 /*! \brief Bytes of each saved buffer. */
 typedef struct {

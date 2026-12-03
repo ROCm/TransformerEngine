@@ -375,6 +375,15 @@ class KosmosInstance:
         ]
         return SavedState(tier, rows, *bufs)
 
+    def empty_saved_slot(self, save: str) -> SavedState:
+        """A slot call's per-call buffers, ``y`` and ``route`` only: ``xp``, ``g`` and ``a`` go into
+        the slot (variant 2f). ``rows`` is the capacity, ignored by a slot call."""
+        tier = self.tier(save)
+        nbytes = self.saved_bytes(self.capacity_rows)
+        y = torch.empty(nbytes["y"], dtype=torch.uint8, device=self.device)
+        route = torch.empty(nbytes["route"], dtype=torch.uint8, device=self.device)
+        return SavedState(tier, self.capacity_rows, None, None, None, y, route)
+
     def saved_bytes_per_call(self, rows: int) -> Dict[str, int]:
         """Caching-allocator bytes one training call keeps until its backward, per save tier."""
         nb = self.saved_bytes(rows)
@@ -387,22 +396,39 @@ class KosmosInstance:
     # ------------------------------------------------------------------ #
     # calls (each enqueues one KOSMOS kernel on the current stream)
     # ------------------------------------------------------------------ #
-    def forward(self, x, w1, w2, topk_idx32, topk_w, out, saved: Optional[SavedState]) -> None:
+    def forward(
+        self, x, w1, w2, topk_idx32, topk_w, out, saved: Optional[SavedState], slot=None
+    ) -> None:
         """A training forward (``saved`` given) or an inference forward (``saved`` None: nothing
-        is kept)."""
+        is kept). ``slot``: ``(buffer, state)`` of a slot call (variant 2f), else None."""
         inst = self._live()
         if saved is None:
             tier, rows, bufs = -1, 0, (None,) * len(_SAVED_NAMES)
         else:
             tier, rows, bufs = saved.tier, saved.rows, saved.buffers()
-        inst.forward(x, w1, w2, topk_idx32, topk_w, out, tier, rows, *bufs)
+        sl = (None, None) if slot is None else slot
+        inst.forward(x, w1, w2, topk_idx32, topk_w, out, tier, rows, *bufs, *sl)
 
     def backward(
-        self, saved: SavedState, dout, x, w1, w2, topk_idx32, topk_w, dx, dprobs, dw1, dw2, acc
+        self,
+        saved: SavedState,
+        dout,
+        x,
+        w1,
+        w2,
+        topk_idx32,
+        topk_w,
+        dx,
+        dprobs,
+        dw1,
+        dw2,
+        acc,
+        slot=None,
     ) -> None:
         """The backward of the forward that filled ``saved``; ``acc`` 0 writes bf16 ``dw1`` /
-        ``dw2``, 1 adds into fp32 buffers, 2 adds into bf16 buffers."""
+        ``dw2``, 1 adds into fp32 buffers, 2 adds into bf16 buffers. ``slot``: the forward's."""
         inst = self._live()
+        sl = (None, None) if slot is None else slot
         inst.backward(
             dout,
             x,
@@ -418,6 +444,7 @@ class KosmosInstance:
             dw1,
             dw2,
             acc,
+            *sl,
         )
 
     # ------------------------------------------------------------------ #

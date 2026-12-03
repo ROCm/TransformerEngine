@@ -74,6 +74,15 @@ struct KosmosMoeSavedBytes {
 hipError_t kosmos_moe_saved_bytes(const KosmosMoeConfig *cfg, int rows, KosmosMoeSavedBytes *bytes);
 
 // One forward's saved state, caller-owned. Every pointer 256-byte aligned; tier and rows equal on every rank.
+//
+// slot non-null (variant 2f, actual-size placement): xp, g and a are null and rows is ignored. The forward places this
+// rank's Xp, G and A in slot at a cursor in slot_state (int32[KOSMOS_MOE_SLOT_STATE_INTS], zero for a new slot),
+// advanced by this rank's actual padded rows. It keeps Xp iff Xp fits on every rank (the decision is alike on every
+// rank: slot_state holds every rank's used bytes, updated alike from the count matrix), and G and A iff they also fit
+// on this rank; else less (status 16 or 32), never more than tier. The offsets go into route; the backward reads them
+// back and must get the same slot (it may have moved as a whole). Every rank issues the same slot calls in the same
+// order with the same slot_bytes. The cursor never moves back: a new slot (or slot_state zeroed) starts from 0.
+constexpr int KOSMOS_MOE_SLOT_STATE_INTS = 16;
 struct KosmosMoeSaved {
   int tier;     // the most the forward may keep: KOSMOS_MOE_SAVE_*
   int rows;     // the rows xp, g, a were sized for
@@ -82,6 +91,9 @@ struct KosmosMoeSaved {
   void *a;      // may be null when tier < ALL
   void *y;      // Y by token slot t k + j; always
   void *route;  // the route record: routing layout, receive slots, the tier kept, the call's status; always
+  void *slot;       // null: per-call buffers xp, g, a
+  int *slot_state;  // the slot's device state (slot set)
+  size_t slot_bytes;
 };
 
 // One launch. saved null: inference, nothing kept. The forward keeps saved->tier if its rows fit saved->rows and it
