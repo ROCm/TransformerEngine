@@ -438,8 +438,8 @@ __global__ void compute_fp4_alpha_vector_kernel(float alpha_in, const float* __r
   }
 }
 
-// Fused NVFP4 native-GEMM prep in a single launch: re-lay both operands' FP8 (E4M3) block scales
-// into the layout hipBLASLt reads and compute the per-tensor correction c0 on device.
+// Fused NVFP4 native-GEMM prep in a single launch: re-lay both operands' FP8 (E4M3 or UE5M3) block
+// scales into the layout hipBLASLt reads and compute the per-tensor correction c0 on device.
 //
 // hipBLASLt reads the scales K-tiled: a stack of ceil(k/128) slabs (K-tile outer), each slab
 // [dim x 8] row-major with block stride 8 (one 128-element K-tile == 8 blocks of 16), dim rows tall
@@ -642,8 +642,8 @@ GemmParam CanonicalizeGemmInput(const transformer_engine::Tensor &A, const cubla
 // Prepare a native (gfx1250) NVFP4 hipBLASLt GEMM: swizzle the block scales and compute the
 // per-tensor amax correction on device.
 //
-// hipBLASLt applies the FP8 (E4M3) block scales. A single fused kernel swizzles both operands'
-// scales and forms
+// hipBLASLt applies the FP8 (E4M3 or UE5M3) block scales. A single fused kernel swizzles both
+// operands' scales and forms
 //   c0 = alpha * amax_A * amax_B / (fp4_max^2 * fp8_max_A * fp8_max_B)
 // in device memory. c0 is then used as the GEMM alpha, so the GEMM computes c0*(A*B) + beta*C in
 // its fp32 accumulator with a single round to the output dtype (matching the reference addmm).
@@ -670,9 +670,9 @@ static void setup_nvfp4_gemm_native(
       ? reinterpret_cast<const float*>(inputB.amax.dptr)
       : reinterpret_cast<const float*>(inputB.columnwise_amax.dptr);
 
-  // hipBLASLt reads the FP8 (E4M3) block scales in a K-tiled layout, not the row-major layout TE
-  // emits. Source buffer selection mirrors CanonicalizeGemmInput's NVFP4 branch; TE's originals are
-  // left untouched.
+  // hipBLASLt reads the FP8 (E4M3 or UE5M3) block scales in a K-tiled layout, not the row-major
+  // layout TE emits. Source buffer selection mirrors CanonicalizeGemmInput's NVFP4 branch; TE's
+  // originals are left untouched.
   const auto& a_sinv = (transa == CUBLAS_OP_T) ? inputA.scale_inv : inputA.columnwise_scale_inv;
   const auto& b_sinv = (transb == CUBLAS_OP_N) ? inputB.scale_inv : inputB.columnwise_scale_inv;
   NVTE_CHECK(a_sinv.shape.size() == 2 && b_sinv.shape.size() == 2,
@@ -1180,6 +1180,9 @@ public:
     size_t ws_size_min;
     size_t ws_size_max;
     bool device_scalar_alpha = false;  // Native NVFP4: algo was selected with a device scalar alpha
+    // Pick of an accumulating GEMM whose tuning was skipped. It's kept apart from the other entries and isn't saved, so
+    // a later GEMM of the shape without accumulation still tunes it.
+    bool untuned = false;
     Algo(): algo(), index(-1), algoId(), ws_size_min(0), ws_size_max(0) {}
     Algo(int idx, int64_t id, size_t ws_min, size_t ws_max): algo(), index(idx), algoId(id), ws_size_min(ws_min), ws_size_max(ws_max) {}
     inline bool hasId() { return index>=0; } const
@@ -1189,10 +1192,19 @@ public:
     }
   };
 
-  bool find(const Key &cfg, size_t ws_size, Algo &algo)
+  bool find(const Key &cfg, size_t ws_size, Algo &algo, bool accumulate = false)
   {
     std::lock_guard<std::mutex> lock(mt);
-    if (auto *pentry = find_(cfg, ws_size, ws_size); pentry != nullptr)
+    auto *pentry = find_(cfg, ws_size, ws_size);
+    // An accumulating GEMM falls back to its untuned pick, e.g. when a loaded algo couldn't be resolved
+    if (accumulate && (pentry == nullptr || !pentry->algo.has_value()))
+    {
+      if (auto *puntuned = find_(cfg, ws_size, ws_size, true); puntuned != nullptr)
+      {
+        pentry = puntuned;
+      }
+    }
+    if (pentry != nullptr)
     {
       algo = *pentry;
       return true;
@@ -1207,12 +1219,25 @@ public:
     NVTE_CHECK(ws_size_max >= ws_size_min, "Invalid WS size");
     std::lock_guard<std::mutex> lock(mt);
 
+    if (algo.untuned)
+    {
+      d.emplace(cfg, algo);
+      return;
+    }
+
     //Remove overlapping with existing entries;
     while (auto* pentry = find_(cfg, ws_size_min, ws_size_max)) {
       if (pentry->ws_size_min <= ws_size_min && pentry->ws_size_max >= ws_size_max)
       {
+        // Resolving a loaded algo only fills in algo, which isn't saved, so the file may not need rewriting
+        const bool changed = pentry->algoId != algo.algoId || pentry->index != algo.index ||
+                             pentry->ws_size_min != algo.ws_size_min || pentry->ws_size_max != algo.ws_size_max ||
+                             pentry->device_scalar_alpha != algo.device_scalar_alpha;
         *pentry = algo;
-        save_();
+        if (changed)
+        {
+          save_();
+        }
         return;
       }
 
@@ -1250,12 +1275,13 @@ public:
 
 protected:
 
-  Algo* find_(const Key &cfg, size_t ws_min, size_t ws_max)
+  // Untuned entries are only found when asked for, so they don't take part in merging the WS size ranges of the others
+  Algo* find_(const Key &cfg, size_t ws_min, size_t ws_max, bool untuned = false)
   {
     const auto key_range = d.equal_range(cfg);
     for (auto i = key_range.first; i != key_range.second; i++)
     {
-      if (ws_min <= i->second.ws_size_max && ws_max >= i->second.ws_size_min)
+      if (i->second.untuned == untuned && ws_min <= i->second.ws_size_max && ws_max >= i->second.ws_size_min)
       {
         return &i->second;
       }
@@ -1475,7 +1501,7 @@ protected:
 
   void save_(const Key &cfg, const Algo &algo)
   {
-    if (!can_save_())
+    if (algo.untuned || !can_save_())
     {
       return;
     }
@@ -1577,8 +1603,11 @@ static bool use_device_scalar_alpha(hipblasLtHandle_t handle, hipblasLtMatmulDes
       const std::string d_type(typeNameMapper.getName(cfg.d_type));
       const std::string epilogue(cfg.epilogue == HIPBLASLT_EPILOGUE_DEFAULT
                                      ? "none" : epilogueNameMapper.getName(cfg.epilogue));
-      NVTE_WARN("hipBLASLt has no device scalar alpha kernel for NVFP4 GEMM d_type=", d_type,
-                " epilogue=", epilogue, " (first seen at m=", cfg.m, " n=", cfg.n, " k=", cfg.k,
+      const char* scales =
+          cfg.scaling_mode == HIPBLASLT_MATMUL_MATRIX_SCALE_VEC16_UE4M3 ? "E4M3" : "UE5M3";
+      NVTE_WARN("hipBLASLt has no device scalar alpha kernel for NVFP4 GEMM scales=", scales,
+                " d_type=", d_type, " epilogue=", epilogue, " (first seen at m=", cfg.m,
+                " n=", cfg.n, " k=", cfg.k,
                 "); falling back to host alpha, which synchronizes the stream on every call.");
     }
   }
@@ -1619,7 +1648,7 @@ void hipblaslt_gemm(const Tensor *inputA,
 
   GemmParam param = CanonicalizeGemmInput(*inputA, transa, *inputB, transb, m, n, k);
 
-  // NVFP4 GEMM. On gfx1250 hipBLASLt consumes the FP4 (E2M1) data and the FP8 (E4M3)
+  // NVFP4 GEMM. On gfx1250 hipBLASLt consumes the FP4 (E2M1) data and the FP8 (E4M3 or UE5M3)
   // per-16-element block scales natively, so we hand the operands to the GEMM unchanged.
   // On every other architecture hipBLASLt cannot consume the block scales, so we fall
   // back to dequantizing FP4 -> BF16 (block scales only) and running a standard BF16 GEMM.
@@ -1962,8 +1991,10 @@ void hipblaslt_gemm(const Tensor *inputA,
     m, n, k, param.lda, param.ldb, ldd, param.transA, param.transB, scaling_mode, epilogue,
     use_nvfp4 && !use_nvfp4_native);
 
+  // C aliases D, so a GEMM with beta != 0 accumulates into its output
+  const bool accumulate = beta != 0.0f;
   GemmAlgoCache::Algo cached_algo;
-  algoCache.find(gemm_cfg, workspaceSize, cached_algo);
+  algoCache.find(gemm_cfg, workspaceSize, cached_algo, accumulate);
 
   // Native NVFP4: put the alpha mode on the matmul descriptor; std::nullopt probes hipBLASLt.
   auto set_nvfp4_alpha_mode = [&](std::optional<bool> device_scalar_alpha) {
@@ -2011,12 +2042,11 @@ void hipblaslt_gemm(const Tensor *inputA,
           ws_size_min
         )) {
 
-          if (ws_size_min <= workspaceSize && ws_size_min <= algo_arr[0].workspaceSize) {
+          if (ws_size_min <= workspaceSize) {
             cached_algo.algo = algo_arr[0].algo;
-            if (cached_algo.ws_size_min != algo_arr[0].workspaceSize) {
-              cached_algo.ws_size_min = algo_arr[0].workspaceSize;
-              algoCache.store(gemm_cfg, cached_algo);
-            }
+            // Only narrow the loaded range, so the store updates the loaded entry in place.
+            cached_algo.ws_size_min = std::max(cached_algo.ws_size_min, ws_size_min);
+            algoCache.store(gemm_cfg, cached_algo);
           }
         }
       }
@@ -2031,37 +2061,44 @@ void hipblaslt_gemm(const Tensor *inputA,
       }
     }
 
-    int firstAlgo = getIntEnv("TE_HIPBLASLT_ALGO_SELECTION", 0, 0);
-    int tuneLoopCount = getIntEnv("TE_HIPBLASLT_TUNING_RUN_COUNT", 0, 0);
-    int algoTuneCount = 1;
-    std::vector<hipblasLtMatmulHeuristicResult_t> algoArr;
-
-    if (tuneLoopCount)
-    {
-      /* HIPBLASLT may return hundreds of algos for some configs
-       * Limit amount by default. User may override with env
-       */
-      static const int defaultAlgoCount = 16;
-      algoTuneCount = getIntEnv("TE_HIPBLASLT_TUNING_ALGO_COUNT", defaultAlgoCount, 1);
-    }
-    algoTuneCount += firstAlgo;
-    algoArr.resize(algoTuneCount);
-
-    NVTE_CHECK_HIPBLASLT(hipblasLtMatmulPreferenceCreate(&preference));
-    NVTE_CHECK_HIPBLASLT(hipblasLtMatmulPreferenceSetAttribute(
-                            preference, HIPBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES,
-                            &workspaceSize, sizeof(workspaceSize)));
-
-    NVTE_CHECK_HIPBLASLT(hipblasLtMatmulAlgoGetHeuristic(handle, operationDesc, Adesc, Bdesc, Cdesc,
-                                                    Ddesc, preference, algoTuneCount, algoArr.data(),
-                                                    &algoTuneCount));
-    algoArr.resize(algoTuneCount);
-
-    NVTE_CHECK_HIPBLASLT(hipblasLtMatmulPreferenceDestroy(preference));
-
     //No suitable entry in autotune cache or could not find matched algo in hipBLASLt results
     if (!cached_algo.algo.has_value())
     {
+      int firstAlgo = getIntEnv("TE_HIPBLASLT_ALGO_SELECTION", 0, 0);
+      int tuneLoopCount = getIntEnv("TE_HIPBLASLT_TUNING_RUN_COUNT", 0, 0);
+      // Timing the candidates of an accumulating GEMM would add A*B into its output again on every run
+      const bool skipTuning = tuneLoopCount > 0 && accumulate;
+      if (skipTuning)
+      {
+        tuneLoopCount = 0;
+        std::cout << "[WARNING] Skip hipBLASLt algo tuning for accumulating GEMM (beta != 0) m=" << m << " n=" << n
+                  << " k=" << k << "; its untuned algo is used and not saved" << std::endl;
+      }
+      int algoTuneCount = 1;
+      std::vector<hipblasLtMatmulHeuristicResult_t> algoArr;
+
+      if (tuneLoopCount)
+      {
+        /* HIPBLASLT may return hundreds of algos for some configs
+         * Limit amount by default. User may override with env
+         */
+        static const int defaultAlgoCount = 16;
+        algoTuneCount = getIntEnv("TE_HIPBLASLT_TUNING_ALGO_COUNT", defaultAlgoCount, 1);
+      }
+      algoTuneCount += firstAlgo;
+      algoArr.resize(algoTuneCount);
+
+      NVTE_CHECK_HIPBLASLT(hipblasLtMatmulPreferenceCreate(&preference));
+      NVTE_CHECK_HIPBLASLT(hipblasLtMatmulPreferenceSetAttribute(
+                              preference, HIPBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES,
+                              &workspaceSize, sizeof(workspaceSize)));
+
+      NVTE_CHECK_HIPBLASLT(hipblasLtMatmulAlgoGetHeuristic(handle, operationDesc, Adesc, Bdesc, Cdesc,
+                                                      Ddesc, preference, algoTuneCount, algoArr.data(),
+                                                      &algoTuneCount));
+      algoArr.resize(algoTuneCount);
+
+      NVTE_CHECK_HIPBLASLT(hipblasLtMatmulPreferenceDestroy(preference));
 
       int bestAlgo = -1;
       if (tuneLoopCount > 0)
@@ -2157,6 +2194,7 @@ void hipblaslt_gemm(const Tensor *inputA,
       cached_algo.algoId = cached_algo.getAlgoId(algoArr[bestAlgo].algo);
       cached_algo.ws_size_min = algoArr[bestAlgo].workspaceSize;
       cached_algo.ws_size_max = workspaceSize;
+      cached_algo.untuned = skipTuning;
 
       algoCache.store(gemm_cfg, cached_algo);
     }
