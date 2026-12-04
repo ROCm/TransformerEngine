@@ -77,13 +77,22 @@ regexes = [
 ]
 
 [[allowlists]]
-description = "TE dtype identifiers containing 'token' (e.g. max_token_dtype)"
-# generic-api-key keys on "token" in the identifier and flags the NVTEDType
-# enum value (kNVTEFloat32, ...) assigned to it as a secret. Anchor on the
-# `<...>token_dtype =` identifier so real token assignments still fire.
+description = "TE-specific identifiers generic-api-key misreads as secrets"
+# generic-api-key keys on the words "token"/"key" in an identifier plus a
+# following assignment-like operator (=, ->, ...), and TE has two recurring,
+# non-secret shapes that trip it:
+#   - `<...>token_dtype =`: the NVTEDType enum value (kNVTEFloat32, ...)
+#     assigned to a dtype variable (e.g. max_token_dtype).
+#   - `<key|value>_mxfp8 ->`: a pointer-member access on an MXFP8Quantizer*
+#     (apply_rope.cpp's `key_mxfp8->with_2d_quantization` /
+#     `value_mxfp8->with_2d_quantization`), where the rule's operator class
+#     also matches `->`, not just `=`.
+# Anchor on each identifier (+ its operator) so real token/key assignments
+# elsewhere still fire.
 regexTarget = "match"
 regexes = [
   '''(?i)token_dtype\s*=''',
+  '''\b(?:key|value)_mxfp8\s*->''',
 ]
 
 [[allowlists]]
