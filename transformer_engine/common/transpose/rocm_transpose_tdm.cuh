@@ -8,8 +8,8 @@
 
 // gfx1250 transpose of 1-, 2- and 4-byte elements with the Tensor Data Mover. A workgroup transposes a chunk of
 // WAVES * BAND_ROWS rows by CHUNK_BYTES bytes: each wave TDM-loads a BAND_ROWS-row band, its lanes transpose 4x4-byte
-// blocks into the chunk's transpose in LDS, and after a barrier each wave stores its share of it (tdm::store_2d).
-// Expects its includer to have included the HIP runtime and common.h.
+// blocks into the chunk's transpose in LDS, and after a barrier each wave TDM-stores its share of it. Expects its
+// includer to have included the HIP runtime and common.h.
 
 #include <cstddef>
 #include <cstdint>
@@ -39,7 +39,7 @@ __global__ void __launch_bounds__(WAVES * WAVE_SIZE)
   constexpr uint32_t ELEMS      = 4 / sizeof(T);  // elements of a band row per lane
   constexpr uint32_t T_ROWS     = COLS / WAVES;   // rows of the chunk's transpose each wave stores
   __shared__ alignas(128) T in_sh[WAVES][BAND_ROWS][COLS];
-  // tdm::store_2d reads LDS densely, so the transpose cannot be padded against bank conflicts.
+  // TDM stores read LDS densely, so the transpose cannot be padded against bank conflicts.
   __shared__ alignas(128) T t_sh[WAVES][T_ROWS][CHUNK_ROWS];
 
   const int wave           = __builtin_amdgcn_readfirstlane(threadIdx.x / WAVE_SIZE);
@@ -91,7 +91,7 @@ void launch_waves(const T *input, T *output, const size_t rows, const size_t col
 //
 // The transposed rows are 4 * BAND_ROWS elements long, which is 128 bytes for 1-byte elements. With wide, those take
 // 8 waves, for 256-byte rows. That works around the MI450 L2 (gfx1250 B0), which reads a 256-byte line from memory
-// before writing part of it but streams whole lines: 16384^2 bytes transpose in 44 instead of 54 us there.
+// before writing part of it but streams whole lines: 16384^2 bytes transpose in 41 instead of 53 us there.
 template <typename T>
 void launch(const T *input, T *output, const size_t rows, const size_t cols, const float *noop,
             hipStream_t stream, const bool wide = false) {

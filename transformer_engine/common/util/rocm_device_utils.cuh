@@ -250,6 +250,28 @@ namespace detail {
 typedef uint32_t u32x4 __attribute__((ext_vector_type(4)));
 typedef uint32_t u32x8 __attribute__((ext_vector_type(8)));
 
+// Completes the workgroup's LDS writes that are still queued, leaving the contents of lds, any LDS
+// address of the workgroup. Works around an MI450 hardware issue: s_wait_dscnt 0 can return while
+// DS stores still wait in the LDS write queue, which the TDM does not wait for. A TDM store can then
+// read the bytes from before such a store (the BF16 TDM transpose did on gfx1250 B0), and a queued
+// store, also one of the workgroup that had the LDS before, can overwrite a TDM load. Six lanes OR 0
+// into one dword, and the wait then completes the queued writes of all waves, as ck_tile's
+// lds_flush does (ROCm/rocm-libraries#16942). Needs lanes 0 to 5 of the wave active.
+__device__ __forceinline__ void lds_flush(const void *lds) {
+  const uint32_t address = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(lds));
+  const uint32_t zero = 0;
+  uint32_t exec_saved;
+  asm volatile(
+      "s_mov_b32 %0, exec_lo\n"
+      "s_mov_b32 exec_lo, 0x3f\n"
+      "ds_or_b32 %1, %2\n"
+      "s_mov_b32 exec_lo, %0\n"
+      "s_wait_dscnt 0x0"
+      : "=&s"(exec_saved)
+      : "v"(address), "v"(zero)
+      : "memory");
+}
+
 template <bool STORE, typename T, size_t TILE_ROWS, size_t TILE_COLS>
 __device__ __forceinline__ void copy_2d(const T (&lds)[TILE_ROWS][TILE_COLS], const T *gmem,
                                         uint32_t rows, uint32_t cols, uint64_t ld, uint32_t row,
@@ -294,8 +316,8 @@ __device__ __forceinline__ void copy_2d(const T (&lds)[TILE_ROWS][TILE_COLS], co
   const u32x4 z4 = {0, 0, 0, 0};
   const u32x8 z8 = {0, 0, 0, 0, 0, 0, 0, 0};
 
-  // The TDM does not order against this wave's outstanding LDS accesses.
-  asm volatile("s_wait_dscnt 0x0" ::: "memory");
+  // The TDM does not order against this wave's outstanding LDS accesses, nor against queued ones.
+  lds_flush(&lds);
   if constexpr (STORE) {
     __builtin_amdgcn_tensor_store_from_lds(g0, g1, z4, z4, z8, 0);
   } else {
@@ -315,82 +337,17 @@ __device__ __forceinline__ void load_2d(T (&lds)[TILE_ROWS][TILE_COLS], const T 
   detail::copy_2d<false>(lds, gmem, rows, cols, ld, row, col);
 }
 
-namespace detail {
-
-// Copies the first n_rows rows and n_cols columns of the tile to dst, whose rows are ld elements
-// apart, in words of V: lane l copies words l, l + 32, ... of the tile in row-major order. The
-// tile's rows, the n_cols columns, ld and dst are whole aligned words. 16-byte words unroll, so
-// that the LDS reads go out back to back.
-template <typename V, typename T, size_t TILE_ROWS, size_t TILE_COLS>
-__device__ __forceinline__ void store_words(T *dst, const T (&lds)[TILE_ROWS][TILE_COLS],
-                                            const uint64_t ld, const uint32_t n_rows,
-                                            const uint32_t n_cols) {
-  constexpr uint32_t ROW_WORDS = TILE_COLS * sizeof(T) / sizeof(V);
-  constexpr uint32_t WORDS = TILE_ROWS * ROW_WORDS;
-  const uint32_t words = n_cols * sizeof(T) / sizeof(V);
-  const uint32_t lane = __lane_id();
-  const auto copy = [&](const uint32_t i) {
-    const uint32_t r = i / ROW_WORDS;
-    const uint32_t c = i % ROW_WORDS;
-    if ((WORDS % ROCM_CT_WARP_SIZE == 0 || i < WORDS) && r < n_rows && c < words) {
-      reinterpret_cast<V *>(dst + r * ld)[c] = reinterpret_cast<const V *>(lds[r])[c];
-    }
-  };
-  if constexpr (sizeof(V) == 16) {
-#pragma unroll
-    for (uint32_t i = 0; i < WORDS; i += ROCM_CT_WARP_SIZE) {
-      copy(i + lane);
-    }
-  } else {
-    for (uint32_t i = 0; i < WORDS; i += ROCM_CT_WARP_SIZE) {
-      copy(i + lane);
-    }
-  }
-}
-
-}  // namespace detail
-
 // Inverse of load_2d: elements outside the tensor are not written. lds must stay unmodified
 // until wait() returns.
-//
-// Works around an MI450 hardware bug: a TDM store can write stale data, and AMD advises against
-// TDM stores for now. On gfx1250 B0, the BF16 TDM transpose now and then stored stale data while
-// other kernels ran on the GPU. So the wave copies the tile with regular stores, 16 bytes per lane
-// where the tile and the destination allow. NVTE_ROCM_TDM_STORES brings back the TDM store.
 template <typename T, size_t TILE_ROWS, size_t TILE_COLS>
 __device__ __forceinline__ void store_2d(T *gmem, const T (&lds)[TILE_ROWS][TILE_COLS],
                                          uint32_t rows, uint32_t cols, uint64_t ld, uint32_t row,
                                          uint32_t col) {
-#ifdef NVTE_ROCM_TDM_STORES
   detail::copy_2d<true>(lds, gmem, rows, cols, ld, row, col);
-#else
-  // The lanes copy what other lanes of the wave wrote to lds.
-  asm volatile("" ::: "memory");
-  constexpr uint32_t MAX_ROWS = TILE_ROWS;
-  constexpr uint32_t MAX_COLS = TILE_COLS;
-  const uint32_t n_rows = row < rows ? (rows - row < MAX_ROWS ? rows - row : MAX_ROWS) : 0;
-  const uint32_t n_cols = col < cols ? (cols - col < MAX_COLS ? cols - col : MAX_COLS) : 0;
-  T *const dst = gmem + row * ld + col;
-  const uint64_t offsets = reinterpret_cast<uintptr_t>(dst) | reinterpret_cast<uintptr_t>(lds) |
-                           ld * sizeof(T) | n_cols * sizeof(T);
-  if constexpr (TILE_COLS * sizeof(T) % 16 == 0) {
-    if (offsets % 16 == 0) {
-      detail::store_words<uint4>(dst, lds, ld, n_rows, n_cols);
-      return;
-    }
-  }
-  if constexpr (TILE_COLS * sizeof(T) % 8 == 0 && sizeof(T) < 8) {
-    if (offsets % 8 == 0) {
-      detail::store_words<uint2>(dst, lds, ld, n_rows, n_cols);
-      return;
-    }
-  }
-  detail::store_words<T>(dst, lds, ld, n_rows, n_cols);
-#endif
 }
 
 // Waits until at most N copies issued by this wave are in flight. Other waves of the block see
-// the loaded data only after a subsequent barrier. Without NVTE_ROCM_TDM_STORES, only loads count.
+// the loaded data only after a subsequent barrier.
 template <int N>
 __device__ __forceinline__ void wait() {
   __builtin_amdgcn_s_wait_tensorcnt(N);
@@ -398,7 +355,7 @@ __device__ __forceinline__ void wait() {
 }
 
 // Writes the transpose of a lane's block of 4 rows by 4 bytes, one row per word of packed, into the
-// dense LDS tile t that tdm::store_2d then writes: row x0 + j of t gets column j of the block at
+// dense LDS tile t that a TDM store then writes: row x0 + j of t gets column j of the block at
 // column y.
 template <typename T, size_t N, size_t R, size_t C>
 __device__ __forceinline__ void store_transposed_quad(T (&t)[N][R][C], const uint32_t (&packed)[4],

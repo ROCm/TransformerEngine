@@ -99,7 +99,7 @@ __device__ __forceinline__ void quantize_chunk(const IType *input, const IType *
       IType act_sh[IS_DACT ? WAVES : 1][IS_DACT ? BAND_Y : 1][IS_DACT ? CHUNK_DIM_X : 1];
   // Row band (i, band) of the block, all BX chunks of it
   __shared__ alignas(128) OType out_sh[BY * WAVES][BAND_Y][OUT_COLS];
-  // The transpose of chunk column j, all BY chunks of it. tdm::store_2d reads LDS densely.
+  // The transpose of chunk column j, all BY chunks of it. TDM stores read LDS densely.
   __shared__ alignas(128) OType t_sh[TRANSPOSE ? BX : 1][TRANSPOSE ? CHUNK_DIM_X : 1][T_COLS];
 
   const int wave          = __builtin_amdgcn_readfirstlane(threadIdx.x / WAVE_SIZE);
