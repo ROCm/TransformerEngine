@@ -251,25 +251,54 @@ __device__ __forceinline__ float ComputeEncodeScaleFP4(ScaleType decode_scale,
 }
 
 #ifdef __HIP_PLATFORM_AMD__
-// Round-trip one value through FP4 at a given scale, returning its block-error term.
 __device__ __forceinline__ float fp4_decode_e2m1(const __hip_fp4_storage_t q) {
   constexpr float kMagnitude[8] = {0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f};
   const float m = kMagnitude[q & 0x7];
   return (q & 0x8) ? -m : m;
 }
 
-// _rn intrinsics and upstream's operand order (quantize_4over6_nvfp4.cuh:199): an FMA
-// contraction here flips near-ties.
+// The block-error term of x, which FP4 reconstructs as dequant at scale sf. _rn intrinsics and
+// upstream's operand order (quantize_4over6_nvfp4.cuh:199): an FMA contraction here flips
+// near-ties.
+__device__ __forceinline__ float fp4_dequant_err(const float dequant, const float x, const float sf,
+                                                 const float global_amax, const float err_denom,
+                                                 const bool use_mse) {
+  const float val = __fdiv_rn(__fmul_rn(__fmul_rn(dequant, sf), global_amax), err_denom);
+  const float diff = __fsub_rn(val, x);
+  return use_mse ? __fmul_rn(diff, diff) : fabsf(diff);
+}
+
+// Round-trip one value through FP4 at a given scale, returning its block-error term.
 __device__ __forceinline__ float fp4_roundtrip_err(const float x, const float block_scale_inverse,
                                                    const float sf, const float global_amax,
                                                    const float err_denom, const bool use_mse) {
   const __hip_fp4_storage_t q =
       __hip_cvt_float_to_fp4(__fmul_rn(x, block_scale_inverse), __HIP_E2M1, hipRoundNearest);
-  const float dequant = fp4_decode_e2m1(q);
-  const float val = __fdiv_rn(__fmul_rn(__fmul_rn(dequant, sf), global_amax), err_denom);
-  const float diff = __fsub_rn(val, x);
-  return use_mse ? __fmul_rn(diff, diff) : fabsf(diff);
+  return fp4_dequant_err(fp4_decode_e2m1(q), x, sf, global_amax, err_denom, use_mse);
 }
+
+#ifdef __GFX12__
+// err plus the fp4_roundtrip_err of x[0..8), added in order, with one conversion each way for all
+// 8 values.
+__device__ __forceinline__ float fp4_roundtrip_err_8x(const float* x,
+                                                      const float block_scale_inverse,
+                                                      const float sf, const float global_amax,
+                                                      const float err_denom, const bool use_mse,
+                                                      float err) {
+  float scaled[8];
+#pragma unroll
+  for (int i = 0; i < 8; ++i) {
+    scaled[i] = __fmul_rn(x[i], block_scale_inverse);
+  }
+  const dispatch::common::f32x8 dequant =
+      dispatch::common::cvt_fp4_to_8x(dispatch::common::cvt_8x_to_fp4(scaled, 1.0f));
+#pragma unroll
+  for (int i = 0; i < 8; ++i) {
+    err = __fadd_rn(err, fp4_dequant_err(dequant[i], x[i], sf, global_amax, err_denom, use_mse));
+  }
+  return err;
+}
+#endif  // __GFX12__
 
 // 4over6: score a block scale expanded by 1.5x (block max onto FP4 code 4) against the
 // plain one, and keep whichever reconstructs the block with less error.
@@ -311,7 +340,27 @@ __device__ __forceinline__ void Compute4Over6Candidates(
 
   float err6 = 0.0f;
   float err4 = 0.0f;
-  for (int i = 0; i < n; ++i) {
+  int i = 0;
+#ifdef __GFX12__
+  // gfx1250 converts 8 values per instruction each way. The groups of 8 go through a rolled loop,
+  // so that one copy of the code scores both candidates, and selects pick each group's values, so
+  // that x stays in registers; this takes x to hold 16 values. A remainder goes one at a time below.
+  const int n8 = n / 8 * 8;
+#pragma unroll 1
+  for (int g = 0; g < n8; g += 8) {
+    float xg[8];
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+      xg[j] = g == 0 ? x[j] : x[j + 8];
+    }
+    err6 = fp4_roundtrip_err_8x(xg, enc6, static_cast<float>(sf6), global_amax, err_denom, use_mse,
+                                err6);
+    err4 = fp4_roundtrip_err_8x(xg, enc4, static_cast<float>(sf4), global_amax, err_denom, use_mse,
+                                err4);
+  }
+  i = n8;
+#endif
+  for (; i < n; ++i) {
     err6 = __fadd_rn(err6, fp4_roundtrip_err(x[i], enc6, static_cast<float>(sf6), global_amax,
                                              err_denom, use_mse));
     err4 = __fadd_rn(err4, fp4_roundtrip_err(x[i], enc4, static_cast<float>(sf4), global_amax,
