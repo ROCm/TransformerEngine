@@ -128,18 +128,24 @@ def mxfp8_matmul_kernel(
     a_ptrs = a_ptr + (offs_am[:, None].to(tl.int64) * stride_am + offs_k[None, :] * stride_ak)
     b_ptrs = b_ptr + (offs_k[:, None] * stride_bk + offs_bn[None, :].to(tl.int64) * stride_bn)
 
+    # Bound the A/B data loads to M/N. Block sizes (64/128/256) need not divide M/N
+    # (MXFP8 only guarantees multiples of VEC_SIZE=32), so a fringe block would otherwise
+    # read rows >= M / cols >= N out of bounds.
+    mask_m = offs_am < M
+    mask_n = offs_bn < N
+
     # K-loop
     num_k_blocks = tl.cdiv(K, BLOCK_SIZE_K)
     for k in range(num_k_blocks):
         # Load FP8 data
         if EVEN_K:
-            a = tl.load(a_ptrs)
-            b = tl.load(b_ptrs)
+            a = tl.load(a_ptrs, mask=mask_m[:, None], other=0.0)
+            b = tl.load(b_ptrs, mask=mask_n[None, :], other=0.0)
         else:
             k_remaining = K - k * BLOCK_SIZE_K
             mask_k = offs_k < k_remaining
-            a = tl.load(a_ptrs, mask=mask_k[None, :], other=0.0)
-            b = tl.load(b_ptrs, mask=mask_k[:, None], other=0.0)
+            a = tl.load(a_ptrs, mask=mask_m[:, None] & mask_k[None, :], other=0.0)
+            b = tl.load(b_ptrs, mask=mask_k[:, None] & mask_n[None, :], other=0.0)
 
         # Load E8M0 scales for this K-block
         # We have:
@@ -358,7 +364,10 @@ def matmul_kernel(
             a = tl.load(a_ptrs, mask=offs_k[None, :] < K - k * BLOCK_SIZE_K, other=0.0)
             b = tl.load(b_ptrs, mask=offs_k[:, None] < K - k * BLOCK_SIZE_K, other=0.0)
         # We accumulate along the K dimension.
-        accumulator += tl.dot(a, b)
+        # "ieee" keeps fp32 operands at full mantissa. The default resolves to "tf32",
+        # which Triton's AMD backend allows on gfx942 only, so fp32 would run as XF32
+        # there and as IEEE on gfx950. Ignored for fp16/bf16/fp8.
+        accumulator += tl.dot(a, b, input_precision="ieee")
 
         if EPILOGUE == 'BGRADB' and not INPUT_FP8:
             if pid_n == 0:

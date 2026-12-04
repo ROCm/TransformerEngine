@@ -15,8 +15,12 @@
 
 #include <transformer_engine/transformer_engine.h>
 
+#include <optional>
+#include <string>
+
 #include "../../common.h"
 #include "../../transpose/cast_transpose.h"
+#include "../../util/cuda_runtime.h"
 #include "../../util/vectorized_pointwise.h"
 #include "../core/common.cuh"
 #ifndef __HIP_PLATFORM_AMD__
@@ -32,8 +36,10 @@
 #include "../fp8_blockwise/group_quantize_fp8_blockwise.cuh"
 #endif
 #include "../mxfp8/group_quantize_mxfp8.cuh"
+#include "../mxfp8/group_scaled_swiglu_mxfp8.cuh"
 #include "../mxfp8/quantize_mxfp8.cuh"
 #ifdef __HIP_PLATFORM_AMD__
+#include "../fp8/rocm_quantize_fp8_tdm.cuh"
 #include "../mxfp4/quantize_mxfp4.cuh"
 #endif //#ifdef __HIP_PLATFORM_AMD__
 // The optimized NVFP4 kernels are Blackwell-only (CUtensorMap/tcgen05); ROCm uses
@@ -46,6 +52,10 @@
 #else
 #include "../nvfp4/rowwise_amax_nvfp4.cuh"
 #endif //#ifndef __HIP_PLATFORM_AMD__
+
+#ifdef NVTE_WITH_CUTEDSL
+#include "../mxfp8/quantize_mxfp8_cutedsl.cuh"
+#endif
 
 namespace transformer_engine {
 namespace dispatch {
@@ -86,6 +96,13 @@ void quantize_fwd_helper(const NVTETensor input, NVTETensor output,
       const Tensor *dummy_input_tensor = nullptr;
       Tensor *dummy_dbias_tensor = nullptr;
       Tensor *dummy_workspace_tensor = nullptr;
+#ifdef __HIP_PLATFORM_AMD__
+      if (fp8::quantize_tdm</*IS_DBIAS=*/false, /*IS_DACT=*/false, IS_ACT, ParamOP, OP>(
+              *input_tensor, dummy_input_tensor, noop_tensor, output_tensor, dummy_dbias_tensor,
+              dummy_workspace_tensor, stream)) {
+        break;
+      }
+#endif
       if (output_tensor->has_columnwise_data()) {
         NVTE_CHECK(output_tensor->has_data(),
                    "Quantizing in only the columnwise direction not supported yet!");
@@ -114,9 +131,19 @@ void quantize_fwd_helper(const NVTETensor input, NVTETensor output,
       const Tensor *dummy_input_tensor = nullptr;
       Tensor *dummy_dbias_tensor = nullptr;
       Tensor *dummy_workspace_tensor = nullptr;
-      mxfp8::quantize</*IS_DBIAS=*/false, /*IS_DACT=*/false, IS_ACT, ParamOP, OP>(
-          *input_tensor, dummy_input_tensor, noop_tensor, output_tensor, dummy_dbias_tensor,
-          dummy_workspace_tensor, stream);
+      bool quantized_with_cutedsl = false;
+#ifdef NVTE_WITH_CUTEDSL
+      quantized_with_cutedsl =
+          cutedsl_backend::mxfp8_quantize_cutedsl</*IS_DBIAS=*/false, /*IS_DACT=*/false, IS_ACT,
+                                                  ParamOP, OP>(
+              input_tensor, dummy_input_tensor, noop_tensor, output_tensor, dummy_dbias_tensor,
+              dummy_workspace_tensor, quant_config_cpp.mxfp8_2d_quantization, stream);
+#endif
+      if (!quantized_with_cutedsl) {
+        mxfp8::quantize</*IS_DBIAS=*/false, /*IS_DACT=*/false, IS_ACT, ParamOP, OP>(
+            *input_tensor, dummy_input_tensor, noop_tensor, output_tensor, dummy_dbias_tensor,
+            dummy_workspace_tensor, quant_config_cpp.mxfp8_2d_quantization, stream);
+      }
       break;
     }
 #ifdef __HIP_PLATFORM_AMD__
@@ -143,8 +170,17 @@ void quantize_fwd_helper(const NVTETensor input, NVTETensor output,
       auto dtype = input_tensor->dtype();
       const bool row_scaled_nvfp4 = output_tensor->row_scaled_nvfp4;
       const bool nvfp4_use_4over6 = quant_config_cpp.nvfp4_4over6_mode != kNVTENVFP44Over6Disabled;
-      NVTE_CHECK(nvfp4_use_4over6 || output_tensor->nvfp4_e4m3_max == 448,
-                 "Non-4over6 NVFP4 quantization requires E4M3 max 448.");
+      const DType scale_dtype = output_tensor->scale_inv.has_data()
+                                    ? output_tensor->scale_inv.dtype
+                                    : output_tensor->columnwise_scale_inv.dtype;
+#ifdef __HIP_PLATFORM_AMD__
+      // NVFP4 block scales are OCP E4M3; FNUZ E4M3 (max 240) cannot hold the 448 bound the scale
+      // max checks below and the dequantize path assume.
+      NVTE_CHECK(!te_fp8_fnuz(), "NVFP4 is not supported on architectures with FNUZ FP8 (gfx942).");
+#endif
+      NVTE_CHECK(nvfp4_use_4over6 || static_cast<float>(output_tensor->get_nvfp4_scale_max()) ==
+                                         typeToMax(scale_dtype),
+                 "NVFP4 quantization with non-default scale max is only supported with 4over6.");
       NVTE_CHECK(!nvfp4_use_4over6 || !quant_config_cpp.stochastic_rounding,
                  "NVFP4 4over6 quantization does not support stochastic rounding.");
 #ifdef __HIP_PLATFORM_AMD__
@@ -155,9 +191,26 @@ void quantize_fwd_helper(const NVTETensor input, NVTETensor output,
       if (row_scaled_nvfp4) {
         NVTE_CHECK(!quant_config_cpp.nvfp4_2d_quantization,
                    "Row-scaled NVFP4 quantization does not support 2D quantization.");
-        NVTE_CHECK(!output_tensor->has_columnwise_data(),
-                   "Row-scaled NVFP4 quantization does not produce columnwise output.");
+        NVTE_CHECK(output_tensor->amax.dptr != nullptr,
+                   "Row-scaled NVFP4 does not support disabling second-level scaling.");
+        NVTE_CHECK(
+            !(nvfp4_use_4over6 && output_tensor->has_columnwise_data()),
+            "Row-scaled NVFP4 transpose quantization is not supported with 4over6 mode. The 4over6 "
+            "kernel does not consume the per-row/per-column amaxes, so the columnwise output would "
+            "be incorrect.");
+        NVTE_CHECK(
+            !output_tensor->has_columnwise_data() ||
+                (dtype == DType::kBFloat16 && rows % 32 == 0 && cols % 32 == 0),
+            "Row-scaled NVFP4 transpose quantization requires BF16 input and dimensions that are "
+            "multiples of 32.");
+#ifndef __HIP_PLATFORM_AMD__
+        nvfp4::row_scaled::compute_amaxes(*input_tensor, noop_tensor, output_tensor, stream);
+#else
         nvfp4::compute_rowwise_amax(*input_tensor, noop_tensor, output_tensor, stream);
+        if (output_tensor->has_columnwise_data()) {
+          NVTE_ERROR("Row-scaled NVFP4 columnwise output is not supported on ROCm.");
+        }
+#endif
       }
       // Columnwise-only is supported on the optimized path only for 2D scaling; rowwise-only and
       // both-directions keep their existing routing. Columnwise-only 1D and non-bf16 fall back to
@@ -202,7 +255,7 @@ void quantize_fwd_helper(const NVTETensor input, NVTETensor output,
             /*use_2d_quantization=*/quant_config_cpp.nvfp4_2d_quantization,
             /*row_scaled_nvfp4=*/row_scaled_nvfp4,
             /*noop_tensor=*/noop_tensor->data,
-            /*nvfp4_e4m3_max=*/output_tensor->nvfp4_e4m3_max,
+            /*nvfp4_e4m3_max=*/output_tensor->get_nvfp4_scale_max(),
             /*nvfp4_4over6_mode=*/quant_config_cpp.nvfp4_4over6_mode,
             /*stream=*/stream);
 #ifndef __HIP_PLATFORM_AMD__
@@ -284,6 +337,13 @@ void quantize_bwd_helper(const NVTETensor grad, const NVTETensor input, NVTETens
   // Dispatch to quantization kernel depending on data format
   switch (output_tensor->scaling_mode) {
     case NVTE_DELAYED_TENSOR_SCALING: {
+#ifdef __HIP_PLATFORM_AMD__
+      if (fp8::quantize_tdm<IS_DBIAS, IS_DACT, /*IS_ACT=*/false, ParamOP, OP>(
+              *grad_tensor, input_tensor, noop_tensor, output_tensor, dbias_tensor,
+              workspace_tensor, stream)) {
+        break;
+      }
+#endif
       if (output_tensor->has_columnwise_data()) {
         NVTE_CHECK(output_tensor->has_data(),
                    "Quantizing in only the columnwise direction not supported yet!");
@@ -301,9 +361,18 @@ void quantize_bwd_helper(const NVTETensor grad, const NVTETensor input, NVTETens
       break;
     }
     case NVTE_MXFP8_1D_SCALING: {
-      mxfp8::quantize<IS_DBIAS, IS_DACT, /*IS_ACT=*/false, ParamOP, OP>(
-          *grad_tensor, input_tensor, noop_tensor, output_tensor, dbias_tensor, workspace_tensor,
-          stream);
+      bool quantized_with_cutedsl = false;
+#ifdef NVTE_WITH_CUTEDSL
+      quantized_with_cutedsl =
+          cutedsl_backend::mxfp8_quantize_cutedsl<IS_DBIAS, IS_DACT, /*IS_ACT=*/false, ParamOP, OP>(
+              grad_tensor, input_tensor, noop_tensor, output_tensor, dbias_tensor, workspace_tensor,
+              quant_config_cpp.mxfp8_2d_quantization, stream);
+#endif
+      if (!quantized_with_cutedsl) {
+        mxfp8::quantize<IS_DBIAS, IS_DACT, /*IS_ACT=*/false, ParamOP, OP>(
+            *grad_tensor, input_tensor, noop_tensor, output_tensor, dbias_tensor, workspace_tensor,
+            quant_config_cpp.mxfp8_2d_quantization, stream);
+      }
       break;
     }
 #ifdef __HIP_PLATFORM_AMD__
@@ -326,18 +395,48 @@ void quantize_bwd_helper(const NVTETensor grad, const NVTETensor input, NVTETens
       // Choose kernel
       const auto [rows, cols] = grad_tensor->flat_2d_dims();
       auto dtype = grad_tensor->dtype();
+      const bool row_scaled_nvfp4 = output_tensor->row_scaled_nvfp4;
       const bool nvfp4_use_4over6 = quant_config_cpp.nvfp4_4over6_mode != kNVTENVFP44Over6Disabled;
-      NVTE_CHECK(nvfp4_use_4over6 || output_tensor->nvfp4_e4m3_max == 448,
-                 "Non-4over6 NVFP4 quantization requires E4M3 max 448.");
+      const DType scale_dtype = output_tensor->scale_inv.has_data()
+                                    ? output_tensor->scale_inv.dtype
+                                    : output_tensor->columnwise_scale_inv.dtype;
+#ifdef __HIP_PLATFORM_AMD__
+      // NVFP4 block scales are OCP E4M3; FNUZ E4M3 (max 240) cannot hold the 448 bound the scale
+      // max checks below and the dequantize path assume.
+      NVTE_CHECK(!te_fp8_fnuz(), "NVFP4 is not supported on architectures with FNUZ FP8 (gfx942).");
+#endif
+      NVTE_CHECK(nvfp4_use_4over6 || static_cast<float>(output_tensor->get_nvfp4_scale_max()) ==
+                                         typeToMax(scale_dtype),
+                 "NVFP4 quantization with non-default scale max is only supported with 4over6.");
       NVTE_CHECK(!nvfp4_use_4over6 || !quant_config_cpp.stochastic_rounding,
                  "NVFP4 4over6 quantization does not support stochastic rounding.");
 #ifdef __HIP_PLATFORM_AMD__
       // Refuse the fast-math error path rather than silently scoring with the exact one.
       NVTE_CHECK(!nvfp4_use_4over6 || !quant_config_cpp.nvfp4_4over6_err_use_fast_math,
                  "NVFP4 4over6 fast-math error mode is not supported on ROCm.");
-#endif
-      NVTE_CHECK(!output_tensor->row_scaled_nvfp4,
+      // Row-scaled NVFP4 backward is not supported on ROCm; refuse it up front. The whole
+      // row-scaled path below is therefore CUDA-only.
+      NVTE_CHECK(!row_scaled_nvfp4,
                  "Backward NVFP4 quantization does not support row-scaled outputs.");
+#else
+      if (row_scaled_nvfp4) {
+        NVTE_CHECK(!quant_config_cpp.nvfp4_2d_quantization,
+                   "Row-scaled NVFP4 quantization does not support 2D quantization.");
+        NVTE_CHECK(output_tensor->amax.dptr != nullptr,
+                   "Row-scaled NVFP4 does not support disabling second-level scaling.");
+        NVTE_CHECK(
+            !(nvfp4_use_4over6 && output_tensor->has_columnwise_data()),
+            "Row-scaled NVFP4 transpose quantization is not supported with 4over6 mode. The 4over6 "
+            "kernel does not consume the per-row/per-column amaxes, so the columnwise output would "
+            "be incorrect.");
+        NVTE_CHECK(
+            !output_tensor->has_columnwise_data() ||
+                (dtype == DType::kBFloat16 && rows % 32 == 0 && cols % 32 == 0),
+            "Row-scaled NVFP4 transpose quantization requires BF16 input and dimensions that are "
+            "multiples of 32.");
+        nvfp4::row_scaled::compute_amaxes(*grad_tensor, noop_tensor, output_tensor, stream);
+      }
+#endif
       // Columnwise-only is supported on the optimized path only for 2D scaling; rowwise-only and
       // both-directions keep their existing routing. Columnwise-only 1D and non-bf16 fall back to
       // quantize_transpose_vector_blockwise_fp4.
@@ -379,9 +478,9 @@ void quantize_bwd_helper(const NVTETensor grad, const NVTETensor input, NVTETens
             /*use_stochastic_rounding=*/quant_config_cpp.stochastic_rounding,
             /*rng_state=*/quant_config_cpp.rng_state,
             /*use_2d_quantization=*/quant_config_cpp.nvfp4_2d_quantization,
-            /*row_scaled_nvfp4=*/false,
+            /*row_scaled_nvfp4=*/row_scaled_nvfp4,
             /*noop_tensor=*/noop_tensor->data,
-            /*nvfp4_e4m3_max=*/output_tensor->nvfp4_e4m3_max,
+            /*nvfp4_e4m3_max=*/output_tensor->get_nvfp4_scale_max(),
             /*nvfp4_4over6_mode=*/quant_config_cpp.nvfp4_4over6_mode,
             /*stream=*/stream);
 #ifndef __HIP_PLATFORM_AMD__
@@ -480,9 +579,20 @@ void group_quantize_fwd_host_aware_helper(const NVTETensor input, NVTETensor *ou
       auto dtype = input_tensor->dtype();
 
       const bool nvfp4_use_4over6 = quant_config_cpp.nvfp4_4over6_mode != kNVTENVFP44Over6Disabled;
-      for (const auto *output_tensor : output_tensors) {
-        NVTE_CHECK(nvfp4_use_4over6 || output_tensor->nvfp4_e4m3_max == 448,
-                   "Non-4over6 NVFP4 quantization requires E4M3 max 448.");
+      if (!nvfp4_use_4over6) {
+        for (const auto *output_tensor : output_tensors) {
+          DType scale_dtype = DType::kFloat8E4M3;
+          if (output_tensor->scale_inv.has_data()) {
+            scale_dtype = output_tensor->scale_inv.dtype;
+          } else if (output_tensor->columnwise_scale_inv.has_data()) {
+            scale_dtype = output_tensor->columnwise_scale_inv.dtype;
+          }
+          NVTE_CHECK(
+              static_cast<float>(output_tensor->get_nvfp4_scale_max()) == typeToMax(scale_dtype),
+              "NVFP4 quantization with non-default scale max is only supported with 4over6 "
+              "(expected ",
+              typeToMax(scale_dtype), ", found ", output_tensor->get_nvfp4_scale_max(), ").");
+        }
       }
       NVTE_CHECK(!quant_config_cpp.nvfp4_2d_quantization,
                  "2D quantization is not supported for group quantize.");
@@ -551,13 +661,10 @@ void group_quantize_fwd_helper(const NVTEGroupedTensor input, NVTEGroupedTensor 
     }
     case NVTE_BLOCK_SCALING_1D: {
       NVTE_CHECK(!IS_ACT, "IS_ACT is not implemented for grouped NVTE_BLOCK_SCALING_1D.");
-      NVTE_CHECK(!quant_config_cpp.force_pow_2_scales,
-                 "Fused grouped FP8 block-scaling quantize does not support "
-                 "force_pow_2_scales=True. Set force_pow_2_scales=False, or use the unfused "
-                 "split-quantize path (NVTE_GROUPED_LINEAR_USE_FUSED_GROUPED_GEMM=0).");
 #ifndef __HIP_PLATFORM_AMD__
       fp8_blockwise::group_quantize_blockwise_1d(input_tensor, output_tensor, noop_tensor,
-                                                 quant_config_cpp.amax_epsilon, stream);
+                                                 quant_config_cpp.amax_epsilon,
+                                                 quant_config_cpp.force_pow_2_scales, stream);
 #else
       NVTE_ERROR(
           "Grouped FP8 block-scaling quantization is not supported on ROCm platform.");
@@ -566,13 +673,10 @@ void group_quantize_fwd_helper(const NVTEGroupedTensor input, NVTEGroupedTensor 
     }
     case NVTE_BLOCK_SCALING_2D: {
       NVTE_CHECK(!IS_ACT, "IS_ACT is not implemented for grouped NVTE_BLOCK_SCALING_2D.");
-      NVTE_CHECK(!quant_config_cpp.force_pow_2_scales,
-                 "Fused grouped FP8 block-scaling quantize does not support "
-                 "force_pow_2_scales=True. Set force_pow_2_scales=False, or use the unfused "
-                 "split-quantize path (NVTE_GROUPED_LINEAR_USE_FUSED_GROUPED_GEMM=0).");
 #ifndef __HIP_PLATFORM_AMD__
       fp8_blockwise::group_quantize_blockwise_2d(input_tensor, output_tensor, noop_tensor,
-                                                 quant_config_cpp.amax_epsilon, stream);
+                                                 quant_config_cpp.amax_epsilon,
+                                                 quant_config_cpp.force_pow_2_scales, stream);
 #else
       NVTE_ERROR(
           "Grouped FP8 block-scaling quantization is not supported on ROCm platform.");
@@ -581,6 +685,46 @@ void group_quantize_fwd_helper(const NVTEGroupedTensor input, NVTEGroupedTensor 
     }
     default:
       NVTE_ERROR("Not implemented scaling mode: " + to_string(scaling_mode) + ".");
+  }
+}
+
+// Grouped scaled SwiGLU recompute: input [N, 2H] ([act|gate]) + prob [N]
+// -> columnwise MXFP8 of (silu(act) * gate) * prob.
+template <typename ParamOP, float (*OP)(float, const ParamOP &)>
+void group_scaled_swiglu_fwd_helper(const NVTEGroupedTensor input, const NVTETensor prob,
+                                    NVTEGroupedTensor output, const ParamOP &p,
+                                    const NVTEQuantizationConfig quant_config,
+                                    cudaStream_t stream) {
+  using namespace detail;
+
+  NVTEScalingMode scaling_mode = nvte_grouped_tensor_scaling_mode(output);
+
+  const GroupedTensor *input_tensor = convertNVTEGroupedTensorCheck(input);
+  GroupedTensor *output_tensor = convertNVTEGroupedTensorCheck(output);
+  const Tensor *prob_tensor = convertNVTETensorCheck(prob);
+
+  // Quantization config
+  QuantizationConfig quant_config_cpp;
+  if (quant_config != nullptr) {
+    quant_config_cpp = *reinterpret_cast<QuantizationConfig *>(quant_config);
+  }
+
+  // Noop flag (graph-safe skip)
+  Tensor dummy_tensor;
+  Tensor *noop_tensor = &dummy_tensor;
+  if (quant_config_cpp.noop_tensor != nullptr) {
+    noop_tensor = convertNVTETensorCheck(quant_config_cpp.noop_tensor);
+  }
+
+  switch (scaling_mode) {
+    case NVTE_MXFP8_1D_SCALING: {
+      mxfp8::group_scaled_swiglu<ParamOP, OP>(input_tensor, prob_tensor, noop_tensor, output_tensor,
+                                              p, &quant_config_cpp, stream);
+      break;
+    }
+    default:
+      NVTE_ERROR("group_scaled_swiglu only supports NVTE_MXFP8_1D_SCALING, got: " +
+                 to_string(scaling_mode) + ".");
   }
 }
 
@@ -623,23 +767,19 @@ void group_quantize_bwd_helper(const NVTEGroupedTensor grad, const NVTEGroupedTe
     case NVTE_BLOCK_SCALING_1D:
     case NVTE_BLOCK_SCALING_2D: {
       NVTE_CHECK(!IS_DACT, "IS_DACT is not implemented for grouped FP8 block scaling.");
-      NVTE_CHECK(!quant_config_cpp.force_pow_2_scales,
-                 "Fused grouped FP8 block-scaling quantize does not support "
-                 "force_pow_2_scales=True. Set force_pow_2_scales=False, or use the unfused "
-                 "split-quantize path (NVTE_GROUPED_LINEAR_USE_FUSED_GROUPED_GEMM=0).");
 #ifndef __HIP_PLATFORM_AMD__
       // dbias is computed in-kernel and reduced per-expert inside group_quantize_blockwise_{1d,2d}
       // (mirrors MXFP8); those also handle the two-call workspace sizing protocol.
       GroupedTensor *dbias_arg = IS_DBIAS ? dbias_tensor : nullptr;
       Tensor *workspace_arg = IS_DBIAS ? workspace_tensor : nullptr;
       if (scaling_mode == NVTE_BLOCK_SCALING_1D) {
-        fp8_blockwise::group_quantize_blockwise_1d(grad_tensor, output_tensor, noop_tensor,
-                                                   quant_config_cpp.amax_epsilon, stream, dbias_arg,
-                                                   workspace_arg);
+        fp8_blockwise::group_quantize_blockwise_1d(
+            grad_tensor, output_tensor, noop_tensor, quant_config_cpp.amax_epsilon,
+            quant_config_cpp.force_pow_2_scales, stream, dbias_arg, workspace_arg);
       } else {
-        fp8_blockwise::group_quantize_blockwise_2d(grad_tensor, output_tensor, noop_tensor,
-                                                   quant_config_cpp.amax_epsilon, stream, dbias_arg,
-                                                   workspace_arg);
+        fp8_blockwise::group_quantize_blockwise_2d(
+            grad_tensor, output_tensor, noop_tensor, quant_config_cpp.amax_epsilon,
+            quant_config_cpp.force_pow_2_scales, stream, dbias_arg, workspace_arg);
       }
 #else
       NVTE_ERROR(
@@ -660,6 +800,10 @@ inline void multi_quantize_mxfp8(const std::vector<Tensor *> &input_list,
   NVTE_CHECK(num_tensors <= mxfp8::quantize_kernel::kMultiQuantizeMXFP8MaxTensors,
              "multi_quantize_mxfp8: num_tensors (", num_tensors, ") exceeds maximum (",
              mxfp8::quantize_kernel::kMultiQuantizeMXFP8MaxTensors, ").");
+
+  if (mxfp8::multi_quantize_tdm(input_list, output_list, stream)) {
+    return;
+  }
 
   DType itype = input_list[0]->data.dtype;
   DType otype = output_list[0]->dtype();
@@ -693,11 +837,14 @@ inline void multi_quantize_mxfp8(const std::vector<Tensor *> &input_list,
     args.amax_list[pos] = reinterpret_cast<float *>(output_list[i]->amax.dptr);
     args.rows_list[pos] = rows;
     args.cols_list[pos] = cols;
+    args.scale_stride_rowwise_list[pos] = use_rowwise ? output_list[i]->scale_inv.shape[1] : 0;
+    args.scale_stride_colwise_list[pos] =
+        use_colwise ? output_list[i]->columnwise_scale_inv.shape[1] : 0;
     args.block_range[pos + 1] = args.block_range[pos] + row_tiles;
     args.num_tensors++;
   }
 
-  if (args.num_tensors == 0) return;
+  if (args.num_tensors == 0 || args.block_range[args.num_tensors] == 0 || tiles_x == 0) return;
 
   bool is_aligned = true;
   for (int i = 0; i < args.num_tensors; i++) {

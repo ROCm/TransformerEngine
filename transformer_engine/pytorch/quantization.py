@@ -8,7 +8,6 @@
 from __future__ import annotations
 
 import abc
-import functools
 import dataclasses
 import warnings
 import os
@@ -32,7 +31,7 @@ from transformer_engine.common.recipe import (
 )
 from .constants import dist_group_type, DType
 
-from .utils import get_device_compute_capability
+from .utils import get_device_compute_capability, get_gemm_backend
 from .jit import jit_fuser
 
 from torch.utils.cpp_extension import IS_HIP_EXTENSION
@@ -45,6 +44,7 @@ __all__ = [
     "is_mxfp8_available",
     "is_fp8_block_scaling_available",
     "is_nvfp4_available",
+    "is_fp8_ue5m3_available",
     "get_default_recipe",
     "get_align_size_for_quantization",
     "QuantizerRole",
@@ -57,6 +57,8 @@ _FP8_SUPPORT: Optional[Tuple[bool, str]] = None
 _MXFP8_SUPPORT: Optional[Tuple[bool, str]] = None
 _NVFP4_SUPPORT: Optional[Tuple[bool, str]] = None
 _FP8_BLOCK_SCALING_SUPPORT: Optional[Tuple[bool, str]] = None
+_MXFP4_SUPPORT: Optional[Tuple[bool, str]] = None
+_FP8_UE5M3_SUPPORT: Optional[Tuple[bool, str]] = None
 
 
 @dataclasses.dataclass(frozen=True)
@@ -177,7 +179,7 @@ def _compute_mxfp8_support() -> Tuple[bool, str]:
         if os.getenv("NVTE_ROCM_ENABLE_MXFP8", "0") == "0":
             return False, "MXFP8 support is not enabled."
         gpu_arch = get_device_compute_capability()
-        if gpu_arch in ((9, 5), (12, 5)):
+        if gpu_arch in ((9, 5),): #TODO: enable for gfx1250 when GEMM is available
             return True, ""
         return False, "Device arch gfx95x or newer is required for MXFP8 execution."
     if get_device_compute_capability() >= (12, 0):
@@ -203,15 +205,31 @@ def _compute_fp8_block_scaling_support() -> Tuple[bool, str]:
     """Return if fp8 block scaling support is available"""
     if IS_HIP_EXTENSION:
         gpu_arch = get_device_compute_capability()
-        if gpu_arch not in ((9, 4), (9, 5)):  # TODO: enable for gfx1250 when ready
-            return False, "Device arch gfx94x or newer is required for FP8 block scaling execution."
-        return True, ""
+        if gpu_arch in ((9, 4), (9, 5)):  # TODO: enable for gfx1250 when GEMM is available
+            return True, ""
+        return False, "Device arch gfx94x or gfx95x is required for FP8 block scaling execution."
     if get_device_compute_capability() >= (9, 0) and float(torch.version.cuda) >= 12.9:
         return True, ""
     return (
         False,
         "FP8 block scaled GEMM requires compute capability 9.0 or higher and CUDA >= 12.9.",
     )
+
+
+def _compute_mxfp4_support() -> Tuple[bool, str]:
+    """Return if mxfp4 support is available"""
+    if IS_HIP_EXTENSION:
+        gpu_arch = get_device_compute_capability()
+        if gpu_arch == (9, 5):
+            return True, ""
+        if gpu_arch == (12, 5):
+            try:
+                from .flydsl_kernels.gemm import te_generic_gemm_flydsl  # noqa: F401
+            except ImportError as e:
+                return False, f"MXFP4 on gfx1250 requires the FlyDSL GEMM backend: {e}"
+            return True, ""
+        return False, "Device arch gfx950 or gfx1250 is required for MXFP4 execution."
+    return False, "Only ROCm supports MXFP4"
 
 
 @torch.compiler.assume_constant_result
@@ -250,15 +268,32 @@ def check_fp8_block_scaling_support() -> Tuple[bool, str]:
     return _FP8_BLOCK_SCALING_SUPPORT
 
 
-@functools.lru_cache(maxsize=None)
+@torch.compiler.assume_constant_result
 def check_mxfp4_support() -> Tuple[bool, str]:
-    """Return if mxfp4 support is available"""
-    if IS_HIP_EXTENSION:
-        gpu_arch = get_device_compute_capability()
-        if gpu_arch == (9, 5):  # TODO: enable for gfx1250 when ready
+    """Return if MXFP4 support is available."""
+    global _MXFP4_SUPPORT
+    if _MXFP4_SUPPORT is None:
+        _MXFP4_SUPPORT = _compute_mxfp4_support()
+    return _MXFP4_SUPPORT
+
+
+@torch.compiler.assume_constant_result
+def check_fp8_ue5m3_support() -> Tuple[bool, str]:
+    """Return if the FP8 UE5M3 format is available."""
+    global _FP8_UE5M3_SUPPORT
+    if _FP8_UE5M3_SUPPORT is None:
+
+        def _check_support() -> Tuple[bool, str]:
+            if IS_HIP_EXTENSION:
+                return False, "FP8 UE5M3 is not supported on ROCm."
+            if get_device_compute_capability() != (10, 7):  # Rubin
+                return False, "Device compute capability 10.7 is required for FP8 UE5M3 support."
+            if float(torch.version.cuda) < 13.4:
+                return False, "CUDA 13.4 is required for FP8 UE5M3 support."
             return True, ""
-        return False, "Device arch gfx95x or newer is required for MXFP4 execution."
-    return False, "Only ROCm gfx950 supports MXFP4"
+
+        _FP8_UE5M3_SUPPORT = _check_support()
+    return _FP8_UE5M3_SUPPORT
 
 
 def check_recipe_support(recipe: Recipe) -> None:
@@ -285,15 +320,15 @@ def check_recipe_support(recipe: Recipe) -> None:
     # PyTorch 2.11). The HYBRID recipe uses e4m3 for forward and e5m2 for backward,
     # producing mixed-type GEMMs during the backward pass. Only Format.E4M3 (which
     # uses e4m3 for both forward and backward) is compatible with the Triton backend.
-    use_gemm_triton = IS_HIP_EXTENSION and bool(int(os.environ.get("NVTE_USE_GEMM_TRITON", "0")))
+    use_gemm_triton = IS_HIP_EXTENSION and get_gemm_backend() == "triton"
     if use_gemm_triton and recipe is not None and hasattr(recipe, "fp8_format"):
         if recipe.fp8_format == Format.HYBRID:
             raise ValueError(
-                "The Triton GEMM backend (NVTE_USE_GEMM_TRITON=1) does not support "
+                "The Triton GEMM backend (NVTE_GEMM_BACKEND=TRITON) does not support "
                 "Format.HYBRID because the backward pass produces mixed FP8 type GEMMs "
                 "(e5m2 x e4m3), which trigger a Triton compiler bug "
                 "(triton-lang/triton#9567). Use Format.E4M3 instead, or disable the "
-                "Triton backend (unset NVTE_USE_GEMM_TRITON)."
+                "Triton backend (unset NVTE_GEMM_BACKEND)."
             )
 
 
@@ -324,7 +359,17 @@ def get_default_recipe() -> Recipe:
 
 
 def get_align_size_for_quantization(recipe: Recipe) -> int:
-    """Get the alignment size for quantization."""
+    """Get the alignment used to pad grouped quantized operations.
+
+    Built-in recipes use their format requirement. Custom recipes use their
+    declarative ``quantization_alignment`` contract rather than invoking
+    ``qfactory``, since a factory may be stateful or role-dependent.
+    """
+    # TODO(#3158): Prefer module/role-specific alignment derived from canonical
+    # cached quantizers when that context is available. Keep the recipe-wide
+    # alignment as the conservative fallback for context-free callers.
+    if recipe.custom():
+        return recipe.quantization_alignment
     if recipe.mxfp8():
         # HipKittens grouped GEMM requires 256-aligned expert dimensions.
         # HK is used by default when NVTE_USE_CUTLASS_GROUPED_GEMM=1,
@@ -333,17 +378,24 @@ def get_align_size_for_quantization(recipe: Recipe) -> int:
         use_ck = os.environ.get("NVTE_USE_CK_GROUPED_GEMM", "0") == "1"
         use_cutlass = os.environ.get("NVTE_USE_CUTLASS_GROUPED_GEMM", "0") == "1"
         use_hipkittens = use_hk or (use_cutlass and not use_ck)
-        if (
-            IS_HIP_EXTENSION
-            and get_device_compute_capability() == (9, 5)
-            and use_hipkittens
-        ):
-            return 256
+        if IS_HIP_EXTENSION and get_device_compute_capability() == (9, 5):
+            if use_hipkittens:
+                return 256
+            # All gfx950 MXFP8 GEMMs need K % 128, and the split size is K in wgrad.
+            return 128
         return 32
     if recipe.nvfp4():
         return 128
     if recipe.mxfp4():
         return 256
+    if IS_HIP_EXTENSION and recipe.float8_block_scaling():
+        # CDNA3 (gfx942) blockwise FP8 GEMM needs K padded to 128; the Triton path
+        # (NVTE_USE_BLOCKWISE_GMM_TRITON) pads K internally, so it stays 16-aligned.
+        if (
+            get_device_compute_capability() == (9, 4)
+            and os.environ.get("NVTE_USE_BLOCKWISE_GMM_TRITON", "0") != "1"
+        ):
+            return 128
     return 16
 
 
@@ -467,6 +519,26 @@ def is_mxfp4_available(return_reason: bool = False) -> Union[bool, Tuple[bool, s
     if return_reason:
         return check_mxfp4_support()
     return check_mxfp4_support()[0]
+
+def is_fp8_ue5m3_available(return_reason: bool = False) -> Union[bool, Tuple[bool, str]]:
+    """
+    Determine if support is available for the FP8 UE5M3 data type.
+
+    This may be used for NVFP4 scaling factors.
+
+    Parameters
+    ----------
+    return_reason : bool, optional
+        If ``False`` (default), return only a boolean indicating availability.
+        If ``True``, return a tuple ``(is_available, reason)`` where ``reason`` provides
+        a human-readable explanation when required support is not available. The reason
+        will be an empty string if support is available.
+
+    """
+    if return_reason:
+        return check_fp8_ue5m3_support()
+    return check_fp8_ue5m3_support()[0]
+
 
 @dataclass(slots=True)
 class FP8GlobalState:
@@ -1185,7 +1257,7 @@ def _update_amax_history(amax_history: torch.Tensor) -> torch.Tensor:
     return amax_history
 
 
-@torch.jit.script
+@jit_fuser
 def _default_get_amax_and_update_history(
     amax_history: torch.Tensor,
     amax_compute_algo: str,
@@ -1644,7 +1716,23 @@ class MXFP8BlockScalingRecipeState(RecipeState):
         # TODO(ksivamani); Find better design for this, adding here to avoid circular import.
         from .tensor.mxfp8_tensor import MXFP8Quantizer
 
-        return [MXFP8Quantizer(self.dtype) for i in range(self.num_quantizers)]
+        if self.mode not in ("forward", "backward"):
+            raise RuntimeError(f"Unexpected recipe mode ({self.mode})")
+
+        if self.mode == "backward" or not self.recipe.enable_2d_quantization:
+            return [MXFP8Quantizer(self.dtype) for i in range(self.num_quantizers)]
+
+        def _use_2d_quantization(idx: int) -> bool:
+            role = self._slot_role(idx)
+            return role.module_type in ("linear", "grouped_linear") and role.tensor_type == "weight"
+
+        return [
+            MXFP8Quantizer(
+                self.dtype,
+                with_2d_quantization=_use_2d_quantization(idx),
+            )
+            for idx in range(self.num_quantizers)
+        ]
 
 
 class Float8BlockScalingRecipeState(RecipeState):
@@ -1770,12 +1858,33 @@ class MXFP4BlockScalingRecipeState(RecipeState):
 
         use_hadamard = self.recipe.use_hadamard
 
+        # The hipBLASLt MXFP4 GEMM path consumes plain (un-shuffled) FP4 data. Its UE8M0
+        # scales are plain (VEC32_UE8M0) by default, but can optionally be pre-swizzled into
+        # the 32x8 tile order that hipBLASLt's BLK32_UE8M0_32_8_EXT (mode 1001) reads in place
+        # -- opt in via the recipe's use_swizzled_scales flag. The AITER a4w4 backend always
+        # needs the 16x16 weight shuffle and swizzled scales. FlyDSL (gfx1250) takes plain data
+        # and scales.
+        use_flydsl = IS_HIP_EXTENSION and get_device_compute_capability() == (12, 5)
+        use_hipblaslt = not use_flydsl and bool(
+            int(os.environ.get("NVTE_ROCM_USE_HIPBLASLT_MXFP4", "0"))
+        )
+        use_swizzled = use_hipblaslt and self.recipe.use_swizzled_scales
+        # AITER path swizzles scales; hipBLASLt path swizzles only when the recipe opts in.
+        # FP4 data shuffle stays off on the hipBLASLt path regardless
+        if use_flydsl:
+            swizzled_scales = False
+        else:
+            swizzled_scales = use_swizzled if use_hipblaslt else True
+
         if self.mode == "forward":
 
             def _make_quantizer(idx: int):
                 is_activation = idx % 3 == 0
                 is_weight = idx % 3 == 1
-                if is_activation:
+                if use_hipblaslt or use_flydsl:
+                    shuffle_rowwise_data = False
+                    shuffle_columnwise_data = False
+                elif is_activation:
                     shuffle_rowwise_data = False
                     shuffle_columnwise_data = True
                 elif is_weight:
@@ -1790,7 +1899,7 @@ class MXFP4BlockScalingRecipeState(RecipeState):
                     columnwise=True,
                     shuffle_rowwise_data=shuffle_rowwise_data,
                     shuffle_columnwise_data=shuffle_columnwise_data,
-                    with_gemm_swizzled_scales=True,
+                    with_gemm_swizzled_scales=swizzled_scales,
                     use_hadamard=use_hadamard,
                 )
 
@@ -1804,7 +1913,7 @@ class MXFP4BlockScalingRecipeState(RecipeState):
                     columnwise=True,
                     shuffle_rowwise_data=False,
                     shuffle_columnwise_data=False,
-                    with_gemm_swizzled_scales=True,
+                    with_gemm_swizzled_scales=swizzled_scales,
                     use_hadamard=use_hadamard,
                 )
                 for _ in range(self.num_quantizers)
@@ -1874,8 +1983,14 @@ class NVFP4BlockScalingRecipeState(RecipeState):
                 return self.recipe.fp4_quant_fwd_weight
             return self.recipe.fp4_quant_fwd_inp
 
+        scale_dtype = (
+            DType.kFloat8UE5M3 if self.recipe.fp8_format == Format.UE5M3 else DType.kFloat8E4M3
+        )
+
         def _make(tensor_type: str) -> NVFP4Quantizer:
             qparams = _qparams(tensor_type)
+
+            # Whether to enable 4over6
             nvfp4_use_4over6 = False
             if tensor_type not in ("grad_output", "grad_input"):
                 if self.recipe.nvfp4_4over6 == "all":
@@ -1884,16 +1999,21 @@ class NVFP4BlockScalingRecipeState(RecipeState):
                     nvfp4_use_4over6 = tensor_type == "weight"
                 elif self.recipe.nvfp4_4over6 == "activations":
                     nvfp4_use_4over6 = tensor_type != "weight"
-            nvfp4_e4m3_max = 448
+
+            # Unsupported configs
             if nvfp4_use_4over6:
-                # Current 4over6 kernels target RL and post-training quantization paths.
-                # Pre-training usage still needs a fused RHT + 4over6 quantization kernel.
                 if qparams.random_hadamard_transform:
                     raise ValueError("NVFP4 4over6 quantization does not support RHT.")
                 if qparams.stochastic_rounding:
                     raise ValueError(
                         "NVFP4 4over6 quantization does not support stochastic rounding."
                     )
+                if scale_dtype == DType.kFloat8UE5M3:
+                    raise ValueError("NVFP4 4over6 quantization is incompatible with UE5M3 scales.")
+
+            # Scale max for 4over6
+            nvfp4_e4m3_max = 0
+            if nvfp4_use_4over6:
                 if self.recipe.nvfp4_4over6_e4m3_use_256 == "all":
                     nvfp4_e4m3_max = 256
                 elif self.recipe.nvfp4_4over6_e4m3_use_256 == "weights":
@@ -1904,8 +2024,10 @@ class NVFP4BlockScalingRecipeState(RecipeState):
                         nvfp4_e4m3_max = 256
                 elif self.recipe.nvfp4_4over6_e4m3_use_256 == "none":
                     nvfp4_e4m3_max = 448
+
             return NVFP4Quantizer(
                 fp4_dtype=self.dtype,
+                scale_dtype=scale_dtype,
                 rowwise=True,
                 columnwise=True,
                 with_rht=qparams.random_hadamard_transform,
@@ -2097,18 +2219,17 @@ class CustomRecipeState(RecipeState):
             )
             roles = [QuantizerRole() for _ in range(self.num_quantizers)]
 
-        # qfactory must return a Quantizer or QuantizerRequest for every slot.
-        # None is not a valid return value — it would silently disable quantization
-        # for that tensor, risking hard-to-detect performance regressions.
-        # TODO(negvet): Introduce an explicit IdentityQuantizer for intentional no-op
-        # quantization. Until then, None is rejected.
+        # qfactory returns one quantizer-like object per slot; use
+        # ``IdentityQuantizer`` for intentional high-precision passthrough.
         raw = [qfactory(roles[i]) for i in range(self.num_quantizers)]
         for i, q in enumerate(raw):
             if q is None:
                 raise ValueError(
                     f"CustomRecipe qfactory returned None for slot {i} "
                     f"(role={roles[i]}). Every slot must return a Quantizer "
-                    "instance or a QuantizerRequest."
+                    "instance or a QuantizerRequest. For an intentional no-op "
+                    "(high-precision / unquantized) slot, return an "
+                    "IdentityQuantizer instead of None."
                 )
 
         # -- Delayed scaling sub-state --
