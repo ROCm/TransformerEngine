@@ -438,8 +438,8 @@ __global__ void compute_fp4_alpha_vector_kernel(float alpha_in, const float* __r
   }
 }
 
-// Fused NVFP4 native-GEMM prep in a single launch: re-lay both operands' FP8 (E4M3) block scales
-// into the layout hipBLASLt reads and compute the per-tensor correction c0 on device.
+// Fused NVFP4 native-GEMM prep in a single launch: re-lay both operands' FP8 (E4M3 or UE5M3) block
+// scales into the layout hipBLASLt reads and compute the per-tensor correction c0 on device.
 //
 // hipBLASLt reads the scales K-tiled: a stack of ceil(k/128) slabs (K-tile outer), each slab
 // [dim x 8] row-major with block stride 8 (one 128-element K-tile == 8 blocks of 16), dim rows tall
@@ -642,8 +642,8 @@ GemmParam CanonicalizeGemmInput(const transformer_engine::Tensor &A, const cubla
 // Prepare a native (gfx1250) NVFP4 hipBLASLt GEMM: swizzle the block scales and compute the
 // per-tensor amax correction on device.
 //
-// hipBLASLt applies the FP8 (E4M3) block scales. A single fused kernel swizzles both operands'
-// scales and forms
+// hipBLASLt applies the FP8 (E4M3 or UE5M3) block scales. A single fused kernel swizzles both
+// operands' scales and forms
 //   c0 = alpha * amax_A * amax_B / (fp4_max^2 * fp8_max_A * fp8_max_B)
 // in device memory. c0 is then used as the GEMM alpha, so the GEMM computes c0*(A*B) + beta*C in
 // its fp32 accumulator with a single round to the output dtype (matching the reference addmm).
@@ -670,9 +670,9 @@ static void setup_nvfp4_gemm_native(
       ? reinterpret_cast<const float*>(inputB.amax.dptr)
       : reinterpret_cast<const float*>(inputB.columnwise_amax.dptr);
 
-  // hipBLASLt reads the FP8 (E4M3) block scales in a K-tiled layout, not the row-major layout TE
-  // emits. Source buffer selection mirrors CanonicalizeGemmInput's NVFP4 branch; TE's originals are
-  // left untouched.
+  // hipBLASLt reads the FP8 (E4M3 or UE5M3) block scales in a K-tiled layout, not the row-major
+  // layout TE emits. Source buffer selection mirrors CanonicalizeGemmInput's NVFP4 branch; TE's
+  // originals are left untouched.
   const auto& a_sinv = (transa == CUBLAS_OP_T) ? inputA.scale_inv : inputA.columnwise_scale_inv;
   const auto& b_sinv = (transb == CUBLAS_OP_N) ? inputB.scale_inv : inputB.columnwise_scale_inv;
   NVTE_CHECK(a_sinv.shape.size() == 2 && b_sinv.shape.size() == 2,
@@ -1603,8 +1603,11 @@ static bool use_device_scalar_alpha(hipblasLtHandle_t handle, hipblasLtMatmulDes
       const std::string d_type(typeNameMapper.getName(cfg.d_type));
       const std::string epilogue(cfg.epilogue == HIPBLASLT_EPILOGUE_DEFAULT
                                      ? "none" : epilogueNameMapper.getName(cfg.epilogue));
-      NVTE_WARN("hipBLASLt has no device scalar alpha kernel for NVFP4 GEMM d_type=", d_type,
-                " epilogue=", epilogue, " (first seen at m=", cfg.m, " n=", cfg.n, " k=", cfg.k,
+      const char* scales =
+          cfg.scaling_mode == HIPBLASLT_MATMUL_MATRIX_SCALE_VEC16_UE4M3 ? "E4M3" : "UE5M3";
+      NVTE_WARN("hipBLASLt has no device scalar alpha kernel for NVFP4 GEMM scales=", scales,
+                " d_type=", d_type, " epilogue=", epilogue, " (first seen at m=", cfg.m,
+                " n=", cfg.n, " k=", cfg.k,
                 "); falling back to host alpha, which synchronizes the stream on every call.");
     }
   }
@@ -1645,7 +1648,7 @@ void hipblaslt_gemm(const Tensor *inputA,
 
   GemmParam param = CanonicalizeGemmInput(*inputA, transa, *inputB, transb, m, n, k);
 
-  // NVFP4 GEMM. On gfx1250 hipBLASLt consumes the FP4 (E2M1) data and the FP8 (E4M3)
+  // NVFP4 GEMM. On gfx1250 hipBLASLt consumes the FP4 (E2M1) data and the FP8 (E4M3 or UE5M3)
   // per-16-element block scales natively, so we hand the operands to the GEMM unchanged.
   // On every other architecture hipBLASLt cannot consume the block scales, so we fall
   // back to dequantizing FP4 -> BF16 (block scales only) and running a standard BF16 GEMM.
