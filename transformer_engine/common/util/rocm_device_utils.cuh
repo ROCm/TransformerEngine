@@ -187,10 +187,11 @@ struct rocm_op {
 };
 
 // Butterfly all-reduce within a subwarp. All lanes get the result.
-template <int WIDTH, typename T, typename OP>
+// With MIN_OFFSET > 1, only lanes a multiple of MIN_OFFSET apart are reduced together.
+template <int WIDTH, int MIN_OFFSET = 1, typename T, typename OP>
 __device__ __forceinline__ T rocm_subwarp_allreduce(T val, const OP &op) {
 #pragma unroll
-    for (int offset = WIDTH / 2; offset > 0; offset >>= 1) {
+    for (int offset = WIDTH / 2; offset >= MIN_OFFSET; offset >>= 1) {
         val = op(val, __shfl_xor(val, offset, WIDTH));
     }
     return val;
@@ -221,6 +222,14 @@ __device__ __forceinline__ float rocm_block_reduce_max(float val, int warp_id) {
         val = v;
     }
     return val;
+}
+
+// MX pre-swizzle inverse index (matches swizzle_scaling_factors_mx in swizzle.cu):
+//   dst = (j / 4) * (padded_dim * 4) + i * 4 + (j % 4)
+// The grouped-by-4 dimension is j; the contiguous dimension is i.
+__device__ __forceinline__ size_t mx_preswizzle_scale_idx(size_t i, size_t j, size_t padded_dim) {
+  constexpr size_t GROUP = 4;  // MX_PRESWIZZLE_GROUP_SIZE in swizzle.cu
+  return (j / GROUP) * (padded_dim * GROUP) + i * GROUP + (j % GROUP);
 }
 
 // N-wide alignment check and vectorized load/store using NTVec.
