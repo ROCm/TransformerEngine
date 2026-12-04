@@ -263,8 +263,8 @@ def _parse_args(argv=None, namespace=None):
         "--timings-json",
         type=str,
         default=None,
-        help="Write rank 0's per-iteration GPU times (ms) of the --benchmark iterations to this "
-        + "JSON file (benchmarks/microbenchmarks/benchmark_comm_overlap.py reads it).",
+        help="ROCm only: write rank 0's per-iteration GPU times (ms) of the --benchmark iterations "
+        + "to this JSON file (benchmarks/microbenchmarks/benchmark_comm_overlap.py reads it).",
     )
     parser.add_argument(
         "--linear-parallel-mode",
@@ -355,6 +355,9 @@ def _parse_args(argv=None, namespace=None):
             "num-layers-at-start-in-bf16 + num-layers-at-end-in-bf16 must be less than or equal to"
             " num-layers!"
         )
+
+    if args.timings_json and not IS_HIP_EXTENSION:
+        parser.error("--timings-json is ROCm only.")
 
     return args
 
@@ -712,24 +715,27 @@ def _train(opts):
                 test_graph.replay()
             else:
                 test_out = run_fwd_bwd(test_model, test_x)
-        # Per-iteration CUDA events so we can report a distribution, not just a mean.
-        starts = [torch.cuda.Event(enable_timing=True) for _ in range(opts.benchmark_iter)]
-        ends = [torch.cuda.Event(enable_timing=True) for _ in range(opts.benchmark_iter)]
-        torch.cuda.synchronize()
+        # ROCm: per-iteration GPU times, for --timings-json
+        if IS_HIP_EXTENSION:
+            starts = [torch.cuda.Event(enable_timing=True) for _ in range(opts.benchmark_iter)]
+            ends = [torch.cuda.Event(enable_timing=True) for _ in range(opts.benchmark_iter)]
+            torch.cuda.synchronize()
         torch.cuda.cudart().cudaProfilerStart()
         for i in range(opts.benchmark_iter):
-            starts[i].record()
+            if IS_HIP_EXTENSION:
+                starts[i].record()
             if opts.use_cuda_graphs:
                 test_graph.replay()
             else:
                 test_out = run_fwd_bwd(test_model, test_x)
-            ends[i].record()
+            if IS_HIP_EXTENSION:
+                ends[i].record()
         torch.cuda.cudart().cudaProfilerStop()
-        torch.cuda.synchronize()
-        gpu_times = [s.elapsed_time(e) for s, e in zip(starts, ends)]
-        if opts.timings_json and WORLD_RANK == 0:
-            with open(opts.timings_json, "w") as f:
-                json.dump({"times_ms": gpu_times}, f)
+        if IS_HIP_EXTENSION and opts.timings_json:
+            torch.cuda.synchronize()
+            if WORLD_RANK == 0:
+                with open(opts.timings_json, "w") as f:
+                    json.dump({"times_ms": [s.elapsed_time(e) for s, e in zip(starts, ends)]}, f)
         if opts.use_cuda_graphs:
             del test_graph
 

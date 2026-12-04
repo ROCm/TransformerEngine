@@ -116,6 +116,8 @@ def _case_id(c):
 
 def _unsupported(case):
     """Why *case* can't run here, or None."""
+    if case["Overlap"] == "LayerNormMLP fwd+bwd" and not IS_HIP_EXTENSION:
+        return "run_layer_with_overlap.py reports per-iteration times on ROCm only"
     if case["Precision"] == "mxfp8":
         ok, reason = te.is_mxfp8_available(return_reason=True)
         if not ok:
