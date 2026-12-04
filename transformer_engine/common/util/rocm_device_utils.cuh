@@ -250,6 +250,28 @@ namespace detail {
 typedef uint32_t u32x4 __attribute__((ext_vector_type(4)));
 typedef uint32_t u32x8 __attribute__((ext_vector_type(8)));
 
+// Completes the workgroup's LDS writes that are still queued, leaving the contents of lds, any LDS
+// address of the workgroup. Works around an MI450 hardware issue: s_wait_dscnt 0 can return while
+// DS stores still wait in the LDS write queue, which the TDM does not wait for. A TDM store can then
+// read the bytes from before such a store (the BF16 TDM transpose did on gfx1250 B0), and a queued
+// store, also one of the workgroup that had the LDS before, can overwrite a TDM load. Six lanes OR 0
+// into one dword, and the wait then completes the queued writes of all waves, as ck_tile's
+// lds_flush does (ROCm/rocm-libraries#16942). Needs lanes 0 to 5 of the wave active.
+__device__ __forceinline__ void lds_flush(const void *lds) {
+  const uint32_t address = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(lds));
+  const uint32_t zero = 0;
+  uint32_t exec_saved;
+  asm volatile(
+      "s_mov_b32 %0, exec_lo\n"
+      "s_mov_b32 exec_lo, 0x3f\n"
+      "ds_or_b32 %1, %2\n"
+      "s_mov_b32 exec_lo, %0\n"
+      "s_wait_dscnt 0x0"
+      : "=&s"(exec_saved)
+      : "v"(address), "v"(zero)
+      : "memory");
+}
+
 template <bool STORE, typename T, size_t TILE_ROWS, size_t TILE_COLS>
 __device__ __forceinline__ void copy_2d(const T (&lds)[TILE_ROWS][TILE_COLS], const T *gmem,
                                         uint32_t rows, uint32_t cols, uint64_t ld, uint32_t row,
@@ -294,8 +316,8 @@ __device__ __forceinline__ void copy_2d(const T (&lds)[TILE_ROWS][TILE_COLS], co
   const u32x4 z4 = {0, 0, 0, 0};
   const u32x8 z8 = {0, 0, 0, 0, 0, 0, 0, 0};
 
-  // The TDM does not order against this wave's outstanding LDS accesses.
-  asm volatile("s_wait_dscnt 0x0" ::: "memory");
+  // The TDM does not order against this wave's outstanding LDS accesses, nor against queued ones.
+  lds_flush(&lds);
   if constexpr (STORE) {
     __builtin_amdgcn_tensor_store_from_lds(g0, g1, z4, z4, z8, 0);
   } else {
