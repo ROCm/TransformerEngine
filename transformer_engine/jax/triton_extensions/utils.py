@@ -217,10 +217,7 @@ __all__ = ["triton_call_lowering", "get_triton_info"]
 # Triton kernel cache (module-level, shared across all kernels)
 _TRITON_KERNEL_CACHE = {}
 
-# sha256 of the jaxlib ROCm Triton plugins (_triton.so) known to launch num_warps * 64 threads per
-# block (kNumThreadsPerWarp in jaxlib/gpu/vendor.h), whatever warp size the kernel was compiled for:
-# jax-rocm10-plugin 0.12.1 nightlies and 0.12.1.post1, jax-rocm{7,10}-plugin 0.12.1,
-# jax-rocm10-plugin 0.12.2.dev20261119.
+# sha256 of jaxlib ROCm _triton.so builds that launch num_warps * 64 threads.
 _JAXLIB_HIP_WAVE64_LAUNCHERS = frozenset(
     (
         "f4c4fbc14c47dfb34105ba47f40e7f7c97360f2bccae9b2b55d1eee170d5a062",
@@ -386,7 +383,7 @@ def get_triton_dtype(aval):
 
 @functools.cache
 def _jaxlib_hip_launches_wave64():
-    """Whether the loaded jaxlib ROCm Triton plugin is one of _JAXLIB_HIP_WAVE64_LAUNCHERS."""
+    """Whether the loaded plugin is in _JAXLIB_HIP_WAVE64_LAUNCHERS."""
     path = getattr(getattr(gpu_triton, "_hip_triton", None), "__file__", None)
     try:
         with open(path, "rb") as f:
@@ -405,7 +402,7 @@ def _jaxlib_hip_launches_wave64():
 
 
 def _jaxlib_hip_threads_per_warp(warp_size):
-    """Threads per warp that jaxlib's ROCm launcher gives a kernel compiled for warp_size."""
+    """Threads per warp that jaxlib launches for a warp_size kernel."""
     if warp_size < 64 and _jaxlib_hip_launches_wave64():
         return 64
     return warp_size
@@ -479,7 +476,7 @@ def compile_triton(
         target = triton.runtime.driver.active.get_current_target()
         backend = make_backend(target)
         if not is_gluon:
-            # Whole jaxlib warps only; extra warps may change float rounding.
+            # At least one jaxlib warp.
             num_warps = max(
                 num_warps, _jaxlib_hip_threads_per_warp(target.warp_size) // target.warp_size
             )
@@ -540,7 +537,7 @@ def compile_triton(
 
     compiled = tc.compile(src, target=target, options=options.__dict__)
 
-    # Warp count for jaxlib, so that its block size equals the compiled one.
+    # Launch with the compiled block size.
     launch_num_warps = num_warps
     if is_hip:
         threads_per_warp = _jaxlib_hip_threads_per_warp(compiled.metadata.warp_size)
