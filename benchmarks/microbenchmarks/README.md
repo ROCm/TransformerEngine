@@ -17,7 +17,8 @@ For how to read the results and why the harness measures the way it does, see
   supported quantized output (FP8, blockwise FP8, MXFP8, MXFP4, NVFP4), and the BF16 backward
 - `benchmark_comm_overlap.py`: tensor-parallel comm+GEMM overlap (userbuffers) on all visible
   GPUs: AG+GEMM, GEMM+RS, bulk AG+GEMM and a LayerNormMLP training step, with the
-  userbuffers P2P and (gfx950, TP 4 or 8) fused backends. Each case runs one of the
+  userbuffers P2P and (gfx950, TP 4 or 8) fused backends; the LayerNormMLP step with TE's
+  default for the GPU (fused on gfx950). Each case runs one of the
   distributed harnesses in `tests/pytorch/distributed` under `torchrun` and records rank 0's
   per-iteration GPU times. Needs at least 2 GPUs, so it is skipped when a single GPU is
   visible; with more, select them with `HIP_VISIBLE_DEVICES` (the TP size is the largest

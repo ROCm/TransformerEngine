@@ -22,8 +22,11 @@ Each case runs one of the distributed overlap harnesses in tests/pytorch/distrib
   (--comm-type RS --p2p), shaped like the Down (FC2) GEMM: K = intermediate.
 - ``bulk AG+GEMM``: an all-gather overlapped with an independent GEMM, as the layers overlap
   the input all-gather with the dgrad GEMM (--bulk-overlap), shaped like the GateUp dgrad.
-- ``LayerNormMLP fwd+bwd``: a training step of te.LayerNormMLP with userbuffers overlap
-  (run_layer_with_overlap.py --benchmark; FFN size 4 x hidden, as the harness builds it).
+- ``LayerNormMLP fwd+bwd``: a training step of te.LayerNormMLP (run_layer_with_overlap.py
+  --benchmark; FFN size 4 x hidden, as the harness builds it) with TE's default overlap for
+  the GPU: the fused kernels on gfx950, run only where they apply (elsewhere TE overlaps
+  nothing there), and userbuffers on other GPUs. The case checks which regions the harness
+  reports as fused or disabled, so it can't be recorded under the wrong backend.
 
 Backends: ``userbuffers`` (the copy-engine P2P path) and ``fused`` (the fused comm+GEMM
 kernels, gfx950 with TP 4 or 8 only). Precisions: BF16, plus MXFP8 for the fused backend.
@@ -81,8 +84,12 @@ VARIANTS = {
     ("GEMM+RS", "userbuffers"): ("bf16",),
     ("bulk AG+GEMM", "fused"): ("bf16", "mxfp8"),
     ("LayerNormMLP fwd+bwd", "userbuffers"): ("bf16",),
+    ("LayerNormMLP fwd+bwd", "fused"): ("bf16",),
 }
 _SUBLAYER = {"AG+GEMM": "GateUp", "GEMM+RS": "Down", "bulk AG+GEMM": "GateUp-dgrad"}
+# The layer's AG and RS overlap regions (its bulk ones, fc1_dgrad and fc1_wgrad, are fused-only
+# on ROCm).
+_LAYER_REGIONS = {"fc1_fprop", "fc2_fprop", "fc2_dgrad"}
 
 
 def generate_cases():
@@ -97,7 +104,7 @@ def generate_cases():
                     k = 2 * intermediate if sub.startswith("GateUp") else intermediate
                 for m in M_SIZE_LIST:
                     cases.append({
-                        "Case": f"{model}/TP{TP}" + (f"-{sub}" if sub else ""),
+                        "Case": model + (f"-{sub}" if sub else ""),
                         "Overlap": overlap,
                         "Backend": backend,
                         "Precision": precision,
@@ -118,12 +125,15 @@ def _unsupported(case):
     """Why *case* can't run here, or None."""
     if case["Overlap"] == "LayerNormMLP fwd+bwd" and not IS_HIP_EXTENSION:
         return "run_layer_with_overlap.py reports per-iteration times on ROCm only"
+    gfx950 = IS_HIP_EXTENSION and get_device_compute_capability() == (9, 5)
+    if case["Overlap"] == "LayerNormMLP fwd+bwd" and case["Backend"] == "userbuffers" and gfx950:
+        return "on gfx950, TE overlaps the layer with the fused kernels"
     if case["Precision"] == "mxfp8":
         ok, reason = te.is_mxfp8_available(return_reason=True)
         if not ok:
             return reason
     if case["Backend"] == "fused":
-        if not (IS_HIP_EXTENSION and get_device_compute_capability() == (9, 5)):
+        if not gfx950:
             return "the fused comm+GEMM backend is gfx950 only"
         if TP not in (4, 8):
             return f"the fused comm+GEMM backend needs TP 4 or 8, not {TP}"
@@ -201,8 +211,33 @@ def _run_harness(case):
             pytest.fail(f"{script} timed out after {TIMEOUT_S} s:\n{out[-4000:]}")
         if proc.returncode != 0 or not os.path.exists(timings):
             pytest.fail(f"{script} exited with {proc.returncode}:\n{out[-4000:]}")
+        if case["Overlap"] == "LayerNormMLP fwd+bwd":
+            error = _layer_backend_error(case, out)
+            if error:
+                pytest.fail(f"{script}: {error}")
         with open(timings) as f:
             return json.load(f)["times_ms"]
+
+
+def _reported(out, prefix):
+    """The region names run_layer_with_overlap.py printed after *prefix*, or None."""
+    for line in out.splitlines():
+        if prefix in line:
+            return set(line.split(prefix, 1)[1].split())
+    return None
+
+
+def _layer_backend_error(case, out):
+    """Why the layer run didn't overlap its AG and RS regions with *case*'s backend, or None."""
+    fused, disabled = _reported(out, "UB FUSED NAMES:"), _reported(out, "UB DISABLED NAMES:")
+    if fused is None or disabled is None:
+        return "printed no UB FUSED NAMES / UB DISABLED NAMES"
+    expected = _LAYER_REGIONS if case["Backend"] == "fused" else set()
+    if (_LAYER_REGIONS & disabled) or (_LAYER_REGIONS & fused) != expected:
+        names = lambda s: " ".join(sorted(s)) or "-"
+        return (f"expected {case['Backend']} overlap in {names(_LAYER_REGIONS)}; "
+                f"fused: {names(fused)}; disabled: {names(disabled)}")
+    return None
 
 
 def bench_overlap(case):
