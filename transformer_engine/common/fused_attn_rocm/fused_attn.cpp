@@ -4,7 +4,6 @@
  * License for AMD contributions = MIT. See LICENSE for more information
  ************************************************************************/
 
-#include <atomic>
 #include <iostream>
 #include <string>
 #include <tuple>
@@ -296,35 +295,8 @@ NVTE_Fused_Attn_Backend nvte_get_fused_attn_backend(
   // fix the incompatible window size from upstream frameworks pytorch/jax
   std::tie(window_size_left, window_size_right) = check_set_window_size(attn_mask_type, std::make_pair(window_size_left, window_size_right));
 
-  // Only ck returns the max logit, from its fp16/bf16 tile kernels without bias or dropout on the
-  // archs whose pipelines write it.
-  const char* ck_max_logit_unsupported = nullptr;
-  if(return_max_logit){
-    if(!nvte_fused_attn_ck){
-      ck_max_logit_unsupported = "when it is disabled (NVTE_FUSED_ATTN=0 or NVTE_FUSED_ATTN_CK=0)";
-    }else if(cuda::sm_arch() != 94 && cuda::sm_arch() != 95){
-      ck_max_logit_unsupported = "on this arch";
-    }else if(bias_type != NVTE_Bias_Type::NVTE_NO_BIAS){
-      ck_max_logit_unsupported = "with bias";
-    }else if(dropout != 0.0f){
-      ck_max_logit_unsupported = "with dropout";
-    }else if(q_dtype == NVTEDType::kNVTEFloat8E4M3){
-      ck_max_logit_unsupported = "with FP8 inputs";
-    }
-  }
-  if(ck_max_logit_unsupported && getenv<bool>("NVTE_LOG_FUSED_ATTN_CONFIG")){
-    std::cout<<"return_max_logit: ck does not return the max logit "<<ck_max_logit_unsupported<<std::endl;
-  }
-  if(ck_max_logit_unsupported && nvte_fused_attn_ck){
-    static std::atomic<bool> warned{false};
-    if(!warned.exchange(true)){
-      NVTE_WARN("return_max_logit: ck does not return the max logit ", ck_max_logit_unsupported,
-                ", so fused attention is not used for this configuration.");
-    }
-  }
-
   // first check whether ck can be used, then check aotriton
-  if(nvte_fused_attn_ck && !ck_max_logit_unsupported && fused_attn_rocm::is_ck_backend_supported(
+  if(nvte_fused_attn_ck && fused_attn_rocm::is_ck_backend_supported(
         is_training,
         q_dtype,
         kv_dtype,
@@ -337,7 +309,8 @@ NVTE_Fused_Attn_Backend nvte_get_fused_attn_backend(
         head_dim_qk,
         head_dim_v,
         window_size_left,
-        window_size_right)){
+        window_size_right,
+        return_max_logit)){
     return NVTE_Fused_Attn_Backend::NVTE_CK;
   }else if(!return_max_logit && nvte_fused_attn_aotriton && fused_attn_rocm::is_aotriton_backend_supported(
               q_dtype,

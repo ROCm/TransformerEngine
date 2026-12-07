@@ -29,7 +29,8 @@ bool is_ck_backend_supported(
   size_t head_dim_qk,
   size_t head_dim_v,
   int64_t window_size_left,
-  int64_t window_size_right);
+  int64_t window_size_right,
+  bool return_max_logit);
 
 constexpr size_t kSmallSeqMaxSeqlen = 17;
 

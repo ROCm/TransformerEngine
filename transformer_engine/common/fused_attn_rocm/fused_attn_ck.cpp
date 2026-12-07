@@ -4,6 +4,7 @@
  * License for AMD contributions = MIT. See LICENSE for more information
  ************************************************************************/
 
+#include <atomic>
 #include <iostream>
 #include <string>
 #include <numeric> // Required for std::accumulate
@@ -33,12 +34,39 @@ bool is_ck_backend_supported(
   size_t head_dim_qk,
   size_t head_dim_v,
   int64_t window_size_left,
-  int64_t window_size_right) {
+  int64_t window_size_right,
+  bool return_max_logit) {
 
 #ifdef USE_FUSED_ATTN_CK
 
   // debug info setting
   const bool nvte_log_ck_config = getenv<bool>("NVTE_LOG_CK_CONFIG");
+
+  // Only ck returns the max logit, from its fp16/bf16 tile kernels without bias or dropout on the
+  // archs whose pipelines write it.
+  if(return_max_logit){
+    const char* unsupported = nullptr;
+    if(cuda::sm_arch() != 94 && cuda::sm_arch() != 95){
+      unsupported = "on this arch";
+    }else if(bias_type != NVTE_Bias_Type::NVTE_NO_BIAS){
+      unsupported = "with bias";
+    }else if(dropout != 0.0f){
+      unsupported = "with dropout";
+    }else if(q_dtype == NVTEDType::kNVTEFloat8E4M3){
+      unsupported = "with FP8 inputs";
+    }
+    if(unsupported){
+      if(nvte_log_ck_config){
+        std::cout<<"return_max_logit: ck does not return the max logit "<<unsupported<<std::endl;
+      }
+      static std::atomic<bool> warned{false};
+      if(!warned.exchange(true)){
+        NVTE_WARN("return_max_logit: ck does not return the max logit ", unsupported,
+                  ", so fused attention is not used for this configuration.");
+      }
+      return false;
+    }
+  }
 
   // single filters
   
@@ -1511,7 +1539,7 @@ void fused_attn_ck_fwd(
   size_t max_tokens_kv = std::accumulate((input_K->data).shape.begin(), (input_K->data).shape.end(), static_cast<size_t>(1), std::multiplies<size_t>())/h_kv/d_qk;
 
   bool is_ragged = nvte_get_qkv_format(qkv_layout)==NVTE_QKV_Format::NVTE_THD;
-  const bool has_bias           = (bias_type != NVTE_NO_BIAS) && (bias_type != NVTE_ALIBI);
+  const bool has_bias_tensor    = (bias_type != NVTE_NO_BIAS) && (bias_type != NVTE_ALIBI);
   const bool has_softmax_offset = softmax_type != NVTE_VANILLA_SOFTMAX;
   void *devPtrMax = nullptr;
   size_t i = 0;
@@ -1538,7 +1566,7 @@ void fused_attn_ck_fwd(
     output_rng_state->data.shape = {2};
     output_rng_state->data.dtype = DType::kInt64;
 
-    if (has_bias) {
+    if (has_bias_tensor) {
       Tensor *output_bias = convertNVTETensorCheck(Aux_CTX_Tensors->tensors[i++]);
       output_bias->data.dptr = nullptr;
       output_bias->data.shape = {bias_b, bias_h, max_seqlen_q, max_seqlen_kv};
@@ -1558,7 +1586,7 @@ void fused_attn_ck_fwd(
     devPtrS = output_S->data.dptr;
     if (return_max_logit) {
       // a caller that sized the pack without Max would have rng_state in this slot
-      const size_t expected_size = 3 + has_bias + has_softmax_offset;
+      const size_t expected_size = 3 + has_bias_tensor + has_softmax_offset;
       NVTE_CHECK(Aux_CTX_Tensors->size == expected_size, "Expected ", expected_size,
                  " aux tensors with return_max_logit, got ", Aux_CTX_Tensors->size, ".");
       Tensor *output_Max = convertNVTETensorCheck(Aux_CTX_Tensors->tensors[i++]);
@@ -1569,7 +1597,7 @@ void fused_attn_ck_fwd(
     }
     Tensor *output_rng_state = convertNVTETensorCheck(Aux_CTX_Tensors->tensors[i++]);
     output_rng_state->data.dptr = rng_state->data.dptr;
-    if (has_bias) {
+    if (has_bias_tensor) {
       Tensor *output_bias = convertNVTETensorCheck(Aux_CTX_Tensors->tensors[i++]);
       output_bias->data.dptr = devPtrBias;
     }
