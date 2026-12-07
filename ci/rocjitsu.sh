@@ -169,9 +169,10 @@ run_test_config() {
     MXFP8="$MXFP8:OperatorTest/CastMXFP8_GatedActTestSuite.*:OperatorTest/MultiQuantizeMXFP8TestSuite.*"
     MXFP8="$MXFP8:OperatorTest/MxNormTestSuite.*:OperatorTest/MxSwizzleTestSuite.*"
     MXFP8="$MXFP8:OperatorTest_*_Swizzled*:OperatorTest/MxNormSwizzledScalesTestSuite.*"
-    # GEMM-swizzled scales, dequantize and multi-quantize in the generic kernels, which TDM
-    # otherwise takes over
-    MXFP8_NOTDM="OperatorTest_*_Swizzled*:OperatorTest/MxNormSwizzledScalesTestSuite.*"
+    # 2D scaling, GEMM-swizzled scales, dequantize and multi-quantize in the generic kernels, which
+    # TDM otherwise takes over
+    MXFP8_NOTDM="OperatorTest_CastMXFP8_2DQuantization*:OperatorTest_GroupedFusedCastMXFP8.Test2DQuantization"
+    MXFP8_NOTDM="$MXFP8_NOTDM:OperatorTest_*_Swizzled*:OperatorTest/MxNormSwizzledScalesTestSuite.*"
     MXFP8_NOTDM="$MXFP8_NOTDM:OperatorTest/DequantizeMXFP8*:OperatorTest/MultiQuantizeMXFP8TestSuite.*"
     FP8="OperatorTest/CTTestSuite.*:OperatorTest/CastTestSuite.*:OperatorTest/CTDBias*:OperatorTest/CastDBias*"
     FP8="$FP8:OperatorTest/CTCSTestSuite.*:OperatorTest/CastCSTestSuite.*:OperatorTest/MultiCastTranspose*"
