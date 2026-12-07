@@ -741,6 +741,11 @@ class UnfusedDotProductAttention(torch.nn.Module):
         query_layer = query_layer.reshape(output_size[2], output_size[0] * output_size[1], -1)
         # [sk, b, h, d] -> [sk, b * h, d]
         key_layer = key_layer.reshape(output_size[3], output_size[0] * output_size[1], -1)
+        # [b * h, sq, d] and [b * h, d, sk]
+        query_bmm = query_layer.transpose(0, 1)
+        key_bmm = key_layer.transpose(0, 1).transpose(1, 2)
+        if is_cpu_offload_enabled():
+            start_offload(query_bmm, key_bmm, offload_base_tensor=True)
 
         # Raw attention scores. [b * h, sq, sk]
         # `post_scale_bias`/ALiBi are deferred until after the softcap below; see the cap.
@@ -748,8 +753,8 @@ class UnfusedDotProductAttention(torch.nn.Module):
         if core_attention_bias_type == "no_bias":
             matmul_result = torch.baddbmm(
                 matmul_result,
-                query_layer.transpose(0, 1),  # [b * h, sq, d]
-                key_layer.transpose(0, 1).transpose(1, 2),  # [b * h, d, sk]
+                query_bmm,
+                key_bmm,
                 beta=0.0,
                 alpha=scale,
             ).view(*output_size)
@@ -757,8 +762,8 @@ class UnfusedDotProductAttention(torch.nn.Module):
         elif core_attention_bias_type == "pre_scale_bias":
             assert core_attention_bias is not None, "core_attention_bias should not be None!"
             matmul_result = torch.bmm(
-                query_layer.transpose(0, 1),  # [b * h, sq, d]
-                key_layer.transpose(0, 1).transpose(1, 2),  # [b * h, d, sk]
+                query_bmm,
+                key_bmm,
             )
             matmul_result = matmul_result.view(*output_size) + core_attention_bias
             matmul_result *= scale
@@ -783,8 +788,8 @@ class UnfusedDotProductAttention(torch.nn.Module):
                 )
             matmul_result = torch.baddbmm(
                 matmul_result,
-                query_layer.transpose(0, 1),  # [b * h, sq, d]
-                key_layer.transpose(0, 1).transpose(1, 2),  # [b * h, d, sk]
+                query_bmm,
+                key_bmm,
                 beta=0.0,
                 alpha=scale,
             )
@@ -862,6 +867,9 @@ class UnfusedDotProductAttention(torch.nn.Module):
 
         # change view [sk, b * h, d]
         value_layer = value_layer.reshape(value_layer.size(0), output_size[0] * output_size[1], -1)
+        value_bmm = value_layer.transpose(0, 1)
+        if is_cpu_offload_enabled():
+            start_offload(value_bmm, offload_base_tensor=True)
 
         # change view [b * h, sq, sk]
         attention_probs = attention_probs.view(output_size[0] * output_size[1], output_size[2], -1)
@@ -873,7 +881,7 @@ class UnfusedDotProductAttention(torch.nn.Module):
             )
 
         # matmul: [b * h, sq, d]
-        context_layer = torch.bmm(attention_probs, value_layer.transpose(0, 1))
+        context_layer = torch.bmm(attention_probs, value_bmm)
 
         # change view [b, h, sq, d]
         context_layer = context_layer.view(*output_size)
