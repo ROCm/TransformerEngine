@@ -17,11 +17,12 @@ namespace normalization {
 namespace rocm {
 
 // The ROCm forward kernel for the rows, columns and output of launch_params, as a plan's kernel
-// function, or an empty function where it does not apply. It needs tensors aligned as
-// is_ptr_aligned checks them, and no workspace.
+// function, or an empty function where it does not apply or TE's kernel is faster; te_tuned tells
+// whether TE has a tuned kernel for the plan. It needs tensors aligned as is_ptr_aligned checks
+// them, and no workspace.
 std::function<void(LaunchParams<ForwardKernelParams> &, const bool)> get_fwd_kernel(
     NVTE_Norm_Type norm_type, DType wtype, DType itype, DType otype,
-    const LaunchParams<ForwardKernelParams> &launch_params, bool aligned);
+    const LaunchParams<ForwardKernelParams> &launch_params, bool aligned, bool te_tuned);
 
 // The ROCm backward kernels for a Backward or BackwardAdd stage, as get_fwd_kernel returns the
 // forward one. They take dgamma and dbeta partials from the plan's workspace.

@@ -119,18 +119,19 @@ TeNormalizationPlan<KernelParamsType>::TeNormalizationPlan(
     kernel_params.fp8_out = is_fp8_dtype(otype);
 #endif
   }
+  // TE kernels have no template for batch_size and zero_centered_gamma, thus zero out those
+  auto key = get_key(NVTE_Norm_Backend::Te, NormType, NormStage, wtype, itype, otype, ctype, 0,
+                     hidden_size, false, is_tuned);
 #ifdef __HIP_PLATFORM_AMD__
   if constexpr (std::is_same_v<KernelParamsType, ForwardKernelParams>) {
-    _kernel = rocm::get_fwd_kernel(NormType, wtype, itype, otype, _launch_params, is_aligned);
+    _kernel = rocm::get_fwd_kernel(NormType, wtype, itype, otype, _launch_params, is_aligned,
+                                   KernelRegistry::hasTunedKernel(key));
   } else {
     _kernel = rocm::get_bwd_kernel(NormType, NormStage, wtype, itype, otype, _launch_params,
                                    is_aligned);
   }
   if (!_kernel) {
 #endif
-  // TE kernels have no template for batch_size and zero_centered_gamma, thus zero out those
-  auto key = get_key(NVTE_Norm_Backend::Te, NormType, NormStage, wtype, itype, otype, ctype, 0,
-                     hidden_size, false, is_tuned);
   _kernel = KernelRegistry::getKernel(key);
 #ifdef __HIP_PLATFORM_AMD__
   }

@@ -232,6 +232,13 @@ class TeNormalizationRegistry {
     }
   }
 
+#ifdef __HIP_PLATFORM_AMD__
+  // Whether getKernel returns a tuned kernel for key, rather than a general one.
+  static bool hasTunedKernel(TupleKeyType key) {
+    return std::get<3>(key) && getInstance().tuned_function_map.count(key) != 0;
+  }
+#endif
+
   TeNormalizationRegistry(const TeNormalizationRegistry&) = delete;
   TeNormalizationRegistry& operator=(const TeNormalizationRegistry&) = delete;
   TeNormalizationRegistry(TeNormalizationRegistry&&) = delete;

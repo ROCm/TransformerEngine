@@ -180,6 +180,39 @@ PlanKernel get_fwd_mxfp8_kernel(const bool rms, const DType itype, const DType o
   };
 }
 
+// Whether TE's tuned forward kernel is faster than the ROCm one, from per-call times of both in CUDA
+// graphs on gfx1250 A0 and B0, for 128 to 16384 columns and inputs of up to 256 MiB. FP8 plans serve
+// outputs with and without the transpose, so their rules balance both.
+bool te_faster(const bool rms, const bool fp8_out, const DType itype, const size_t rows,
+               const size_t cols) {
+  constexpr size_t MiB = size_t{1} << 20;
+  const size_t bytes = rows * cols * typeToSize(itype);
+  const bool b0 = dispatch::common::asic_revision() > 0;
+  if (cols > 8192) {
+    return false;
+  }
+  if (fp8_out) {
+    // rows * cols is the size of the FP8 output
+    return b0 && rows >= (cols < 768 ? 16384 : 128) && (cols <= 1536 || rows * cols <= 16 * MiB);
+  }
+  if (cols < 768) {
+    return b0 ? bytes <= 64 * MiB : rows >= 2048;
+  }
+  if (itype != DType::kBFloat16) {
+    return bytes <= (b0 ? 32 : 128) * MiB;
+  }
+  if (rms) {
+    return b0 && cols <= 1024 && rows >= 2048 && bytes <= 16 * MiB;
+  }
+  // TE's LayerNorm kernels for 3072 to 6144 columns load 16 bytes per lane, except for 3840 columns.
+  const bool te_wide_loads = cols % 1024 == 0;
+  if (b0) {
+    return (cols <= 1024 && bytes <= 32 * MiB) ||
+           (cols >= 3072 && cols <= 5120 && te_wide_loads && bytes <= 16 * MiB);
+  }
+  return cols >= 3072 && cols <= 6144 && te_wide_loads && rows >= 512 && bytes <= 16 * MiB;
+}
+
 template <int MAX_WAVES_PER_BLOCK>
 BwdKernel bwd_kernel(const bool rms, const bool add, const DType itype) {
   BwdKernel kernel = nullptr;
@@ -199,7 +232,7 @@ BwdKernel bwd_kernel(const bool rms, const bool add, const DType itype) {
 
 PlanKernel get_fwd_kernel(const NVTE_Norm_Type norm_type, const DType wtype, const DType itype,
                           const DType otype, const LaunchParams<ForwardKernelParams> &launch_params,
-                          const bool aligned) {
+                          const bool aligned, const bool te_tuned) {
   const auto &params = launch_params.params;
   if (!aligned || !types_supported(wtype, itype, otype) ||
       !dispatch::common::use_tdm(params.rows, params.cols, {})) {
@@ -216,14 +249,7 @@ PlanKernel get_fwd_kernel(const NVTE_Norm_Type norm_type, const DType wtype, con
     return get_fwd_mxfp8_kernel(rms, itype, otype, params.rows, params.cols, split,
                                 launch_params.multiprocessorCount);
   }
-  // Where a row fits in one of their blocks, the TE kernels are faster for inputs of up to 16 MiB
-  // and LayerNorm rows under 3 KB.
-  constexpr size_t TE_MAX_COLS = 8192;
-  constexpr size_t TE_MAX_BYTES = size_t{16} << 20;
-  constexpr size_t TE_MAX_LN_ROW_BYTES = 3072;
-  const size_t row_bytes = params.cols * typeToSize(itype);
-  if (static_cast<size_t>(params.cols) <= TE_MAX_COLS &&
-      (params.rows * row_bytes <= TE_MAX_BYTES || (!rms && row_bytes < TE_MAX_LN_ROW_BYTES))) {
+  if (te_tuned && te_faster(rms, params.fp8_out, itype, params.rows, params.cols)) {
     return {};
   }
   const int threads = block_waves(split) * WAVE_SIZE;

@@ -32,19 +32,22 @@ inline bool use_tdm(const size_t rows, const size_t cols,
          cols <= UINT32_MAX && std::all_of(tensors.begin(), tensors.end(), aligned);
 }
 
-// Whether the current device stores short TDM rows slowly (gfx1250 B0, not A0), so that quantize
-// kernels gain from blocks of several chunks that store wider rows.
-inline bool wide_tdm_blocks() {
+// The ASIC revision of the current device: 0 on gfx1250 A0, more on B0.
+inline int asic_revision() {
   static std::vector<int> cache(cuda::num_devices(), -1);
   static std::vector<std::once_flag> flags(cuda::num_devices());
   const int device_id = cuda::current_device();
   std::call_once(flags[device_id], [device_id] {
     hipDeviceProp_t prop;
     NVTE_CHECK_CUDA(hipGetDeviceProperties(&prop, device_id));
-    cache[device_id] = prop.asicRevision > 0;
+    cache[device_id] = prop.asicRevision;
   });
-  return cache[device_id] != 0;
+  return cache[device_id];
 }
+
+// Whether the current device stores short TDM rows slowly (gfx1250 B0, not A0), so that quantize
+// kernels gain from blocks of several chunks that store wider rows.
+inline bool wide_tdm_blocks() { return asic_revision() > 0; }
 
 // Stores the first n of the N bytes of src to dst, at once when that is all of them and dst is
 // aligned for it.
