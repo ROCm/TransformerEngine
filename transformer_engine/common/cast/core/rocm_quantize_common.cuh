@@ -62,6 +62,12 @@ __device__ __forceinline__ uint32_t cvt_8x_to_fp4(const float *x, const float sc
   return __builtin_amdgcn_cvt_scalef32_pk8_fp4_f32(v, scale);
 }
 
+// The 8 FP4 values of x as floats, the first from the low nibble. The conversion reads its E8M0
+// scale from another lane; 1.0 in every byte makes it 1 whichever byte and lane it reads.
+__device__ __forceinline__ f32x8 cvt_fp4_to_8x(const uint32_t x) {
+  return __builtin_amdgcn_cvt_scale_pk8_f32_fp4(x, 0x7F7F7F7Fu, 0);
+}
+
 // The 16-point Walsh-Hadamard transform, scaled by 1/4, with the operations of the four-lane
 // butterfly of hadamard16_inplace and wht16, lane q's values being x[4q..4q+3].
 __device__ __forceinline__ void hadamard16(float *x) {
