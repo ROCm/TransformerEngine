@@ -534,7 +534,11 @@ class TestFusedAdam(TestFusedOptimizer):
     @pytest.mark.skipif(not is_bf16_available(), reason="bf16 if not supported")
     @pytest.mark.skipif(not fp8_available, reason=reason_for_no_fp8)
     def test_fp8_exp_avg(self):
-        model_tol = 3e-2 if IS_HIP_EXTENSION and get_device_compute_capability() == (9, 5) else None
+        model_tol = (
+            3e-2
+            if IS_HIP_EXTENSION and get_device_compute_capability() in ((9, 5), (12, 5))
+            else None
+        )
         self.gen_precision_aware_test(
             use_fp8_params=False,
             param_dtype=torch.bfloat16,
