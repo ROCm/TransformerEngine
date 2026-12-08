@@ -462,9 +462,370 @@ void bf16_gemm_kernel(const kittens::gl<T, -1, -1, -1, -1> ga, const kittens::gl
     }
 }
 
+
+// =====================================================================================================================
+// 4-wave bf16 / fp16 TN kernel (256x256x128 tile, hipBLASLt-style): 4 waves (one per SIMD, 1 WG/CU) x 128x128, 2 LDS
+// stages, register rings A 16 + B 16 fragments (two K steps), 256 WMMAs per tile in B-outer runs of 8 (B reuse), one
+// TDM per wave per tile (operand w & 1, 128-row half w >> 1). Barrier 1 at P1 (after the last read of the tile's
+// stage) -> TDM of block j+2 into it; LDS-quiet window; wait_tdm<1> + barrier 2 at P2 (only block j+2 still in
+// flight: never drains); then step 0 of the next tile. StaggerU key n_tile.
+// =====================================================================================================================
+namespace w4bf {
+
+constexpr int THREADS = 128;
+constexpr int FR      = 8;               // 16-row fragments per wave per operand (128 rows)
+constexpr int KS      = BLOCK_K / K_STEP;  // 4 K steps of 32 per 128-K tile
+constexpr int MMAS    = KS * FR * FR;    // 256
+constexpr int P1      = 152;
+constexpr int P2      = 222;
+constexpr int GUARD   = 9;
+constexpr int FIRST   = 14;
+static_assert(KS == 4 && MMAS == 256);
+
+enum Kind { NONE, A_CUR, B_CUR, A_NXT, B_NXT };
+struct Ev {
+    int kind;
+    int ks;
+    int idx;
+};
+
+// Loads issued after WMMA p (B-outer: ks = p / 64, b = p % 64 / 8, a = p % 8). Current stage: B fragments 4-7
+// of step 0 (p 14-20), steps 1-3 (A then B) during the step before; next stage (after P2): A of step 0, B 0-3.
+constexpr Ev load_at(int p) {
+    if (p >= 14 && p <= 20 && p % 2 == 0) {
+        return {B_CUR, 0, 4 + (p - 14) / 2};
+    }
+    if (p >= 22 && p <= 52 && p % 2 == 0) {
+        const int i = (p - 22) / 2;
+        return {i < 8 ? A_CUR : B_CUR, 1, i % 8};
+    }
+    if (p >= 72 && p <= 102 && p % 2 == 0) {
+        const int i = (p - 72) / 2;
+        return {i < 8 ? A_CUR : B_CUR, 2, i % 8};
+    }
+    if (p >= 136 && p <= 151) {
+        const int i = p - 136;
+        return {i < 8 ? A_CUR : B_CUR, 3, i % 8};
+    }
+    if (p >= 224 && p <= 238 && p % 2 == 0) {
+        return {A_NXT, 0, (p - 224) / 2};
+    }
+    if (p >= 240 && p <= 246 && p % 2 == 0) {
+        return {B_NXT, 0, (p - 240) / 2};
+    }
+    return {NONE, 0, 0};
+}
+
+// Ring slots: A 0..15 = (ks % 2) * 8 + a, B 16..31 = 16 + (ks % 2) * 8 + b.
+constexpr int dst_slot(Ev e) {
+    if (e.kind == A_CUR || e.kind == A_NXT) {
+        return (e.ks % 2) * FR + e.idx;
+    }
+    if (e.kind == B_CUR || e.kind == B_NXT) {
+        return 16 + (e.ks % 2) * FR + e.idx;
+    }
+    return -1;
+}
+constexpr bool reads(int slot, int q) {
+    q = (q % MMAS + MMAS) % MMAS;
+    const int ks = q / 64;
+    return slot < 16 ? slot == (ks % 2) * FR + q % FR : slot - 16 == (ks % 2) * FR + q % 64 / FR;
+}
+// Fragment (ks, idx) that WMMA q reads through `slot`.
+constexpr bool loads_fragment(Ev e, int q) {
+    q = (q % MMAS + MMAS) % MMAS;
+    const int ks = q / 64;
+    if (e.kind == A_CUR || e.kind == A_NXT) {
+        return ks == e.ks && q % FR == e.idx;
+    }
+    return ks == e.ks && q % 64 / FR == e.idx;
+}
+// Invariants (compile time): WAR >= GUARD WMMAs after the slot's last read; RAW: the slot's next reader (>= 16
+// WMMAs later) reads exactly the loaded fragment and no other load hits the slot in between; current-stage loads
+// before P1, next-stage loads after P2; none in the first FIRST WMMAs of a tile; every fragment of a tile loaded.
+constexpr bool schedule_ok() {
+    if (!(P1 > 151 && P1 < P2 && P2 < 224)) {
+        return false;
+    }
+    int count = 0;
+    for (int p = 0; p < MMAS; p++) {
+        const Ev e = load_at(p);
+        if (e.kind == NONE) {
+            continue;
+        }
+        count++;
+        if (p < FIRST) {
+            return false;
+        }
+        if ((e.kind == A_CUR || e.kind == B_CUR) ? p >= P1 : p <= P2) {
+            return false;
+        }
+        const int s = dst_slot(e);
+        for (int k = 0; k < GUARD; k++) {
+            if (reads(s, p - k)) {
+                return false;
+            }
+        }
+        int use = 1;
+        while (!reads(s, p + use)) {
+            use++;
+        }
+        if (use < 16 || !loads_fragment(e, p + use)) {
+            return false;
+        }
+        for (int k = 1; k < use; k++) {
+            if (dst_slot(load_at((p + k) % MMAS)) == s) {
+                return false;
+            }
+        }
+    }
+    return count == 2 * KS * FR;
+}
+static_assert(schedule_ok(), "w4bf load schedule violates its WAR / RAW / stage invariants");
+
+}  // namespace w4bf
+
+// One 16x32 K-major fragment (2 x ds_load_b128) at a lane address.
+template <typename FRAG>
+__device__ __forceinline__ void load_frag16(FRAG &dst, uint32_t addr) {
+    kittens::u32x4 *d = reinterpret_cast<kittens::u32x4 *>(dst.tiles[0][0].data);
+    d[0] = *lds_ptr<kittens::u32x4>(addr);
+    d[1] = *lds_ptr<kittens::u32x4>(addr + 16);
+}
+
+// Empty register use: keeps a fragment's VGPRs live so the next load cannot take them (and wait on a recent WMMA).
+template <typename FRAG>
+__device__ __forceinline__ void keep_live16(const FRAG &t) {
+    const kittens::u32x4 *v = reinterpret_cast<const kittens::u32x4 *>(t.tiles[0][0].data);
+    asm volatile("" ::"v"(v[0]), "v"(v[1]));
+}
+
+template <typename T, GemmEpilogue EPILOGUE, bool ACCUMULATE, typename OutT, typename AuxT>
+__global__ __launch_bounds__(w4bf::THREADS, 1) __attribute__((amdgpu_waves_per_eu(1, 1)))
+void w4bf_gemm_kernel(const kittens::gl<T, -1, -1, -1, -1> ga, const kittens::gl<T, -1, -1, -1, -1> gb,
+                      OutT *__restrict__ D, AuxT *__restrict__ bias, AuxT *__restrict__ aux, float alpha, float beta,
+                      int M, int N, int K) {
+    using namespace w4bf;
+    constexpr int BR = 256;
+    constexpr int BC = 256;
+    using ST   = kittens::st<T, BR, BLOCK_K, op_shape<false, BR>>;
+    using FRAG = kittens::rt<T, 16, K_STEP, kittens::ducks::rt_layout::row, kittens::ducks::rt_shape::rt_16x32>;
+    using RT_C = kittens::rt_fl<FR * 16, FR * 16, kittens::col_l, kittens::rt_16x16_s>;
+    using StT  = std::conditional_t<EPILOGUE == GemmEpilogue::DEFAULT && !ACCUMULATE && std::is_same_v<OutT, in_t<T>>,
+                                   OutT, float>;
+    constexpr uint32_t TILE16 = 2 * ST::idx(16, 0);  // bytes between consecutive 16-row fragments
+    static_assert(4 * sizeof(ST) <= lds_bytes(BR, BC) && BC * (BR * sizeof(float) + 16) <= lds_bytes(BR, BC));
+    static_assert(ST::cols == ST::shape::pad_interval);
+
+    extern __shared__ kittens::alignment_dummy __shm[];
+    kittens::shared_allocator al(reinterpret_cast<int *>(&__shm[0]));
+    ST &as0 = al.allocate_in<kittens::segment<0>, ST>();
+    ST &bs0 = al.allocate_in<kittens::segment<0>, ST>();
+    ST &as1 = al.allocate_in<kittens::segment<0>, ST>();
+    ST &bs1 = al.allocate_in<kittens::segment<0>, ST>();
+    ST *As[2] = {&as0, &as1};
+    ST *Bs[2] = {&bs0, &bs1};
+
+    kittens::sched::lock_simd();
+
+    const TileCoord tc = workgroup_tile();
+    const int m_tile   = tc.m;
+    const int n_tile   = tc.n;
+    const int wid      = warpid_uniform();
+    const int warp_m   = wid / 2;
+    const int warp_n   = wid % 2;
+    const int num_kb   = kittens::ceil_div(K, BLOCK_K);
+    int kb0     = 0;
+    int k_iters = num_kb;
+    if constexpr (EPILOGUE == GemmEpilogue::SPLIT_K) {
+        const int splits = gridDim.z;
+        kb0     = num_kb * tc.z / splits;
+        k_iters = num_kb * (tc.z + 1) / splits - kb0;
+    }
+    if (k_iters <= 0 || m_tile >= kittens::ceil_div(M, BR) || n_tile >= kittens::ceil_div(N, BC)) {
+        return;
+    }
+    const int su   = stagger_shift(n_tile, k_iters);
+    const int lane = kittens::laneid();
+
+    uint32_t a_base[2];
+    uint32_t b_base[2];
+#pragma unroll
+    for (int st = 0; st < 2; st++) {
+        a_base[st] = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(As[st]->data)) +
+                     2 * ST::idx(warp_m * 128 + lane % 16, 16 * (lane / 16));
+        b_base[st] = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(Bs[st]->data)) +
+                     2 * ST::idx(warp_n * 128 + lane % 16, 16 * (lane / 16));
+        asm volatile("" : "+v"(a_base[st]));
+        asm volatile("" : "+v"(b_base[st]));
+    }
+
+    const int m_rem  = M - m_tile * BR;
+    const int n_rem  = N - n_tile * BC;
+    const int k_head = K % BLOCK_K;
+    const int back   = k_head ? BLOCK_K - k_head : 0;
+    auto ga_k = ga;
+    auto gb_k = gb;
+    ga_k.raw_ptr -= size_t(back);
+    gb_k.raw_ptr -= size_t(back);
+    const int kx0 = kb0 == 0 && k_head ? k_head : K;
+    // Full K blocks: wave w moves 128-row half w >> 1 of operand w & 1 (one transfer per wave per block, wave-uniform;
+    // A and B tiles have the same type for TN). Head block: whole tiles on waves 0 / 1 (zero-filled short K).
+    const bool is_b = (wid & 1) != 0;
+    const int half  = wid >> 1;
+    auto fill = [&](int st, int i) {
+        const int kblk = kb0 + (i < k_iters ? stagger_k(i, su, k_iters) : 0);
+        tdm_load_part<2>(is_b ? *Bs[st] : *As[st], is_b ? gb_k : ga_k, {0, 0, is_b ? n_tile : m_tile, kblk},
+                         is_b ? n_rem : m_rem, K, K, half, 0u, uint32_t(i < k_iters));
+    };
+    if (wid == 0) {
+        kittens::tdm::load_async(*As[0], kb0 == 0 ? ga : ga_k, {0, 0, m_tile, kb0}, m_rem, kx0, K, 0u, 1);
+    }
+    if (wid == 1) {
+        kittens::tdm::load_async(*Bs[0], kb0 == 0 ? gb : gb_k, {0, 0, n_tile, kb0}, n_rem, kx0, K, 0u, 1);
+    }
+    kittens::sync::wait_tdm<0>();
+    kittens::sched::compiler_fence();
+    kittens::sync::sync();
+    kittens::sched::compiler_fence();
+    fill(1, 1);
+    kittens::sched::compiler_fence();
+
+    RT_C c;
+    kittens::zero(c);
+    kittens::rt_ring<FRAG, 16> fa;
+    kittens::rt_ring<FRAG, 16> fb;
+    // Prologue: step 0 of block 0 as phase 3 issues it for the next tile (A 0-7, B 0-3; B 4-7 follow at p 14-20).
+    static_for<MMAS>([&](auto P) {
+        constexpr Ev ev = load_at(decltype(P)::value);
+        if constexpr (ev.kind == A_NXT) {
+            load_frag16(fa.template slot<dst_slot(ev)>(), a_base[0] + ev.idx * TILE16);
+        } else if constexpr (ev.kind == B_NXT) {
+            load_frag16(fb.template slot<dst_slot(ev) - 16>(), b_base[0] + ev.idx * TILE16);
+        }
+    });
+    kittens::sched::compiler_fence();
+
+    for (int kb2 = 0; kb2 < k_iters; kb2 += 2) {
+        static_for<2>([&](auto PAR) {
+            constexpr int par = decltype(PAR)::value;
+            if (par == 1 && kb2 + 1 >= k_iters) {
+                return;
+            }
+            const int it = kb2 + par;
+            static_for<MMAS>([&](auto P) {
+                constexpr int p  = decltype(P)::value;
+                constexpr int ks = p / 64;
+                constexpr int b  = p % 64 / FR;
+                constexpr int a  = p % FR;
+                kittens::mma_ABt_base<false, (a + 1 < FR)>(c.tiles[a][b], fa.template slot<(ks % 2) * FR + a>().tiles[0][0],
+                                                          fb.template slot<(ks % 2) * FR + b>().tiles[0][0], c.tiles[a][b]);
+                kittens::sched::compiler_fence();
+                if constexpr (p == P1) {
+                    kittens::sync::wait_ds<0>();
+                    kittens::sched::compiler_fence();
+                    kittens::sync::sync();
+                    kittens::sched::compiler_fence();
+                    fill(par, it + 2);
+                    kittens::sched::compiler_fence();
+                }
+                if constexpr (p == P2) {
+                    kittens::sync::wait_tdm<1>();
+                    kittens::sched::compiler_fence();
+                    kittens::sync::sync();
+                    kittens::sched::compiler_fence();
+                }
+                constexpr Ev ev = load_at(p);
+                if constexpr (ev.kind == A_CUR) {
+                    load_frag16(fa.template slot<dst_slot(ev)>(), a_base[par] + ev.idx * TILE16 + 2 * ev.ks * K_STEP);
+                } else if constexpr (ev.kind == B_CUR) {
+                    load_frag16(fb.template slot<dst_slot(ev) - 16>(), b_base[par] + ev.idx * TILE16 + 2 * ev.ks * K_STEP);
+                } else if constexpr (ev.kind == A_NXT) {
+                    load_frag16(fa.template slot<dst_slot(ev)>(), a_base[par ^ 1] + ev.idx * TILE16);
+                } else if constexpr (ev.kind == B_NXT) {
+                    load_frag16(fb.template slot<dst_slot(ev) - 16>(), b_base[par ^ 1] + ev.idx * TILE16);
+                }
+                if constexpr (ev.kind != NONE) {
+                    // Slots read by the last GUARD WMMAs stay live past this load (no full va_vdst wait).
+                    static_for<GUARD>([&](auto Q) {
+                        constexpr int q  = (p - GUARD + 1 + decltype(Q)::value + MMAS) % MMAS;
+                        constexpr int qk = q / 64;
+                        keep_live16(fb.template slot<(qk % 2) * FR + q % 64 / FR>());
+                        if constexpr (q % 64 >= 64 - FR) {
+                            keep_live16(fa.template slot<(qk % 2) * FR + q % FR>());
+                        }
+                    });
+                }
+                kittens::sched::compiler_fence();
+            });
+        });
+    }
+
+    kittens::sync::wait_tdm<0>();
+    kittens::sync::wait_ds<0>();
+    const int row0  = warp_m * 128 + 8 * (lane / 16);
+    const int col0  = warp_n * 128 + lane % 16;
+    const bool edge = (m_tile + 1) * BR > M || (n_tile + 1) * BC > N || M % 8 != 0;
+    if constexpr (EPILOGUE == GemmEpilogue::SPLIT_K) {
+        float *ws = reinterpret_cast<float *>(D) + size_t(tc.z) * M * N + size_t(n_tile) * BC * M + size_t(m_tile) * BR;
+#pragma unroll
+        for (int i = 0; i < FR; i++) {
+#pragma unroll
+            for (int j = 0; j < FR; j++) {
+                const auto &d = c.tiles[i][j].data;
+                const int row = row0 + 16 * i;
+                const int col = col0 + 16 * j;
+                if (!edge || (row < m_rem && col < n_rem)) {
+                    *reinterpret_cast<v8f *>(ws + size_t(col) * M + row) =
+                        v8f{d[0].x, d[0].y, d[1].x, d[1].y, d[2].x, d[2].y, d[3].x, d[3].y};
+                }
+            }
+        }
+        return;
+    }
+    const uint32_t lds0 = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(&__shm[0]));
+    kittens::sync::sync();
+#pragma unroll
+    for (int i = 0; i < FR; i++) {
+#pragma unroll
+        for (int j = 0; j < FR; j++) {
+            const auto &d = c.tiles[i][j].data;
+            const v8f v{d[0].x, d[0].y, d[1].x, d[1].y, d[2].x, d[2].y, d[3].x, d[3].y};
+            const uint32_t addr = lds0 + (col0 + 16 * j) * (BR * sizeof(StT) + 16) + (row0 + 16 * i) * sizeof(StT);
+            *lds_ptr<vec8<StT>>(addr) = __builtin_convertvector(v, vec8<StT>);
+        }
+    }
+    kittens::sync::wait_ds<0>();
+    kittens::sync::sync();
+    if (edge) {
+        gemm_epilogue<BR, BC, StT, EPILOGUE, ACCUMULATE, OutT, AuxT, false, true, THREADS>(lds0, D, bias, aux, alpha,
+                                                                                         beta, M, N, m_tile, n_tile);
+    } else {
+        gemm_epilogue<BR, BC, StT, EPILOGUE, ACCUMULATE, OutT, AuxT, false, false, THREADS>(lds0, D, bias, aux, alpha,
+                                                                                          beta, M, N, m_tile, n_tile);
+    }
+}
+
 template <bool TRANSA, bool TRANSB, typename T, GemmEpilogue EPILOGUE, bool ACCUMULATE, typename OutT, typename AuxT,
           int BLOCK_ROW = 256, int BLOCK_COL = 256>
 static void launch_gemm(const Bf16GemmArgs &args, void *d, int splits, bool mcast) {
+    if constexpr (TRANSA && !TRANSB && BLOCK_ROW == 256 && BLOCK_COL == 256 &&
+                  (EPILOGUE == GemmEpilogue::DEFAULT || EPILOGUE == GemmEpilogue::SPLIT_K)) {
+        static const bool w4_enabled = env_enabled("NVTE_HK_W4BF");
+        if (!mcast && w4_enabled && args.K >= W4BF_MIN_K) {
+            constexpr int LDS4 = lds_bytes(256, 256);
+            const auto kernel  = w4bf_gemm_kernel<T, EPILOGUE, ACCUMULATE, OutT, AuxT>;
+            hipFuncSetAttribute(reinterpret_cast<const void *>(kernel), hipFuncAttributeMaxDynamicSharedMemorySize,
+                                LDS4);
+            const kittens::gl<T, -1, -1, -1, -1> ga(static_cast<T *>(const_cast<void *>(args.A)), 1, 1, args.M, args.K);
+            const kittens::gl<T, -1, -1, -1, -1> gb(static_cast<T *>(const_cast<void *>(args.B)), 1, 1, args.N, args.K);
+            hipLaunchKernelGGL(kernel, dim3(kittens::ceil_div(args.M, 256), kittens::ceil_div(args.N, 256), splits),
+                               dim3(w4bf::THREADS), LDS4, args.stream, ga, gb, static_cast<OutT *>(d),
+                               static_cast<AuxT *>(const_cast<void *>(args.bias)), static_cast<AuxT *>(args.aux_gelu),
+                               args.alpha, args.beta, args.M, args.N, args.K);
+            return;
+        }
+    }
     constexpr bool BIG = BLOCK_ROW == 256 && BLOCK_COL == 256;
     constexpr int LDS = lds_bytes(BLOCK_ROW, BLOCK_COL);
     const bool mc = BIG && mcast;

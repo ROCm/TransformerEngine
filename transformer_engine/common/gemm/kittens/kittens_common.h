@@ -109,7 +109,8 @@ struct MXFP8GemmArgs {
     int M, N, K;
     bool transa, transb;
     int a_dtype, b_dtype;
-    bool mxfp8_compact;
+    bool mxfp8_compact;   // both operands' scales compact (row-major [rows][K/32])
+    bool mxfp8_swizzled;  // both operands' scales gfx1250 GEMM-swizzled (group-major [K/128][padded rows][4])
     const void *bias;
     int bias_dtype;
     void *aux_gelu;
@@ -181,7 +182,7 @@ inline bool kittens_mxfp8_gemm(
     const void *scale_A, const void *scale_B,
     int M, int N, int K,
     bool transa, bool transb,
-    int a_dtype, int b_dtype, bool mxfp8_compact,
+    int a_dtype, int b_dtype, bool mxfp8_compact, bool mxfp8_swizzled,
     const void *bias, int bias_dtype,
     void *aux_gelu, int out_dtype, int aux_dtype,
     bool grad, float alpha, float beta, int splitk, int tile_m, int tile_n, int cu_count,
@@ -194,7 +195,7 @@ inline bool kittens_mxfp8_gemm(
 
     MXFP8GemmArgs args{
         A, B, C, scale_A, scale_B, M, N, K, transa, transb,
-        a_dtype, b_dtype, mxfp8_compact, bias, bias_dtype, aux_gelu, out_dtype, aux_dtype,
+        a_dtype, b_dtype, mxfp8_compact, mxfp8_swizzled, bias, bias_dtype, aux_gelu, out_dtype, aux_dtype,
         grad, alpha, beta, splitk, tile_m, tile_n, cu_count, workspace, workspace_size, stream};
     return backend->gemm(args);
 }

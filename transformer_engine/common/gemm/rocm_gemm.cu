@@ -2303,9 +2303,11 @@ bool try_kittens_gemm(const Tensor *inputA, cublasOperation_t transa, const Tens
   }
   const bool mxfp8_compact = a_mxfp8 && b_mxfp8 && !inputA->with_gemm_swizzled_scales &&
                              !inputB->with_gemm_swizzled_scales;
+  const bool mxfp8_swizzled = a_mxfp8 && b_mxfp8 && inputA->with_gemm_swizzled_scales &&
+                              inputB->with_gemm_swizzled_scales;
   return kittens_mxfp8_gemm(p.A, p.B, outputD->data.dptr, p.A_scale_inv, p.B_scale_inv, m, n, k,
                             transa == CUBLAS_OP_T, transb == CUBLAS_OP_T,
-                            static_cast<int>(p.Atype), static_cast<int>(p.Btype), mxfp8_compact,
+                            static_cast<int>(p.Atype), static_cast<int>(p.Btype), mxfp8_compact, mxfp8_swizzled,
                             inputBias->data.dptr, static_cast<int>(inputBias->data.dtype),
                             outputPreGelu->data.dptr, static_cast<int>(outputD->data.dtype),
                             static_cast<int>(outputPreGelu->data.dtype), grad, alpha, beta, splitk,

@@ -11,8 +11,10 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <string>
 #include <type_traits>
+#include <utility>
 #include "kittens.cuh"
 #include "../kittens_common.h"
 #include "../kittens_kernel_common.cuh"
@@ -38,6 +40,36 @@ constexpr int XCD_CHUNK         = 32;
 constexpr int WGM               = 8;
 constexpr int STAGGER_U         = 64;
 constexpr int STAGGER_STEP      = 2;
+
+// 4-wave kernels (hipBLASLt-style 4 x 128x128 waves, 256x256 tile, register-resident K step pair, TDM never drains).
+// MXFP8 TN: used for the 256x256 tile when the group-major ("pre-swizzled") scales are free (the inputs carry them) or
+// when 2*M*N*K >= W4_MIN_FLOP and K >= W4_MIN_K, where the in-call swizzle of compact scales pays for itself.
+constexpr double W4_MIN_FLOP = 5.0e11;
+constexpr int W4_MIN_K       = 4096;
+// bf16 / fp16 TN: the 4-wave kernel for the 256x256 tile when K >= W4BF_MIN_K (K = 512 loses to the 8-wave kernel).
+constexpr int W4BF_MIN_K = 1024;
+// MXFP8: StaggerU key n_tile instead of m_tile for K >= STAGGER_KEY_N_MIN_K (helps long K, hurts small compact GEMMs).
+constexpr int STAGGER_KEY_N_MIN_K = 8192;
+
+// K-loop rotation (StaggerU) of a tile: (key % STAGGER_U) * STAGGER_STEP blocks, modulo k_iters - 1.
+__host__ __device__ __forceinline__ int stagger_shift(int key, int k_iters) {
+    return k_iters < 3 ? 0 : key % STAGGER_U * STAGGER_STEP % (k_iters - 1);
+}
+
+// Run-time kill switch: environment variable `name` set to "0" disables (read once per name by the caller).
+inline bool env_enabled(const char *name) {
+    const char *e = std::getenv(name);
+    return e == nullptr || e[0] != '0';
+}
+
+// Compile-time loop: f(std::integral_constant<int, I>{}) for I = 0 .. N-1, in order.
+template <int N, typename F>
+__device__ __forceinline__ void static_for(F &&f) {
+    [&]<int... I>(std::integer_sequence<int, I...>) {
+        (f(std::integral_constant<int, I>{}), ...);
+    }(std::make_integer_sequence<int, N>{});
+}
+
 
 // 128x128 runs 4 waves of 64x64 and two workgroups per CU; the other tiles run 8 waves, one workgroup per CU.
 constexpr int wg_threads(int bm, int bn) { return bm * bn <= 128 * 128 ? 128 : 256; }
@@ -93,8 +125,9 @@ __device__ __forceinline__ int stagger_k(int it, int shift, int k_iters) {
     return p < k_iters ? p : p - (k_iters - 1);
 }
 
+// EPI_THREADS: threads of the workgroup storing the tile (the 4-wave kernels store a 256x256 tile with 128).
 template <int BLOCK_ROW, int BLOCK_COL, typename StT, GemmEpilogue EPILOGUE, bool ACCUMULATE, typename OutT,
-          typename AuxT, bool PLAIN_ALPHA, bool EDGE>
+          typename AuxT, bool PLAIN_ALPHA, bool EDGE, int EPI_THREADS = wg_threads(BLOCK_ROW, BLOCK_COL)>
 __device__ __forceinline__ void gemm_epilogue(uint32_t lds0, OutT *__restrict__ d, const AuxT *__restrict__ bias,
                                               AuxT *__restrict__ aux, float alpha, float beta, int M, int N,
                                               int m_tile, int n_tile) {
@@ -104,7 +137,7 @@ __device__ __forceinline__ void gemm_epilogue(uint32_t lds0, OutT *__restrict__ 
     constexpr int STRIDE      = BLOCK_ROW * sizeof(StT) + 16;
     constexpr int ROW_CHUNKS  = BLOCK_ROW / 8;
     constexpr int UNROLL      = HAS_GELU || EPILOGUE == GemmEpilogue::DGELU || EDGE ? 1 : 4;
-    constexpr int NUM_THREADS = wg_threads(BLOCK_ROW, BLOCK_COL);
+    constexpr int NUM_THREADS = EPI_THREADS;
     const int m8 = threadIdx.x % ROW_CHUNKS;
     const size_t tile = size_t(n_tile) * BLOCK_COL * M + size_t(m_tile) * BLOCK_ROW + m8 * 8;
     const int rows = EDGE ? std::clamp(M - m_tile * BLOCK_ROW - m8 * 8, 0, 8) : 8;
@@ -207,6 +240,13 @@ struct GemmPlan {
     int bn;
     bool mcast;
     void *workspace;
+    size_t workspace_size;  // usable bytes at workspace (aligned)
+    // MXFP8 4-wave path: group-major scale tensors (row pitches sr_a / sr_b) to launch it with, else w4 = false.
+    bool w4;
+    const void *w4_scale_a;
+    const void *w4_scale_b;
+    int w4_sr_a;
+    int w4_sr_b;
 };
 
 template <typename Args>
@@ -280,7 +320,13 @@ static bool plan_gemm(const Args &args, const TileModel &model, int block_k, Gem
             }
         }
     }
-    plan->workspace = reinterpret_cast<void *>(ws);
+    plan->workspace      = reinterpret_cast<void *>(ws);
+    plan->workspace_size = ws_size;
+    plan->w4             = false;
+    plan->w4_scale_a     = nullptr;
+    plan->w4_scale_b     = nullptr;
+    plan->w4_sr_a        = 0;
+    plan->w4_sr_b        = 0;
 #ifdef NVTE_HK_GFX1250_MCAST
     plan->mcast = NVTE_HK_GFX1250_MCAST != 0;
 #else

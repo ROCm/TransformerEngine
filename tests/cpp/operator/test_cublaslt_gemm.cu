@@ -34,6 +34,14 @@ std::vector<std::tuple<size_t, size_t, size_t>> test_case_sizes = {
   {229, 541, 541}, //primes
   {71, 71, 3571}, //primes
   {29, 29, 17389}, //primes
+  // gfx1250 HipKittens 4-wave kernels ({m, k, n}): bf16 TN 256x256 at the K >= 1024 gate, edge tiles; MXFP8 TN
+  // 4-wave path (2*M*N*K >= 5e11, K >= 4096), edge tiles; split-K on the 4-wave kernels (grids below the CU count).
+  {4096, 2048, 4096},
+  {4112, 1024, 4112},
+  {8192, 4096, 8192},
+  {8208, 4096, 8208},
+  {2048, 32768, 4096},
+  {2048, 16384, 2048},
 }; 
 
 std::vector<std::tuple<size_t, size_t, size_t>> test_case_sizes_mxfp8 = {
