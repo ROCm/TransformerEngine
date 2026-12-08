@@ -2313,6 +2313,8 @@ void release_service_stream(hipStream_t stream, struct ServiceStreamCtl &ctl)
 // rowwise layout suitable for a TN call. We always need columnwise data for the
 // non-transposed operands; having rowwise data as well doesn't help because MXFP8
 // rowwise/columnwise scales cover different dimensions and are not interchangeable.
+// With the transposed copies A' = A^T and B' = B^T, NN is D = A'^T x B and NT is
+// D = A'^T x B', so both are TN GEMMs on the original output and can accumulate into it.
 bool try_mxfp8_non_tn_transpose_to_tn(const Tensor *inputA, const Tensor *inputB, Tensor *outputD,
                                       const Tensor *inputBias, Tensor *outputPreGelu,
                                       cublasOperation_t transa, cublasOperation_t transb,
@@ -2333,60 +2335,30 @@ bool try_mxfp8_non_tn_transpose_to_tn(const Tensor *inputA, const Tensor *inputB
         (transa == CUBLAS_OP_N && transb == CUBLAS_OP_T))) {
     return false;
   }
-  if (beta != 0.0f || inputBias->data.dptr != nullptr || outputPreGelu->data.dptr != nullptr) {
+  if (inputBias->data.dptr != nullptr || outputPreGelu->data.dptr != nullptr) {
     return false;
   }
 
   std::vector<void*> temp_buffers;
-  bool launched = false;
   try {
     const Tensor A_tn = make_mxfp8_rowwise_from_columnwise(*inputA, temp_buffers, stream);
     Tensor B_tn;
-    const Tensor *A_for_gemm = &A_tn;
-    const Tensor *B_for_gemm = nullptr;
-    Tensor D_tn;
-    Tensor *D_for_gemm = outputD;
-    int tn_m = m;
-    int tn_n = n;
-    int tn_ldd = m;
-
     if (transb == CUBLAS_OP_T) {
       B_tn = make_mxfp8_rowwise_from_columnwise(*inputB, temp_buffers, stream);
-      A_for_gemm = &B_tn;
-      B_for_gemm = &A_tn;
-
-      const size_t d_bytes = static_cast<size_t>(m) * n * typeToSize(outputD->data.dtype);
-      void* d_tn_ptr = allocate_async_temp(temp_buffers, d_bytes, stream);
-      D_tn.clear();
-      D_tn.data = SimpleTensor(d_tn_ptr, std::vector<size_t>{static_cast<size_t>(m),
-                                                            static_cast<size_t>(n)},
-                               outputD->data.dtype);
-      D_for_gemm = &D_tn;
-      tn_m = n;
-      tn_n = m;
-      tn_ldd = n;
-    } else {
-      B_for_gemm = inputB;
     }
+    const Tensor *B_for_gemm = transb == CUBLAS_OP_T ? &B_tn : inputB;
 
     Tensor empty_bias;
     Tensor empty_pre_gelu;
-    hipblaslt_gemm(A_for_gemm, B_for_gemm, D_for_gemm, &empty_bias, &empty_pre_gelu, tn_m, tn_n, k,
-                   k, k, tn_ldd, CUBLAS_OP_T, CUBLAS_OP_N, grad, workspace, workspaceSize, alpha,
-                   0.0f, use_split_accumulator, math_sm_count, stream, handle);
-
-    if (transb == CUBLAS_OP_T) {
-      launch_transpose(D_tn.data.dptr, outputD->data.dptr,
-                       static_cast<size_t>(m), static_cast<size_t>(n),
-                       outputD->data.dtype, stream);
-    }
-    launched = true;
+    hipblaslt_gemm(&A_tn, B_for_gemm, outputD, &empty_bias, &empty_pre_gelu, m, n, k, k, k, m,
+                   CUBLAS_OP_T, CUBLAS_OP_N, grad, workspace, workspaceSize, alpha, beta,
+                   use_split_accumulator, math_sm_count, stream, handle);
   } catch (...) {
     free_async_temps(temp_buffers, stream);
     throw;
   }
   free_async_temps(temp_buffers, stream);
-  return launched;
+  return true;
 }
 
 } // namespace

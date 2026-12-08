@@ -889,7 +889,7 @@ void performTest(const TestParams& params) {
 
 #ifdef __HIP_PLATFORM_AMD__
 template <typename A_Type, typename B_Type, typename D_Type>
-void performDqTest(const TestParams &params) {
+void performDqTest(const TestParams &params, const bool accumulate = false) {
   DType atype = TypeInfo<A_Type>::dtype;
   DType btype = TypeInfo<B_Type>::dtype;
   DType dtype = TypeInfo<D_Type>::dtype;
@@ -953,18 +953,26 @@ void performDqTest(const TestParams &params) {
 
   Tensor Workspace("Workspace", TShape{67'108'864}, DType::kByte);
 
-  //perform FP8 gemm and copy the output results from GPU memory to CPU memory
   Tensor D("D", TShape{params.n, params.m}, dtype);
+  Tensor D_ref("D", TShape{params.n, params.m}, dtype);
+  if (accumulate) {
+    // Both GEMMs add their product to the same prior output.
+    fillUniform(&D);
+    NVTE_CHECK_CUDA(cudaMemcpy(D_ref.rowwise_dptr(), D.rowwise_dptr(),
+                               params.n * params.m * (typeToNumBits(dtype) / 8),
+                               cudaMemcpyDeviceToDevice));
+  }
+
+  //perform FP8 gemm and copy the output results from GPU memory to CPU memory
   nvte_cublas_gemm(A_fp8.data(), B_fp8.data(), D.data(), bias.data(), pre_gelu_out.data(),
-                   params.transa, params.transb, false, Workspace.data(), false, false,
+                   params.transa, params.transb, false, Workspace.data(), accumulate, false,
                    prop.multiProcessorCount, 0);
   D.to_cpu();
 
 
   //perform non-FP8 gemm and copy the output results from GPU memory to CPU memory
-  Tensor D_ref("D", TShape{params.n, params.m}, dtype);
   nvte_cublas_gemm(A_ref.data(), B_ref.data(), D_ref.data(), bias.data(), pre_gelu_out.data(),
-                   params.transa, params.transb, false, Workspace.data(), false, false,
+                   params.transa, params.transb, false, Workspace.data(), accumulate, false,
                    prop.multiProcessorCount, 0);
   D_ref.to_cpu();
 
@@ -1242,16 +1250,18 @@ INSTANTIATE_TEST_SUITE_P(OperatorTestMXFP8, FP8GEMMTestSuite,
 #ifdef __HIP_PLATFORM_AMD__
 class DqGEMMTestSuite: public FP8GEMMTestSuite {};
 
-#define MAKE_DQ_GEMM_TEST(NAME_, A_, B_, D_)            \
-  TEST_P(DqGEMMTestSuite, NAME_) {                      \
-    MAKE_TEST_PARAMS(test_params);                      \
-    using A_Type = A_;                                  \
-    using B_Type = B_;                                  \
-    using D_Type = D_;                                  \
-    performDqTest<A_Type, B_Type, D_Type>(test_params); \
+#define MAKE_DQ_GEMM_TEST(NAME_, A_, B_, D_, ACCUMULATE_)            \
+  TEST_P(DqGEMMTestSuite, NAME_) {                                    \
+    MAKE_TEST_PARAMS(test_params);                                    \
+    using A_Type = A_;                                                \
+    using B_Type = B_;                                                \
+    using D_Type = D_;                                                \
+    performDqTest<A_Type, B_Type, D_Type>(test_params, ACCUMULATE_);  \
   }
 
-MAKE_DQ_GEMM_TEST(Testfp8xfp8xfp16, fp8, fp8, fp16)
+MAKE_DQ_GEMM_TEST(Testfp8xfp8xfp16, fp8, fp8, fp16, false)
+// FP32 output accumulation, as in weight gradients accumulated into main_grad.
+MAKE_DQ_GEMM_TEST(Testfp8xfp8xfp32xaccumulate, fp8, fp8, fp32, true)
 
 INSTANTIATE_TEST_SUITE_P(OperatorTestMXFP8, DqGEMMTestSuite,
                          ::testing::Combine(::testing::ValuesIn(test_case_sizes_mxfp8),
