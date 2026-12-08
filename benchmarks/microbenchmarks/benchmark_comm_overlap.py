@@ -140,6 +140,12 @@ def _unsupported(case):
         # Both fused kernels need a 256-aligned per-rank chunk and a 256-aligned N.
         if case["M"] % (256 * TP) or case["N"] % 256:
             return "the fused comm+GEMM backend needs M % (256 x TP) == 0 and N % 256 == 0"
+        # And an aligned K / TP: the AG+GEMM's output width, the bulk dgrad GEMM's inner
+        # dimension. The layers check this (_fused_gemm_shape_ok in module/base.py) and don't
+        # overlap where it fails; the harness calls the kernels directly, which assert.
+        k_align = {"AG+GEMM": 256, "bulk AG+GEMM": 128}.get(case["Overlap"])
+        if k_align and case["K"] % (k_align * TP):
+            return f"the fused {case['Overlap']} kernel needs K % ({k_align} x TP) == 0"
     if case["K"] % TP or case["M"] % TP:
         return f"M and K must divide by TP {TP}"
     return None
