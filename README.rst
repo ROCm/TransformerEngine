@@ -343,9 +343,10 @@ At runtime, you can enable specific triton kernels using the specific environmen
 * NVTE_USE_LAYERNORM_TRITON=1 can be used to enable layernorm triton kernels.
 * NVTE_USE_RMSNORM_TRITON=1 can be used to enable rmsnorm triton kernels.
 
-MXFP8 support on ROCm (gfx95x only)
-^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
-MXFP8 is supported on gfx95x GPUs for limited number of configurations and its usage is disabled by default.
+MXFP8 support on ROCm (gfx95x and gfx1250)
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+MXFP8 is supported on gfx95x and gfx1250 GPUs for limited number of configurations and its usage is disabled by default.
+On gfx1250, MXFP8 GEMMs with bias are not supported.
 To enable MXFP8 support, use NVTE_ROCM_ENABLE_MXFP8 environment variable which can take the following values: 
 * 0 - disable MXFP8 support (default);
 * 1 - enable MXFP8 support in fp8;
