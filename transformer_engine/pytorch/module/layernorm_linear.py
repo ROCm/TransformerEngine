@@ -23,14 +23,11 @@ from transformer_engine.pytorch.tensor.utils import clear_columnwise_cache, is_c
 from transformer_engine.pytorch.device import te_device_type
 from .base import (
     fill_userbuffers_buffer_for_all_gather,
-<<<<<<< HEAD
     fused_ag_gemm_eligible,
     fused_rs_gemm_eligible,
     fused_bulk_ag_eligible,
     fused_bulk_rs_eligible,
-=======
     get_cublasmp_all_gather_output,
->>>>>>> ef7f51595
     get_ub,
     get_ub_is_fp8,
     is_ub_initialized,
@@ -1719,9 +1716,7 @@ class LayerNormLinear(TransformerEngineBaseModule):
     symmetric_ar_type : {None, 'multimem_all_reduce', 'two_shot', 'one_shot'}, default = None
                    Type of symmetric memory all-reduce to use during the forward pass.
                    This can help in latency bound communication situations.
-<<<<<<< HEAD
-                   Requires PyTorch version 2.7.0 or higher. When set to ``None``, standard all-reduce
-                   is used.
+                   When set to ``None``, standard all-reduce is used.
     keep_fp8_weight_transpose_cache: bool, default = `True`
                 Controls whether to cache the FP8 weight transpose buffer during training.
 
@@ -1736,9 +1731,6 @@ class LayerNormLinear(TransformerEngineBaseModule):
                 reduced efficiency of PyTorch's caching allocator.
 
                 Use this setting to balance memory usage and performance based on your training configuration.
-=======
-                   When set to ``None``, standard all-reduce is used.
->>>>>>> ef7f51595
     """
 
     def __init__(

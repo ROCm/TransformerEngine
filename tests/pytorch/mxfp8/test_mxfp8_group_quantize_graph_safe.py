@@ -838,9 +838,7 @@ def _requantize_setup(M: int = 1024, N: int = 256):
 
 
 @pytest.mark.skipif(not recipe_available, reason=reason_for_no_recipe)
-<<<<<<< HEAD
 @pytest.mark.skipif(IS_HIP_EXTENSION, reason=_ROCM_NO_SWIZZLE_FUSION)
-=======
 @pytest.mark.parametrize("columnwise", [False, True])
 def test_prequantized_requantize_empty_gemm_metadata(columnwise):
     """Empty dispatch results must still advertise GEMM-ready scale layout."""
@@ -858,7 +856,7 @@ def test_prequantized_requantize_empty_gemm_metadata(columnwise):
 
 
 @pytest.mark.skipif(not recipe_available, reason=reason_for_no_recipe)
->>>>>>> ef7f51595
+@pytest.mark.skipif(IS_HIP_EXTENSION, reason=_ROCM_NO_SWIZZLE_FUSION)
 def test_prequantized_requantize_passes_through_gemm_ready_input():
     """A tensor already GEMM-ready in both directions is left untouched."""
     x, splits, num_groups = _requantize_setup()

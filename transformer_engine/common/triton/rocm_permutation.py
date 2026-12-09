@@ -66,6 +66,7 @@ def _row_id_map_block_rows_kernel(
     row_id_map_ptr,
     num_tokens,
     num_blocks,
+    num_out_tokens,
     stride_routing_map_token,
     stride_routing_map_expert,
     stride_row_id_map_token,
@@ -95,19 +96,25 @@ def _row_id_map_block_rows_kernel(
     )
     first_row = tl.cumsum(expert_tokens, axis=0) - expert_tokens + tokens_before_block
     dst_row = first_row[None, :] + tl.cumsum(routed, axis=0) - routed
+    # Capacity limit of _row_id_map_pass_2_kernel: rows at or past num_out_tokens are dropped, and
+    # n_routed counts only the rows kept, as in _row_id_map_pass_3_kernel.
+    kept = routed * (dst_row < num_out_tokens).to(tl.int32)
+    n_routed = tl.sum(kept, axis=1)
     map_row = row_id_map_ptr + token[:, None] * stride_row_id_map_token
-    n_routed = tl.load(
-        map_row + num_experts * 2 * stride_row_id_map_expert,
-        mask=(token < num_tokens)[:, None],
-        other=0,
-    )
     # Rows grow with the expert, so the experts in descending order give the rows sorted descending.
-    idx = n_routed - tl.cumsum(routed, axis=1)
-    tl.store(map_row + idx * stride_row_id_map_expert, dst_row, mask=routed != 0)
+    idx = n_routed[:, None] - tl.cumsum(kept, axis=1)
+    tl.store(map_row + idx * stride_row_id_map_expert, dst_row, mask=kept != 0)
     tl.store(
         map_row + (num_experts + idx) * stride_row_id_map_expert,
-        expert[None, :] + tl.zeros_like(routed),
-        mask=routed != 0,
+        expert[None, :] + tl.zeros_like(kept),
+        mask=kept != 0,
+    )
+    tl.store(
+        row_id_map_ptr
+        + token * stride_row_id_map_token
+        + num_experts * 2 * stride_row_id_map_expert,
+        n_routed,
+        mask=token < num_tokens,
     )
 
 

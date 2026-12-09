@@ -1881,11 +1881,11 @@ std::vector<size_t> MXFP8Quantizer::get_scale_shape(const std::vector<size_t>& s
 
   auto last_dim = shape.back();
 
-<<<<<<< HEAD
+#ifdef USE_ROCM
+  // Upstream relaxed this check (#2894); the ROCm MXFP8 kernels and GEMM still need full blocks.
   NVTE_CHECK(last_dim % MXFP8_BLOCK_SIZE == 0 && (numel / last_dim) % MXFP8_BLOCK_SIZE == 0,
              "MXFP8 requires tensor dims that are divisible by ", MXFP8_BLOCK_SIZE,
              " (got shape=", shape, ")");
-#ifdef USE_ROCM
   // gfx1250 MX pre-swizzle (Tensile 3D) layout requires both M and K_scale
   // padded to multiples of 4.
   if (transformer_engine::cuda::sm_arch() == 125) {
@@ -1902,8 +1902,6 @@ std::vector<size_t> MXFP8Quantizer::get_scale_shape(const std::vector<size_t>& s
          ? std::vector<size_t>{numel / last_dim, last_dim / MXFP8_BLOCK_SIZE} 
          : std::vector<size_t>{numel / last_dim / MXFP8_BLOCK_SIZE, last_dim};
 #else
-=======
->>>>>>> ef7f51595
   std::vector<size_t> scale_shape;
 
   bool rowwise_usage = !columnwise;
@@ -1959,6 +1957,10 @@ NVFP4Quantizer::NVFP4Quantizer(const py::handle& quantizer) : Quantizer(quantize
 
   this->rht_matrix_random_sign_mask_t = quantizer.attr("rht_matrix_random_sign_mask_t").cast<int>();
   this->rht_matrix = quantizer.attr("rht_matrix").cast<at::Tensor>();
+#ifdef USE_ROCM
+  // ROCm's NVFP4 GEMM reads compact scales and swizzles them itself, so outputs stay compact.
+  this->optimize_for_gemm = false;
+#endif
 }
 
 void NVFP4Quantizer::set_quantization_params(TensorWrapper* tensor) const {
@@ -2738,8 +2740,8 @@ void NVFP4Quantizer::quantize_impl(const TensorWrapper& input, TensorWrapper& ou
 #ifdef USE_ROCM
   // gfx1250 fuses the transform into its TDM quantize kernel where that applies.
   eligible_for_rht_cast_fusion =
-      this->with_rht &&
-      nvte_quantize_with_hadamard_transform_supported(input.data(), out.data(), quant_config);
+      this->with_rht && nvte_quantize_with_hadamard_transform_supported(
+                            input.data(), kernel_out.data(), quant_config);
 #endif
 
 
@@ -2815,9 +2817,9 @@ void NVFP4Quantizer::quantize_impl(const TensorWrapper& input, TensorWrapper& ou
       if (compute_amax && !this->disable_second_level_scale && rht_output_t.defined()) {
         // Fused path: compute amax AND write transposed RHT output in one kernel.
         // Create a wrapper with amax fields from out + data pointing to rht_output_t.
-        TensorWrapper amax_and_transform(out.scaling_mode());
-        auto out_amax = out.get_amax();
-        auto out_col_amax = out.get_columnwise_amax();
+        TensorWrapper amax_and_transform(kernel_out.scaling_mode());
+        auto out_amax = kernel_out.get_amax();
+        auto out_col_amax = kernel_out.get_columnwise_amax();
         amax_and_transform.set_amax(out_amax.data_ptr, static_cast<DType>(out_amax.dtype),
                                     out_amax.shape);
         amax_and_transform.set_columnwise_amax(out_col_amax.data_ptr,
@@ -2916,7 +2918,6 @@ void NVFP4Quantizer::quantize_impl(const TensorWrapper& input, TensorWrapper& ou
             allocateTorchTensor(static_cast<int>(cols), static_cast<int>(rows), input.dtype());
       }
       // This wrapper is going to be passed as input to the quantization kernel.
-<<<<<<< HEAD
       TensorWrapper rht_output_t_cpp; // Wrapper to contain the RHT(x) and RHT(x_t) outputs
       if (rht_output_t.defined()) {
         // NOTE (frsun): This is non-intuitive, we are writing the
@@ -2924,20 +2925,9 @@ void NVFP4Quantizer::quantize_impl(const TensorWrapper& input, TensorWrapper& ou
         rht_output_t_cpp.set_rowwise_data(rht_output_t.data_ptr(), input.dtype(),
                                           std::vector<size_t>{cols, rows});
       }
-      this->quantize_with_rht_unfused_helper(input, out, rht_output_t_cpp,
+      this->quantize_with_rht_unfused_helper(input, kernel_out, rht_output_t_cpp,
                                              quant_config, columnwise_quant_config_to_use, stream,
                                              skip_hadamard);
-=======
-      TensorWrapper rht_output_t_cpp;  // Wrapper to contain the RHT(x) and RHT(x_t) outputs
-      rht_output_t =
-          allocateTorchTensor(static_cast<int>(cols), static_cast<int>(rows), input.dtype());
-      // NOTE (frsun): This is non-intuitive, we are writing the
-      // result of transposed RHT to the output of rowwise.
-      rht_output_t_cpp.set_rowwise_data(rht_output_t.data_ptr(), input.dtype(),
-                                        std::vector<size_t>{cols, rows});
-      this->quantize_with_rht_unfused_helper(input, kernel_out, rht_output_t_cpp, quant_config,
-                                             columnwise_quant_config_to_use, stream);
->>>>>>> ef7f51595
     }
   } else {
     NVTE_SCOPED_GIL_RELEASE(

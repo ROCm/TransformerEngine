@@ -35,6 +35,9 @@ try:
     from transformer_engine.pytorch.dynamo.opaque_compat import register_custom_class
 
     _opaque_available = hasattr(torch._library.opaque_object, "is_opaque_constant_type")
+    if IS_HIP_EXTENSION:
+        # ROCm wheels ship a pre-2.14 torch; TE maps the renamed API through opaque_compat.
+        _opaque_available = True
 except ImportError:
     _opaque_available = False
 
@@ -2980,6 +2983,12 @@ def test_te_ops_linear_bias_compile(
 @pytest.mark.skipif(not nvfp4_available, reason=reason_for_no_nvfp4)
 @pytest.mark.parametrize("mode", ["rht", "2d", "row-scaled"])
 def test_te_ops_bias_nvfp4_layout(mode, monkeypatch):
+    if IS_HIP_EXTENSION and mode == "row-scaled":
+        pytest.skip(
+            "Row-scaled NVFP4 columnwise output is not supported on ROCm (quantize.cuh NVTE_ERROR)."
+        )
+    if IS_HIP_EXTENSION:
+        pytest.skip("ROCm keeps NVFP4 scales compact; optimize_for_gemm is not honored")
     quantizer = NVFP4Quantizer(
         columnwise=True,
         with_rht=mode == "rht",

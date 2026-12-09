@@ -509,6 +509,13 @@ class NVFP4Tensor(NVFP4TensorStorage, QuantizedTensor):
         return instance
 
     def __repr__(self, *, tensor_contents=None):
+        if IS_HIP_EXTENSION:
+            # TODO(ROCm): temporary, revert after the CI pytest upgrade. Under pytest >= 9.1 (ROCm
+            # CI; upstream CI pins 8.x) torch's AOT trace log reprs this tensor with fake data, and
+            # dequantize() would specialize its dynamic dims. Data-free repr, as in Float8Tensor.
+            for data in (self._rowwise_data, self._columnwise_data):
+                if data is not None and (data.__class__ is not torch.Tensor or data.is_meta):
+                    return safe_quantized_repr(self, "NVFP4Tensor")
         try:
             return f"NVFP4Tensor, data={self.dequantize()})"
         except Exception as exc:  # pylint: disable=broad-except

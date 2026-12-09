@@ -339,11 +339,7 @@ std::optional<at::Tensor> multi_tensor_swizzle_scales_for_gemm_unchecked(
                                                    /*check_scale_inv_shapes=*/false);
 }
 
-<<<<<<< HEAD
 #ifndef USE_ROCM
-at::Tensor convert_block_scaling_to_mxfp8_tensor(transformer_engine::TensorWrapper &input,
-                                                 bool rowwise) {
-=======
 namespace {
 
 // Views of a block scaling tensor's data (columnwise data is reinterpreted as rowwise data of the
@@ -356,7 +352,6 @@ struct BlockScalingToMxfp8Views {
 };
 
 BlockScalingToMxfp8Views make_block_scaling_to_mxfp8_views(TensorWrapper &input, bool rowwise) {
->>>>>>> ef7f51595
   // Check input tensor
   const NVTEScalingMode scaling_mode = input.scaling_mode();
   NVTE_CHECK(scaling_mode == NVTE_BLOCK_SCALING_1D || scaling_mode == NVTE_BLOCK_SCALING_2D,
@@ -528,26 +523,12 @@ std::optional<SwizzledGroupedScales> maybe_swizzle_grouped_tensor(GroupedTensorW
   if (input.scaling_mode() != NVTE_MXFP8_1D_SCALING) {
     return std::nullopt;
   }
-<<<<<<< HEAD
 #ifdef USE_ROCM
   // On ROCm, only MXFP8 on gfx1250 needs scale pre-swizzling
   if (transformer_engine::cuda::sm_arch() != 125) {
     return std::nullopt;
   }
 #endif
-  if (input.get_with_gemm_swizzled_scales()) {
-    return std::nullopt;
-  }
-#ifdef USE_ROCM
-  // The grouped swizzle writes the CUDA 128x4 layout, not the gfx1250 MX pre-swizzle layout.
-  NVTE_ERROR("Grouped MXFP8 scale pre-swizzling is not implemented for gfx1250.");
-#endif
-
-  const auto row_scales = input.get_rowwise_scale_inv();
-  const auto col_scales = input.get_columnwise_scale_inv();
-  const bool swizzle_rowwise = rowwise_usage && !is_empty_grouped_tensor_param(row_scales);
-  const bool swizzle_columnwise = columnwise_usage && !is_empty_grouped_tensor_param(col_scales);
-=======
   const auto row_scales = input.get_rowwise_scale_inv();
   const auto col_scales = input.get_columnwise_scale_inv();
   const bool empty_input = is_empty_grouped_tensor_param(input);
@@ -556,7 +537,10 @@ std::optional<SwizzledGroupedScales> maybe_swizzle_grouped_tensor(GroupedTensorW
   if (input.get_with_gemm_swizzled_scales()) {
     return std::nullopt;
   }
->>>>>>> ef7f51595
+#ifdef USE_ROCM
+  // The grouped swizzle writes the CUDA 128x4 layout, not the gfx1250 MX pre-swizzle layout.
+  NVTE_ERROR("Grouped MXFP8 scale pre-swizzling is not implemented for gfx1250.");
+#endif
   if (!swizzle_rowwise && !swizzle_columnwise) {
     if (empty_input) {
       input.set_with_gemm_swizzled_scales(true);

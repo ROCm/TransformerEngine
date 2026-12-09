@@ -333,16 +333,13 @@ def check_recipe_support(recipe: Recipe) -> None:
                 )
     elif isinstance(recipe, MXFP8BlockScaling):
         recipe_supported, unsupported_reason = check_mxfp8_support()
-<<<<<<< HEAD
     elif isinstance(recipe, MXFP4BlockScaling):
         recipe_supported, unsupported_reason = check_mxfp4_support()
-=======
     elif isinstance(recipe, NVFP4BlockScaling):
         recipe_supported, unsupported_reason = check_nvfp4_support()
     else:
         # By default, check FP8 support.
         recipe_supported, unsupported_reason = check_fp8_support()
->>>>>>> ef7f51595
     if not recipe_supported:
         raise RuntimeError(unsupported_reason)
 
@@ -981,19 +978,14 @@ class FP8GlobalStateManager:
         # Reduce only the non-FP8 weight modules here.
         # FP8 weight modules are reduced at the end of the optimizer
         # step after the weight amax is populated.
-<<<<<<< HEAD
-        if not cls.SKIP_FP8_REDUCTION_FOR_FSDP2 and enabled and qstate.autocast_depth == 0 and not _graph and torch.is_grad_enabled():
-            # delayed scaling only function, for other recipes (current scaling with any granularity),
-            # this is noop for other recipes because cls.global_amax_buffer is empty list
-=======
         if (
             enabled
+            and not cls.SKIP_FP8_REDUCTION_FOR_FSDP2
             and qstate.autocast_depth == 0
             and not _graph
             and qstate.global_amax_buffer  # Only delayed scaling needs this
             and torch.is_grad_enabled()
         ):
->>>>>>> ef7f51595
             cls.reduce_and_update_fp8_tensors(forward=True)
 
     @classmethod

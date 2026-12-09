@@ -1,3 +1,5 @@
+# This file was modified for portability to AMDGPU
+# Copyright (c) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2022-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 #
 # See LICENSE for license information.
@@ -8,6 +10,7 @@ from typing import Any, Dict, List, Tuple, Union, Optional
 
 import pytest
 import torch
+from torch.utils.cpp_extension import IS_HIP_EXTENSION
 
 import transformer_engine.common.recipe
 import transformer_engine.pytorch as te
@@ -29,6 +32,7 @@ from transformer_engine.pytorch import (
 from transformer_engine.pytorch.cpp_extensions import general_gemm
 from transformer_engine.pytorch.quantized_tensor import prepare_for_saving, restore_from_saved
 from transformer_engine.pytorch.utils import is_non_tn_fp8_gemm_supported
+from transformer_engine.pytorch.utils import get_device_compute_capability
 
 from references.ref_per_tensor_cs import ref_per_tensor_cs_cast
 from utils import assert_close
@@ -74,6 +78,11 @@ if nvfp4_available:
     _quantization_list.append("nvfp4")
     _quantization_list.append("nvfp4_row_scaled")
     _quantization_list.append("nvfp4_4over6")
+
+# ROCm's GEMMs read compact scales, so NVFP4 and fused-norm MXFP8 outputs ignore optimize_for_gemm.
+_ROCM_COMPACT_SCALES = (
+    "ROCm keeps NVFP4 and fused-norm MXFP8 scales compact; optimize_for_gemm is not honored"
+)
 
 
 # delayed scaling
@@ -220,6 +229,10 @@ class TestFloat8Tensor:
         assert tensor.dtype == dtype, "Incorrect nominal dtype"
         assert tensor.is_cuda, "Incorrect device"
 
+    @pytest.mark.skipif(
+        IS_HIP_EXTENSION and get_device_compute_capability() in ((9, 5), (12, 5)),
+        reason="hipBLASLt does not provide suitable algorithms for FP8 output on this GPU.",
+    )
     def test_gemm_output_without_quantizer(self):
         quantizer = Float8Quantizer(
             torch.ones(1, device="cuda"),
@@ -1105,6 +1118,9 @@ class TestMXFP8Tensor:
         torch.manual_seed(seed)
         torch.cuda.manual_seed(seed)
 
+    @pytest.mark.skipif(
+        IS_HIP_EXTENSION, reason="ROCm MXFP8 scales are unpadded and need full 32-element blocks."
+    )
     @pytest.mark.parametrize("shape", [(32, 16), (16, 16)])
     def test_scale_shape_partial_block(self, shape: Tuple[int, int]) -> None:
         """Partial rowwise and columnwise blocks each retain a scale."""
@@ -1213,6 +1229,8 @@ def test_skip_quantization_with_noop_flag(
         pytest.skip("Delayed scaling does not support columnwise-only quantization")
     if usage != "rowwise" and quantization == "nvfp4_row_scaled":
         pytest.skip("Row-scaled NVFP4 does not produce columnwise output")
+    if IS_HIP_EXTENSION and optimize_for_gemm:
+        pytest.skip(_ROCM_COMPACT_SCALES)
 
     quantizer = make_quantizer(quantization)
     quantizer.optimize_for_gemm = optimize_for_gemm
@@ -1387,6 +1405,8 @@ def test_native_quantization_scale_layout(
     quantization, shape, optimize_for_gemm, operation, monkeypatch
 ):
     """Every producer honors the quantizer's requested scale layout."""
+    if IS_HIP_EXTENSION and optimize_for_gemm:
+        pytest.skip(_ROCM_COMPACT_SCALES)
     monkeypatch.setenv("NVTE_NORM_FWD_USE_CUDNN", "1")
     if quantization in ("nvfp4-rht", "nvfp4-2d"):
         quantizer = NVFP4Quantizer(
@@ -1467,6 +1487,8 @@ def test_native_quantization_scale_layout(
 )
 def test_multi_tensor_quantization_scale_layout(operation, case):
     """Batched output finalization preserves each tensor's data, usage and layout."""
+    if IS_HIP_EXTENSION and case != "no_optimize":
+        pytest.skip(_ROCM_COMPACT_SCALES)
     shapes = [(64, 128)] * 3
     if case == "all_swizzled":
         shapes = [(128, 128)] * 3

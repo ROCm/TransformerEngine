@@ -28,30 +28,20 @@ from typing import List
 
 def install_requirements() -> List[str]:
     """Install dependencies for TE/PyTorch extensions."""
-<<<<<<< HEAD
     requirements = [
-        "torch>=2.1",
-=======
-    return [
         "torch>=2.8",
->>>>>>> ef7f51595
         "einops",
         "onnxscript",
         "onnx",
         "packaging",
         "pydantic",
-<<<<<<< HEAD
-=======
-        "nvdlfw-inspect",
-        "nvidia-cudnn-frontend>=1.31.0",
->>>>>>> ef7f51595
     ]
     if not rocm_build():
         # NVIDIA-only: nvdlfw-inspect is CUDA framework-inspect; nvidia-cudnn-frontend
         # supplies the cuDNN headers for the CUDA build (ROCm uses a stub).
         requirements += [
             "nvdlfw-inspect",
-            "nvidia-cudnn-frontend>=1.29.0",
+            "nvidia-cudnn-frontend>=1.31.0",
         ]
     return requirements
 

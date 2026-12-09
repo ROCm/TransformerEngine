@@ -1,3 +1,5 @@
+# This file was modified for portability to AMDGPU
+# Copyright (c) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2022-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 #
 # See LICENSE for license information.
@@ -11,6 +13,7 @@ import sys
 
 import pytest
 import torch
+from torch.utils.cpp_extension import IS_HIP_EXTENSION
 
 import transformer_engine.pytorch as te
 import transformer_engine_torch as tex
@@ -29,6 +32,12 @@ from utils import ModelConfig, get_available_attention_backends
 
 mxfp8_available, reason_for_no_mxfp8 = te.is_mxfp8_available(return_reason=True)
 pytestmark = pytest.mark.skipif(not mxfp8_available, reason=reason_for_no_mxfp8)
+if IS_HIP_EXTENSION:
+    # The reference swizzle is a no-op off gfx1250, and the kernel writes the CUDA 128x4 layout.
+    pytest.skip(
+        "ROCm keeps MXFP8 attention scales compact and has no MXFP8 fused attention",
+        allow_module_level=True,
+    )
 
 
 def _quantize(src_format, S, B, H, dims, rowwise=True, columnwise=True, seed=0):

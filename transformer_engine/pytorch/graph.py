@@ -547,7 +547,9 @@ def _make_graphed_callables(
         params = tuple(dict.fromkeys(param for module in modules for param in module.parameters()))
         # Warmup grads belong to the ordinary allocator. Capture fresh results
         # in the graph pool so zero_grad() cannot free an accumulation target.
-        with _none_grad_context_wrapper(params), _graph_context_wrapper(bwd_dw_graph, pool=mempool):
+        with _none_grad_context_wrapper(params), _graph_context_wrapper(
+            bwd_dw_graph, stream=stream, pool=mempool
+        ):
             for module in modules:
                 module.backward_dw()
             return tuple((param, param.grad) for param in params if param.grad is not None)
@@ -834,19 +836,9 @@ def _make_graphed_callables(
                                 "No module needs wgrad computation but get float in order"
                             )
                         bwd_dw_graph = bwd_dw_graphs[per_callable_bwd_idx]
-<<<<<<< HEAD
-                        with _graph_context_wrapper(bwd_dw_graph, stream=stream, pool=mempool):
-                            for module in visited_te_modules[per_callable_bwd_idx]:
-                                if (
-                                    hasattr(module, "need_backward_dw")
-                                    and module.need_backward_dw()
-                                ):
-                                    module.backward_dw()
-=======
                         per_callable_static_wgrads[per_callable_bwd_idx] = _capture_backward_dw(
                             per_callable_bwd_idx, bwd_dw_graph
                         )
->>>>>>> ef7f51595
                         continue
 
                     static_input_surface = per_callable_static_input_surfaces[per_callable_bwd_idx]
@@ -1039,16 +1031,9 @@ def _make_graphed_callables(
                 )
 
                 if need_bwd_dw_graph[bwd_idx]:
-<<<<<<< HEAD
-                    with _graph_context_wrapper(bwd_dw_graph, stream=stream, pool=mempool):
-                        for module in visited_te_modules[bwd_idx]:
-                            if hasattr(module, "need_backward_dw") and module.need_backward_dw():
-                                module.backward_dw()
-=======
                     per_callable_static_wgrads[bwd_idx] = _capture_backward_dw(
                         bwd_idx, bwd_dw_graph
                     )
->>>>>>> ef7f51595
             # Constructs a tuple suitable for returning from Graphed.backward:
             # Pads out the actually-needed grads with Nones in gradient slots for inputs that
             # don't require grad. I couldn't think of a slick one-liner for this pattern.
@@ -1710,16 +1695,7 @@ def make_graphed_callables(
     classes = dict.fromkeys(type(module) for module in modules)
     original_calls = {cls: cls.__call__ for cls in classes}
 
-<<<<<<< HEAD
     with contextlib.ExitStack() as cleanup:
-=======
-    # Save RNG state.
-    generators = [
-        torch.cuda.default_generators[torch.cuda.current_device()],
-        *get_all_rng_states().values(),
-    ]
-    original_rng_states = [state.get_state() for state in generators]
->>>>>>> ef7f51595
 
         def wrap_autocast(block_cls, original_call):
             # Wrap the original call function of the module class.
@@ -1733,18 +1709,12 @@ def make_graphed_callables(
                 ):
                     return original_call(self, *args, **kwargs)
 
-<<<<<<< HEAD
             if "__call__" in block_cls.__dict__:
                 restore_call = (setattr, block_cls, "__call__", block_cls.__dict__["__call__"])
             else:
                 restore_call = (delattr, block_cls, "__call__")
             block_cls.__call__ = call_func
             cleanup.callback(*restore_call)
-=======
-    # Ensures warmup does not affect numerics for ops such as dropout.
-    for gen, state in zip(generators, original_rng_states):
-        gen.set_state(state)
->>>>>>> ef7f51595
 
         set_capture_start()
         cleanup.callback(set_capture_end)
@@ -1754,15 +1724,12 @@ def make_graphed_callables(
             wrap_autocast(block_cls, original_call)
 
         # Ensures warmup does not affect numerics for ops such as dropout.
-        if graph_safe_rng_available():
-            generators = [
-                torch.cuda.default_generators[torch.cuda.current_device()],
-                *get_all_rng_states().values(),
-            ]
-            for gen in reversed(generators):
-                cleanup.callback(gen.set_state, gen.get_state())
-        else:
-            cleanup.callback(torch.cuda.set_rng_state, torch.cuda.get_rng_state())
+        generators = [
+            torch.cuda.default_generators[torch.cuda.current_device()],
+            *get_all_rng_states().values(),
+        ]
+        for gen in reversed(generators):
+            cleanup.callback(gen.set_state, gen.get_state())
 
         return _make_graphed_callables(
             modules[0] if just_one_callable else modules,

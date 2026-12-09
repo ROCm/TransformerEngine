@@ -48,7 +48,11 @@ def _token_block(num_experts: int):
 
 
 def _make_row_id_map_token_major(
-    routing_map: torch.Tensor, row_id_map: torch.Tensor, num_tokens: int, num_experts: int
+    routing_map: torch.Tensor,
+    row_id_map: torch.Tensor,
+    num_tokens: int,
+    num_experts: int,
+    num_out_tokens: int,
 ):
     """make_row_id_map from coalesced passes over blocks of tokens, without sorting."""
     block_t, block_e = _token_block(num_experts)
@@ -80,6 +84,7 @@ def _make_row_id_map_token_major(
         row_id_map,
         num_tokens,
         num_blocks,
+        num_out_tokens,
         *strides,
         num_experts,
         block_t,
@@ -120,17 +125,15 @@ def make_row_id_map(
         The [num_experts, num_experts + n_routed) items are the indices of the experts corresponding
         to the first n_routed row indices above.
     """
-<<<<<<< HEAD
-    row_id_map = torch.empty((num_tokens, num_experts * 2 + 1), dtype=torch.int32, device="cuda")
-    if _use_token_blocks():
-        if num_tokens == 0:
-            return row_id_map
-        return _make_row_id_map_token_major(routing_map, row_id_map, num_tokens, num_experts)
-=======
     row_id_map = torch.empty(
         (num_tokens, num_experts * 2 + 1), dtype=torch.int32, device=routing_map.device
     )
->>>>>>> ef7f51595
+    if _use_token_blocks():
+        if num_tokens == 0:
+            return row_id_map
+        return _make_row_id_map_token_major(
+            routing_map, row_id_map, num_tokens, num_experts, num_out_tokens
+        )
     block_size = 1024
     grid = (num_experts, triton.cdiv(num_tokens, block_size))
     workspace_tensor = torch.empty(grid, dtype=torch.int32, device=routing_map.device)

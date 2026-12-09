@@ -140,6 +140,7 @@ std::vector<py::object> layernorm_fwd(py::handle input, py::handle weight, Maybe
   } else if (IsMXFP8Quantizers(quantizer.ptr())) {
     auto mxfp8_quantizer_cpp = dynamic_cast<MXFP8Quantizer *>(quantizer_cpp.get());
     NVTE_CHECK(mxfp8_quantizer_cpp != nullptr, "Could not cast to MXFP8 quantizer");
+#ifndef USE_ROCM  // No cuDNN on ROCm, and the swizzle below would write the CUDA layout on gfx950.
     // cuDNN quantizes 1D blocks and requires full 128x128 tiles.
     if (!mxfp8_quantizer_cpp->with_2d_quantization &&
         transformer_engine::getenv<bool>("NVTE_NORM_FWD_USE_CUDNN") && outer_size % 128 == 0 &&
@@ -147,6 +148,7 @@ std::vector<py::object> layernorm_fwd(py::handle input, py::handle weight, Maybe
       impl =
           quantizer_cpp->optimize_for_gemm ? Impl::FUSED_NORM_QUANT_UNSWIZZLED : Impl::FULLY_FUSED;
     }
+#endif
   } else if (detail::IsFloat8CurrentScalingQuantizers(quantizer.ptr()) &&
              !transformer_engine::getenv<bool>("NVTE_NORM_FWD_USE_CUDNN")) {
     auto fp8_quantizer_cpp = dynamic_cast<Float8CurrentScalingQuantizer *>(quantizer_cpp.get());
@@ -405,27 +407,19 @@ std::vector<py::object> rmsnorm_fwd(const py::handle &input, const py::handle &w
     // The fused MXFP8 kernels quantize 1D blocks and require full 128x128 tiles
     if (!mxfp8_quantizer_cpp->with_2d_quantization && outer_size % 128 == 0 &&
         inner_size % 128 == 0) {
-<<<<<<< HEAD
 #ifdef USE_ROCM
       // ROCm's fused RMSNorm + MXFP8 kernel writes compact scales, the layout the gfx950 GEMM
       // reads. A caller-provided output keeps the unfused path, whatever its scale layout.
       if (out.is_none()) {
-        impl = Impl::FUSED_NORM_QUANT_UNSWIZZLED;
-      }
-#else
-      if (transformer_engine::getenv<bool>("NVTE_NORM_FWD_USE_CUDNN")) {
-        impl = Impl::FUSED_NORM_QUANT_UNSWIZZLED;
-      } else {
-        // Transformer Engine's fused RMSNorm + MXFP8 kernel
+        quantizer_cpp->optimize_for_gemm = false;
         impl = Impl::FULLY_FUSED;
       }
-#endif
-=======
+#else
       // cuDNN emits compact scales
       const bool use_cudnn = transformer_engine::getenv<bool>("NVTE_NORM_FWD_USE_CUDNN");
       impl = use_cudnn && quantizer_cpp->optimize_for_gemm ? Impl::FUSED_NORM_QUANT_UNSWIZZLED
                                                            : Impl::FULLY_FUSED;
->>>>>>> ef7f51595
+#endif
     }
   } else if (detail::IsFloat8CurrentScalingQuantizers(quantizer.ptr()) &&
              !transformer_engine::getenv<bool>("NVTE_NORM_FWD_USE_CUDNN")) {

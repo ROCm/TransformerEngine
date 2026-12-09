@@ -1,5 +1,3 @@
-# This file was modified for portability to AMDGPU
-# Copyright (c) 2022-2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2022-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 #
 # See LICENSE for license information.
@@ -13,12 +11,7 @@ from typing import Callable, Optional, Tuple
 import torch
 import torch._dynamo
 
-<<<<<<< HEAD
-from torch.utils.cpp_extension import IS_HIP_EXTENSION
-from .torch_version import torch_version
-=======
 from .device import te_device_type
->>>>>>> ef7f51595
 from .export import is_in_onnx_export_mode
 from .utils import gpu_autocast_ctx
 
@@ -107,32 +100,7 @@ def no_torch_dynamo(recursive=True, when=None):
 
         return wrapper
 
-<<<<<<< HEAD
-
-def set_jit_fusion_options() -> None:
-  if not IS_HIP_EXTENSION:
-    """Set PyTorch JIT layer fusion options."""
-    # flags required to enable jit fusion kernels
-    if torch_version() >= (2, 2, 0):
-        pass
-    elif torch_version() >= (1, 10, 0):
-        # nvfuser
-        torch._C._jit_set_profiling_executor(True)
-        torch._C._jit_set_profiling_mode(True)
-        torch._C._jit_override_can_fuse_on_cpu(False)
-        torch._C._jit_override_can_fuse_on_gpu(False)
-        torch._C._jit_set_texpr_fuser_enabled(False)
-        torch._C._jit_set_nvfuser_enabled(True)
-        torch._C._debug_set_autodiff_subgraph_inlining(False)
-    else:
-        # legacy pytorch fuser
-        torch._C._jit_set_profiling_mode(False)
-        torch._C._jit_set_profiling_executor(False)
-        torch._C._jit_override_can_fuse_on_cpu(True)
-        torch._C._jit_override_can_fuse_on_gpu(True)
-=======
     return decorator
->>>>>>> ef7f51595
 
 
 @jit_fuser

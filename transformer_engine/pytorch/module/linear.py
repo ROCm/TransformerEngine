@@ -20,7 +20,6 @@ from transformer_engine.common.recipe import Recipe
 from transformer_engine.pytorch.device import te_device_type
 from .base import (
     fill_userbuffers_buffer_for_all_gather,
-<<<<<<< HEAD
     fused_ag_gemm_eligible,
     fused_rs_gemm_eligible,
     fused_bulk_ag_eligible,
@@ -28,9 +27,7 @@ from .base import (
     fused_wgrad_ag_eligible,
     _ub_is_fused,
     ub_overlap_disabled,
-=======
     get_cublasmp_all_gather_output,
->>>>>>> ef7f51595
     get_dummy_wgrad,
     get_ub,
     get_ub_is_fp8,
@@ -2123,9 +2120,7 @@ class Linear(TransformerEngineBaseModule):
     symmetric_ar_type : {None, 'multimem_all_reduce', 'two_shot', 'one_shot'}, default = None
                    Type of symmetric memory all-reduce to use during the forward pass.
                    This can help in latency bound communication situations.
-<<<<<<< HEAD
-                   Requires PyTorch version 2.7.0 or higher. When set to ``None``, standard all-reduce
-                   is used.
+                   When set to ``None``, standard all-reduce is used.
     keep_fp8_weight_transpose_cache: bool, default = `True`
                 Controls whether to cache the FP8 weight transpose buffer during training.
 
@@ -2140,9 +2135,6 @@ class Linear(TransformerEngineBaseModule):
                 reduced efficiency of PyTorch's caching allocator.
 
                 Use this setting to balance memory usage and performance based on your training configuration.
-=======
-                   When set to ``None``, standard all-reduce is used.
->>>>>>> ef7f51595
     save_original_input : bool, default = False
                        If set to ``True``, always saves the original input tensor rather than the
                        cast tensor. In some scenarios, the input tensor is used by multiple modules,
