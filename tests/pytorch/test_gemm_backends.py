@@ -165,18 +165,26 @@ TRITON_MXFP8_SHAPES = [
 ]
 
 # FlyDSL kernels have no M/N edge masks and specialize K in K128 tiles, so every
-# dimension is tile-aligned to exercise the supported production path.
+# dimension is tile-aligned to exercise the supported production path. The K loop
+# is compiled per K-tile parity, so the shapes cover both parities.
 FLYDSL_SHAPES = [
     (512, 512, 512),
     (512, 1024, 512),
     (1024, 512, 1024),
     (512, 512, 1024),  # M != N: exercises the operand-swap contract asymmetrically
+    (512, 640, 512),  # odd K128 tile count (FP8)
+]
+
+# FP16/BF16 tile K in K64 tiles, so their odd tile counts are not K128-aligned.
+FLYDSL_REGULAR_SHAPES = FLYDSL_SHAPES + [
+    (512, 576, 512),  # odd K64 tile count (FP16/BF16)
 ]
 
 FLYDSL_MXFP8_SHAPES = [
     (512, 512, 512),
     (512, 1024, 512),
     (512, 512, 1024),  # M != N
+    (512, 640, 512),  # odd K128 tile count
 ]
 
 FLYDSL_MXFP4_SHAPES = [
@@ -1035,7 +1043,7 @@ def assert_gemm_close(actual, expected, *, atol, rtol):
 
 
 @requires_flydsl_backend
-@pytest.mark.parametrize("M, K, N", FLYDSL_SHAPES)
+@pytest.mark.parametrize("M, K, N", FLYDSL_REGULAR_SHAPES)
 @pytest.mark.parametrize("layout", LAYOUTS)
 @pytest.mark.parametrize("dtype", REGULAR_DTYPES, ids=["fp32", "fp16", "bf16"])
 def test_flydsl_vs_pytorch_regular(M, K, N, layout, dtype):
@@ -1194,7 +1202,7 @@ def test_flydsl_mxfp4_unsupported_shape_raises():
 
 
 @requires_flydsl_backend
-@pytest.mark.parametrize("M, K, N", FLYDSL_SHAPES)
+@pytest.mark.parametrize("M, K, N", FLYDSL_REGULAR_SHAPES)
 @pytest.mark.parametrize("layout", LAYOUTS)
 @pytest.mark.parametrize("dtype", REGULAR_DTYPES, ids=["fp32", "fp16", "bf16"])
 def test_flydsl_vs_cpp_regular(M, K, N, layout, dtype):
@@ -1262,7 +1270,7 @@ def test_flydsl_vs_cpp_mxfp8(M, K, N, layout, fp8_format):
 
 
 @requires_flydsl_backend
-@pytest.mark.parametrize("M, K, N", FLYDSL_SHAPES)
+@pytest.mark.parametrize("M, K, N", FLYDSL_REGULAR_SHAPES)
 @pytest.mark.parametrize("layout", LAYOUTS)
 @pytest.mark.parametrize("dtype", REGULAR_DTYPES, ids=["fp32", "fp16", "bf16"])
 def test_flydsl_vs_pytorch_regular_bias(M, K, N, layout, dtype):
@@ -1292,7 +1300,7 @@ def test_flydsl_vs_pytorch_regular_bias(M, K, N, layout, dtype):
 
 
 @requires_flydsl_backend
-@pytest.mark.parametrize("M, K, N", FLYDSL_SHAPES)
+@pytest.mark.parametrize("M, K, N", FLYDSL_REGULAR_SHAPES)
 @pytest.mark.parametrize("layout", LAYOUTS)
 @pytest.mark.parametrize("dtype", REGULAR_DTYPES, ids=["fp32", "fp16", "bf16"])
 def test_flydsl_vs_cpp_regular_bias(M, K, N, layout, dtype):
@@ -1447,7 +1455,7 @@ def test_flydsl_vs_cpp_mxfp8_bias(M, K, N, layout, fp8_format):
 
 
 @requires_flydsl_backend
-@pytest.mark.parametrize("M, K, N", FLYDSL_SHAPES)
+@pytest.mark.parametrize("M, K, N", FLYDSL_REGULAR_SHAPES)
 @pytest.mark.parametrize("layout", LAYOUTS)
 @pytest.mark.parametrize("dtype", REGULAR_DTYPES, ids=["fp32", "fp16", "bf16"])
 def test_flydsl_vs_pytorch_regular_gelu(M, K, N, layout, dtype):
@@ -1473,7 +1481,7 @@ def test_flydsl_vs_pytorch_regular_gelu(M, K, N, layout, dtype):
 
 
 @requires_flydsl_backend
-@pytest.mark.parametrize("M, K, N", FLYDSL_SHAPES)
+@pytest.mark.parametrize("M, K, N", FLYDSL_REGULAR_SHAPES)
 @pytest.mark.parametrize("layout", LAYOUTS)
 @pytest.mark.parametrize("dtype", REGULAR_DTYPES, ids=["fp32", "fp16", "bf16"])
 def test_flydsl_vs_pytorch_regular_gelu_bias(M, K, N, layout, dtype):

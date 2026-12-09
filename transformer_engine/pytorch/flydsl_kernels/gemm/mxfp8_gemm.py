@@ -19,6 +19,8 @@ so generated TN/NN/NT kernels contain no runtime layout branches.
 All operand payloads use direct ``BufferCopyLDS128b`` global-to-LDS staging.
 Transpose variants differ only in K-major global addressing and
 ``ds_read_b64_tr_b8`` LDS-to-register fragment reconstruction.
+
+K is a runtime argument; binaries are compiled per K128-tile parity, not per K.
 """
 
 import functools
@@ -35,7 +37,12 @@ from flydsl.expr.typing import Vector as Vec
 
 # Transformer Engine-local FlyDSL utilities.
 from .exceptions import FlyDSLUnsupportedError
-from .gemm_common_utils import require_block_tiling, require_launch_size
+from .gemm_common_utils import (
+    LoopLaneRoots,
+    require_block_tiling,
+    require_launch_size,
+    scf_for_i32,
+)
 from .fp8_gemm_utils import (
     G2SLoader,
     S2RLoader,
@@ -57,6 +64,9 @@ BLOCK_M = _BLOCK_M
 BLOCK_N = _BLOCK_N
 BLOCK_K = _BLOCK_K
 SCALE_GROUP_SIZE = 32
+
+# K128 tiles per runtime K-loop iteration (one per LDS page).
+K_LOOP_BODY = 2
 
 
 def _debug_enabled() -> bool:
@@ -246,7 +256,7 @@ def pack_mx32_scales_for_hk(
 
 
 def _compile_kernel(
-    K: int,
+    K_REM: int,
     a_fp8_dtype: torch.dtype,
     b_fp8_dtype: torch.dtype,
     output_dtype: torch.dtype,
@@ -254,6 +264,9 @@ def _compile_kernel(
     epilogue: str = "DEFAULT",
 ):
     """Build one compile-time-specialized TN, NN, or NT kernel.
+
+    ``K_REM`` is the K128 tile count mod ``K_LOOP_BODY``; runtime K must contain
+    at least four K128 tiles.
 
     ``layout`` is a Python string consumed while constructing the FlyDSL IR.
     It is not a runtime kernel argument. Each cache entry therefore contains
@@ -279,6 +292,7 @@ def _compile_kernel(
 
     a_transpose_read = layout == "NT"
     b_transpose_read = layout in ("NN", "NT")
+    has_transpose_read = a_transpose_read or b_transpose_read
 
     BLOCK_M, BLOCK_N, BLOCK_K = _BLOCK_M, _BLOCK_N, _BLOCK_K
 
@@ -337,11 +351,7 @@ def _compile_kernel(
     LOAD_PASSES_B_SUBTILE = LOAD_PASSES_B // 2
     LOAD_PASSES_SCALES = 16
 
-    assert K % BLOCK_K == 0, f"K must be a multiple of {BLOCK_K}, got {K}"
-    NUM_K_TILES = K // BLOCK_K
-    assert (
-        NUM_K_TILES >= 4
-    ), f"K={K} gives {NUM_K_TILES} K128 tiles; the two-page pipeline needs at least 4"
+    assert K_REM in range(K_LOOP_BODY), f"K_REM must be in [0, {K_LOOP_BODY}), got {K_REM}"
 
     LDS_ELEMS_HALF = (BLOCK_M // 2) * BLOCK_K
     LOAD_PASSES_HALF = LDS_ELEMS_HALF // (NUM_THREADS * VEC_BYTES)
@@ -355,10 +365,12 @@ def _compile_kernel(
 
     if a_transpose_read:
 
-        def _a_leading_dim(c_m):
+        def _a_leading_dim(c_m, c_k):
+            del c_k
             return c_m
 
-        def _a_global_base(k_base, subtile, c_m, bx_m_idx):
+        def _a_global_base(k_base, subtile, c_m, c_k, bx_m_idx):
+            del c_k
             return k_base * fx.Index(c_m) + bx_m_idx + fx.Index(subtile * (BLOCK_M // 2))
 
         def _load_a_half(
@@ -385,13 +397,13 @@ def _compile_kernel(
 
     else:
 
-        def _a_leading_dim(c_m):
+        def _a_leading_dim(c_m, c_k):
             del c_m
-            return K
+            return c_k
 
-        def _a_global_base(k_base, subtile, c_m, bx_m_idx):
+        def _a_global_base(k_base, subtile, c_m, c_k, bx_m_idx):
             del c_m
-            return (bx_m_idx + fx.Index(subtile * (BLOCK_M // 2))) * fx.Index(K) + k_base
+            return (bx_m_idx + fx.Index(subtile * (BLOCK_M // 2))) * fx.Index(c_k) + k_base
 
         def _load_a_half(
             load_transposed_frag_half,
@@ -416,10 +428,12 @@ def _compile_kernel(
 
     if b_transpose_read:
 
-        def _b_leading_dim(c_n):
+        def _b_leading_dim(c_n, c_k):
+            del c_k
             return c_n
 
-        def _b_global_base(k_base, subtile, c_n, by_n_idx):
+        def _b_global_base(k_base, subtile, c_n, c_k, by_n_idx):
+            del c_k
             return k_base * fx.Index(c_n) + by_n_idx + fx.Index(subtile * (BLOCK_N // 2))
 
         def _load_b_ni(
@@ -442,13 +456,13 @@ def _compile_kernel(
 
     else:
 
-        def _b_leading_dim(c_n):
+        def _b_leading_dim(c_n, c_k):
             del c_n
-            return K
+            return c_k
 
-        def _b_global_base(k_base, subtile, c_n, by_n_idx):
+        def _b_global_base(k_base, subtile, c_n, c_k, by_n_idx):
             del c_n
-            return (by_n_idx + fx.Index(subtile * (BLOCK_N // 2))) * fx.Index(K) + k_base
+            return (by_n_idx + fx.Index(subtile * (BLOCK_N // 2))) * fx.Index(c_k) + k_base
 
         def _load_b_ni(
             load_transposed_frag,
@@ -503,6 +517,7 @@ def _compile_kernel(
         Aux: fx.Tensor,
         c_m: fx.Int32,
         c_n: fx.Int32,
+        c_k: fx.Int32,
     ):
         lds = fx.SharedAllocator().allocate(SharedStorage).peek()
         lds_a0 = (lds.a0_0, lds.a0_1)
@@ -544,8 +559,8 @@ def _compile_kernel(
         # Compile-time global leading dimensions:
         #   normal source    [X,K] -> leading dimension K
         #   transpose source [K,X] -> leading dimension X
-        a_leading_dim = _a_leading_dim(c_m)
-        b_leading_dim = _b_leading_dim(c_n)
+        a_leading_dim = _a_leading_dim(c_m, c_k)
+        b_leading_dim = _b_leading_dim(c_n, c_k)
 
         # gl_off_a/gl_off_b: per-lane lists of LOAD_PASSES_HALF swizzled flat
         # global offsets, indexed by DMA pass. gl_off_a[step] is this lane's
@@ -777,14 +792,14 @@ def _compile_kernel(
         def stage_a_subtile_pass(k_base, subtile, pass_in_subtile, lds_a):
             a_g2s.load_one(
                 lds_a[subtile],
-                fx.Int32(_a_global_base(k_base, subtile, c_m, bx_m_idx)),
+                fx.Int32(_a_global_base(k_base, subtile, c_m, c_k, bx_m_idx)),
                 pass_in_subtile,
             )
 
         def stage_b_subtile_pass(k_base, subtile, pass_in_subtile, lds_b):
             b_g2s.load_one(
                 lds_b[subtile],
-                fx.Int32(_b_global_base(k_base, subtile, c_n, by_n_idx)),
+                fx.Int32(_b_global_base(k_base, subtile, c_n, c_k, by_n_idx)),
                 pass_in_subtile,
             )
 
@@ -1420,50 +1435,93 @@ def _compile_kernel(
         # Complete the K0 carried-register seed with B-left.
         b0_regs = load_b_subtile_regs(lds_b0, scales0, 0)
 
-        # Main HK loop: exactly one logical K128 per iteration.
-        # Even k consumes and refills LDS0; odd k does the same for LDS1.
-        # Scale tiles follow the same K128 progression but remain in VGPRs.
-        refill_scales = scales1  # K1 scales become the next ready scale tile at loop entry
-        for k128 in range_constexpr(NUM_K_TILES - 2):
-            if (k128 % 2) == 0:
-                a0_regs, b0_regs, scales1, refill_scales = hk_one_k_with_refill(
-                    k128,
-                    lds_a0,
-                    lds_b0,
-                    lds_a1,
-                    lds_b1,
-                    lds_a0,
-                    lds_b0,
-                    a0_regs,
-                    b0_regs,
-                    scales0,
-                    refill_scales,
-                )
-            else:
-                a0_regs, b0_regs, scales0, refill_scales = hk_one_k_with_refill(
-                    k128,
-                    lds_a1,
-                    lds_b1,
-                    lds_a0,
-                    lds_b0,
-                    lds_a1,
-                    lds_b1,
-                    a0_regs,
-                    b0_regs,
-                    scales1,
-                    refill_scales,
-                )
+        # Main HK loop: one K128 per step, alternating LDS pages; odd refill counts peel one step.
+        def refill_step(k128, page, a0_regs, b0_regs, cur_scales, refill_scales):
+            cur_a, cur_b, nxt_a, nxt_b = (
+                (lds_a0, lds_b0, lds_a1, lds_b1) if page == 0 else (lds_a1, lds_b1, lds_a0, lds_b0)
+            )
+            return hk_one_k_with_refill(
+                k128,
+                cur_a,
+                cur_b,
+                nxt_a,
+                nxt_b,
+                cur_a,
+                cur_b,
+                a0_regs,
+                b0_regs,
+                cur_scales,
+                refill_scales,
+            )
+
+        # Carry only the 8 distinct scale words; a0/b0 scale halves alias cur_scales.
+        def pack_carry(a0_regs, b0_regs, cur_scales, refill_scales):
+            assert all(w is cur_scales[0][0] for w in a0_regs[4:])
+            assert all(w is cur_scales[2][0] for w in b0_regs[4:])
+            words = [tile[0] for tile in cur_scales] + [tile[0] for tile in refill_scales]
+            return list(a0_regs[:4]) + list(b0_regs[:4]) + words
+
+        def unpack_carry(values):
+            words = [fx.Int32(w) for w in values[8:16]]
+            cur_scales = tuple((w,) * 4 for w in words[:4])
+            refill_scales = tuple((w,) * 4 for w in words[4:])
+            a0_regs = tuple(values[:4]) + cur_scales[0]
+            b0_regs = tuple(values[4:8]) + cur_scales[2]
+            return a0_regs, b0_regs, cur_scales, refill_scales
+
+        N_CARRY = 16
+        carry = (a0_regs, b0_regs, scales0, scales1)
+        if const_expr(K_REM == 1):
+            carry = refill_step(0, 0, *carry)
+
+        # Hoisted LDS addresses fit, and recomputing them costs 2-4%; only TN carries lane_div_16.
+        lane_roots = LoopLaneRoots(
+            (
+                lane_mod_16,
+                lane_div_16,
+                reg_subtile_m_idx0,
+                reg_subtile_n_idx0,
+                reg_lds_k_col0,
+                reg_lds_k_col1,
+            ),
+            bounds=(16, WARP_SIZE // 16, NUM_THREADS // WARP_SIZE // 2, 2, 128, 128),
+            carried=(False, not has_transpose_read, False, False, False, False),
+        )
+
+        n_body = (c_k // BLOCK_K - 2) // K_LOOP_BODY
+        init = pack_carry(*carry) + lane_roots.init()
+        for kb, state in scf_for_i32(0, n_body, init=init):
+            (
+                lane_mod_16,
+                lane_div_16,
+                reg_subtile_m_idx0,
+                reg_subtile_n_idx0,
+                reg_lds_k_col0,
+                reg_lds_k_col1,
+            ), carried = lane_roots.enter(state[N_CARRY:])
+            k0 = fx.Int32(kb) * K_LOOP_BODY + K_REM
+            carry = refill_step(k0, K_REM, *unpack_carry(state[:N_CARRY]))
+            carry = refill_step(k0 + 1, 1 - K_REM, *carry)
+            results = yield pack_carry(*carry) + carried
+        a0_regs, b0_regs, cur_scales, refill_scales = unpack_carry(results[:N_CARRY])
+        (
+            lane_mod_16,
+            lane_div_16,
+            reg_subtile_m_idx0,
+            reg_subtile_n_idx0,
+            reg_lds_k_col0,
+            reg_lds_k_col1,
+        ) = lane_roots.exit(results[N_CARRY:])
 
         # Common two-page tail. The penultimate tile still uses the Q2/Q3
         # carry-prefetch scheduler to prepare A-top/B-left for the final tile,
         # but it performs no K+2 data or scale refill. The final tile performs
-        # compute only. After the steady loop, a0_regs/b0_regs belong to the
-        # next tile to consume, while refill_scales belongs to the page most
-        # recently refilled; therefore tail page order depends on parity:
+        # compute only. After the steady loop, a0_regs/b0_regs and cur_scales
+        # belong to the next tile to consume, and refill_scales to the final
+        # tile; the tail page order depends on parity:
         #   even NUM_K_TILES: consume LDS0 then final LDS1
         #   odd  NUM_K_TILES: consume LDS1 then final LDS0
-        if (NUM_K_TILES % 2) == 0:
-            scales1 = refill_scales
+        if const_expr(K_REM == 0):
             a0_regs, b0_regs = hk_one_k_tail_with_next(
                 lds_a0,
                 lds_b0,
@@ -1471,12 +1529,11 @@ def _compile_kernel(
                 lds_b1,
                 a0_regs,
                 b0_regs,
-                scales0,
-                scales1,
+                cur_scales,
+                refill_scales,
             )
-            hk_one_k_final(lds_a1, lds_b1, a0_regs, b0_regs, scales1)
+            hk_one_k_final(lds_a1, lds_b1, a0_regs, b0_regs, refill_scales)
         else:
-            scales0 = refill_scales
             a0_regs, b0_regs = hk_one_k_tail_with_next(
                 lds_a1,
                 lds_b1,
@@ -1484,10 +1541,10 @@ def _compile_kernel(
                 lds_b0,
                 a0_regs,
                 b0_regs,
-                scales1,
-                scales0,
+                cur_scales,
+                refill_scales,
             )
-            hk_one_k_final(lds_a0, lds_b0, a0_regs, b0_regs, scales0)
+            hk_one_k_final(lds_a0, lds_b0, a0_regs, b0_regs, refill_scales)
 
     @flyc.jit
     def launch_gemm(
@@ -1500,6 +1557,7 @@ def _compile_kernel(
         Aux: fx.Tensor,
         c_m: fx.Int32,
         c_n: fx.Int32,
+        c_k: fx.Int32,
         stream: fx.Stream = fx.Stream(None),
     ):
         # The integration only dispatches aligned shapes; no partial-tile masking exists.
@@ -1514,6 +1572,7 @@ def _compile_kernel(
             Aux,
             c_m,
             c_n,
+            c_k,
             value_attrs={"rocdl.waves_per_eu": 1, "rocdl.flat_work_group_size": "256,256"},
         ).launch(grid=(grid_x, 1, 1), block=(NUM_THREADS, 1, 1), stream=stream)
 
@@ -1649,7 +1708,7 @@ def do_gemm(
         Aux_arg = torch.zeros(1, dtype=C.dtype, device=A.device)
 
     _cached_launch(
-        K_runtime,
+        *k_loop_constexprs(K_runtime),
         A.dtype,
         B.dtype,
         C.dtype,
@@ -1665,13 +1724,19 @@ def do_gemm(
         Aux_arg,
         M_runtime,
         N_runtime,
+        K_runtime,
         stream=stream,
     )
 
 
+def k_loop_constexprs(K):
+    """(K_REM,): K128 tiles mod K_LOOP_BODY; kernels compile per remainder, not per K."""
+    return ((K // _BLOCK_K) % K_LOOP_BODY,)
+
+
 @functools.lru_cache(maxsize=None)
 def _cached_launch(
-    K: int,
+    K_REM: int,
     a_fp8_dtype: torch.dtype,
     b_fp8_dtype: torch.dtype,
     output_dtype: torch.dtype,
@@ -1680,7 +1745,7 @@ def _cached_launch(
 ):
     """Cache independent TN/NN/NT binaries with no runtime layout argument."""
     return _compile_kernel(
-        K,
+        K_REM,
         a_fp8_dtype,
         b_fp8_dtype,
         output_dtype,
