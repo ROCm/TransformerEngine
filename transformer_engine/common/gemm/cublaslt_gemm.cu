@@ -419,7 +419,7 @@ namespace transformer_engine {
 
 #ifdef __HIP_PLATFORM_AMD__
 //Forward declaration. The implementation is in rocm_gemm.cu
-void cublas_gemm(const Tensor *inputA, const Tensor *inputB, Tensor *outputD,
+void cublas_gemm(const Tensor *inputA, const Tensor *inputB, const Tensor *inputC, Tensor *outputD,
                  const Tensor *inputBias, Tensor *outputPreGelu, cublasOperation_t transa,
                  cublasOperation_t transb, bool grad, void* workspace, size_t workspaceSize,
                  const void* alpha_ptr, const void* beta_ptr, bool alpha_beta_on_device,
@@ -995,7 +995,9 @@ void cublas_gemm(const Tensor *inputA, const Tensor *inputB, const Tensor *input
 
 }  // namespace transformer_engine
 
+#ifndef __HIP_PLATFORM_AMD__  // Disabled on ROCm
 int nvte_get_cublaslt_build_version() { return CUBLAS_VERSION; }
+#endif
 
 void nvte_cublas_gemm(const NVTETensor A, const NVTETensor B, NVTETensor D, const NVTETensor bias,
                       NVTETensor pre_gelu_out, bool transa, bool transb, bool grad,
@@ -1162,20 +1164,12 @@ void nvte_cublas_atomic_gemm(const NVTETensor A, const NVTETensor B, NVTETensor 
   NVTE_CHECK(is_delayed_tensor_scaling(inputA->scaling_mode) &&
                  is_delayed_tensor_scaling(inputB->scaling_mode),
              "Atomic GEMM only supports delayed scaling.");
-<<<<<<< HEAD
-  cublas_gemm(inputA, inputB, outputD, biasTensor, outputGelu, (transa) ? CUBLAS_OP_T : CUBLAS_OP_N,
-              (transb) ? CUBLAS_OP_T : CUBLAS_OP_N, grad, wspace->data.dptr, wspace->data.shape[0],
-              alpha_ptr, beta_ptr, true, use_split_accumulator, math_sm_count, m_split, n_split,
-              gemm_producer, inputCounter, stream);
-#endif //#ifndef __HIP_PLATFORM_AMD__
-=======
   cublas_gemm(inputA, inputB, accumulate ? outputD : nullptr, outputD, biasTensor, outputGelu,
               (transa) ? CUBLAS_OP_T : CUBLAS_OP_N, (transb) ? CUBLAS_OP_T : CUBLAS_OP_N, grad,
               wspace->data.dptr, wspace->data.shape[0], alpha_ptr, beta_ptr, true,
               use_split_accumulator, math_sm_count, m_split, n_split, gemm_producer, inputCounter,
               stream);
-#endif
->>>>>>> ef7f51595
+#endif //#ifndef __HIP_PLATFORM_AMD__
 }
 
 void multi_stream_cublas_gemm(const NVTETensor *A, const NVTETensor *B, NVTETensor *D,
@@ -1208,7 +1202,7 @@ void multi_stream_cublas_gemm(const NVTETensor *A, const NVTETensor *B, NVTETens
     const float alpha = 1;
     const float beta = accumulate ? 1 : 0;
 
-    cublas_gemm(inputA, inputB, outputD, biasTensor, outputGelu,
+    cublas_gemm(inputA, inputB, accumulate ? outputD : nullptr, outputD, biasTensor, outputGelu,
                 (transa) ? CUBLAS_OP_T : CUBLAS_OP_N, (transb) ? CUBLAS_OP_T : CUBLAS_OP_N, grad,
                 wspace->data.dptr, wspace->data.shape[0], &alpha, &beta, false,
                 use_split_accumulator, math_sm_count, 0, 0, false, nullptr,

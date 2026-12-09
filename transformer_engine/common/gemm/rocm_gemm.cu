@@ -1595,6 +1595,7 @@ static bool use_device_scalar_alpha(hipblasLtHandle_t handle, hipblasLtMatmulDes
 
 void hipblaslt_gemm(const Tensor *inputA,
                     const Tensor *inputB,
+                    const Tensor *inputC,
                     Tensor *outputD,
                     const Tensor *inputBias,
                     Tensor *outputPreGelu,
@@ -1722,7 +1723,9 @@ void hipblaslt_gemm(const Tensor *inputA,
   }
   
   void *D = outputD->data.dptr;
-  void *C = D;
+  // C has D's dtype and layout (checked in cublas_gemm), so it shares Ddesc. Without C, beta is 0
+  // and C is not read.
+  void *C = (inputC != nullptr) ? inputC->data.dptr : D;
   void *D_scale = outputD->scale.dptr;
   void *D_amax = outputD->amax.dptr;
   void *bias_ptr = inputBias->data.dptr;
@@ -2371,9 +2374,9 @@ bool try_mxfp8_non_tn_transpose_to_tn(const Tensor *inputA, const Tensor *inputB
 
     Tensor empty_bias;
     Tensor empty_pre_gelu;
-    hipblaslt_gemm(A_for_gemm, B_for_gemm, D_for_gemm, &empty_bias, &empty_pre_gelu, tn_m, tn_n, k,
-                   k, k, tn_ldd, CUBLAS_OP_T, CUBLAS_OP_N, grad, workspace, workspaceSize, alpha,
-                   0.0f, use_split_accumulator, math_sm_count, stream, handle);
+    hipblaslt_gemm(A_for_gemm, B_for_gemm, nullptr, D_for_gemm, &empty_bias, &empty_pre_gelu, tn_m,
+                   tn_n, k, k, k, tn_ldd, CUBLAS_OP_T, CUBLAS_OP_N, grad, workspace, workspaceSize,
+                   alpha, 0.0f, use_split_accumulator, math_sm_count, stream, handle);
 
     if (transb == CUBLAS_OP_T) {
       launch_transpose(D_tn.data.dptr, outputD->data.dptr,
@@ -2395,7 +2398,7 @@ bool try_mxfp8_non_tn_transpose_to_tn(const Tensor *inputA, const Tensor *inputB
 #pragma GCC diagnostic push
 #pragma GCC diagnostic error "-Wmissing-declarations"
 
-void cublas_gemm(const Tensor *inputA, const Tensor *inputB, Tensor *outputD,
+void cublas_gemm(const Tensor *inputA, const Tensor *inputB, const Tensor *inputC, Tensor *outputD,
                  const Tensor *inputBias, Tensor *outputPreGelu, cublasOperation_t transa,
                  cublasOperation_t transb, bool grad, void *workspace, size_t workspaceSize,
                  const void* alpha_ptr, const void* beta_ptr, bool alpha_beta_on_device,
@@ -2433,6 +2436,25 @@ void cublas_gemm(const Tensor *inputA, const Tensor *inputB, Tensor *outputD,
   NVTE_CHECK((is_transb ? B0 : B1) == k,
              "GEMM inputs have incompatible dimensions (A is ", A0, "x", A1, ", B is ", B0, "x", B1,
              ")");
+  // Accumulation input, checked as in the cuBLASLt path. A null C is a zero matrix.
+  if (inputC != nullptr) {
+    const DType C_dtype = inputC->dtype();
+    NVTE_CHECK(is_high_precision_dtype(C_dtype),
+               "GEMM input C must be FP32, FP16, or BF16, but got ", to_string(C_dtype), ".");
+    // FP8 output would need an FP16/BF16 C of another dtype than D, which is not wired to
+    // hipBLASLt.
+    NVTE_CHECK(!is_fp8_dtype(outputD->data.dtype),
+               "GEMM with FP8 output does not support an accumulation input C on ROCm.");
+    NVTE_CHECK(C_dtype == outputD->data.dtype,
+               "GEMM requires C and D to have the same dtype (C=", to_string(C_dtype),
+               ", D=", to_string(outputD->data.dtype), ").");
+    if (inputC != outputD) {
+      const auto [C0, C1] = inputC->flat_2d_dims();
+      NVTE_CHECK(C0 == static_cast<size_t>(n) && C1 == static_cast<size_t>(m),
+                 "GEMM input C has incompatible dimensions (expected ", n, "x", m, ", got ", C0,
+                 "x", C1, ")");
+    }
+  }
   // Check that K is compatible with the MXFP8 scale layout, and M/N are multiples of 16
   if (inputA->scaling_mode == NVTE_MXFP8_1D_SCALING || inputB->scaling_mode == NVTE_MXFP8_1D_SCALING) {
     const bool is_gfx1250 = cuda::sm_arch() == 125;
@@ -2472,7 +2494,7 @@ void cublas_gemm(const Tensor *inputA, const Tensor *inputB, Tensor *outputD,
                "hipBLASLt MXFP4 GEMM does not support fused bias");
     NVTE_CHECK(outputPreGelu->data.dptr == nullptr,
                "hipBLASLt MXFP4 GEMM does not support fused GELU");
-    NVTE_CHECK(*reinterpret_cast<const float *>(beta_ptr) == 0.0f,
+    NVTE_CHECK(inputC == nullptr || *reinterpret_cast<const float *>(beta_ptr) == 0.0f,
                "hipBLASLt MXFP4 GEMM does not support accumulate (beta != 0)");
 #else
     NVTE_ERROR("MXFP4 GEMM requires hipBLASLt >= 1.3");
@@ -2484,7 +2506,8 @@ void cublas_gemm(const Tensor *inputA, const Tensor *inputB, Tensor *outputD,
   const int ldd = m;
 
   float alpha = *reinterpret_cast<const float *>(alpha_ptr);  // Assumed to be on CPU
-  float beta = *reinterpret_cast<const float *>(beta_ptr);  // Assumed to be on CPU
+  // Assumed to be on CPU. Without C, beta is 0.
+  float beta = (inputC != nullptr) ? *reinterpret_cast<const float *>(beta_ptr) : 0.0f;
 
   ServiceStreamCtl ss_ctl;
   bool use_service_stream =
@@ -2538,7 +2561,7 @@ void cublas_gemm(const Tensor *inputA, const Tensor *inputB, Tensor *outputD,
       const int   bias_dtype     = static_cast<int>(inputBias->data.dtype);
       const void *gelu_aux       = has_gelu  ? outputPreGelu->data.dptr : nullptr;
       const int   gelu_aux_dtype = static_cast<int>(outputPreGelu->data.dtype);
-      const void *c_in           = has_accum ? outputD->data.dptr       : nullptr;
+      const void *c_in           = has_accum ? inputC->data.dptr        : nullptr;
       hipStream_t s = use_service_stream ? ss_ctl.stream : stream;
 
       // Canonical A/B/M/N (no swap); each arch impl absorbs its own swap.
@@ -2581,6 +2604,10 @@ void cublas_gemm(const Tensor *inputA, const Tensor *inputB, Tensor *outputD,
     }
     use_hipkittens = !force_hipblaslt;
   }
+  // The HipKittens MXFP8 GEMM accumulates into D in place, so a separate C goes to hipBLASLt.
+  if (beta != 0.0f && inputC != outputD) {
+    use_hipkittens = false;
+  }
 
   if (use_hipkittens) {
     auto param = CanonicalizeGemmInput(*inputA, transa, *inputB, transb, m, n, k);
@@ -2613,9 +2640,9 @@ void cublas_gemm(const Tensor *inputA, const Tensor *inputB, Tensor *outputD,
                                                     use_split_accumulator, math_sm_count,
                                                     gemm_stream, handle, m, n, k);
     if (!handled) {
-      hipblaslt_gemm(inputA, inputB, outputD, inputBias, outputPreGelu, m, n, k, lda, ldb, ldd, transa,
-                     transb, grad, workspace, workspaceSize, alpha, beta, use_split_accumulator,
-                     math_sm_count, gemm_stream, handle);
+      hipblaslt_gemm(inputA, inputB, inputC, outputD, inputBias, outputPreGelu, m, n, k, lda, ldb,
+                     ldd, transa, transb, grad, workspace, workspaceSize, alpha, beta,
+                     use_split_accumulator, math_sm_count, gemm_stream, handle);
     }
 #ifdef USE_HIPKITTENS_GEMM
   }

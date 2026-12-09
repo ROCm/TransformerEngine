@@ -62,11 +62,7 @@ inline void dequantize_helper(const Tensor &input, Tensor *output, cudaStream_t 
     case NVTE_MXFP8_1D_SCALING: {
 #ifndef __HIP_PLATFORM_AMD__
       if (is_supported_by_CC_100()) {
-<<<<<<< HEAD
 #endif  //#ifndef __HIP_PLATFORM_AMD__
-        mxfp8::dequantize(input, output, stream);
-#ifndef __HIP_PLATFORM_AMD__
-=======
         bool dequantized_with_cutedsl = false;
 #ifdef NVTE_WITH_CUTEDSL
         dequantized_with_cutedsl = cutedsl_backend::mxfp8_dequantize_cutedsl(input, output, stream);
@@ -74,7 +70,7 @@ inline void dequantize_helper(const Tensor &input, Tensor *output, cudaStream_t 
         if (!dequantized_with_cutedsl) {
           mxfp8::dequantize(input, output, stream);
         }
->>>>>>> ef7f51595
+#ifndef __HIP_PLATFORM_AMD__
       } else {
         NVTE_ERROR("MXFP8 Dequantization is NOT supported by architectures < 10.0");
       }

@@ -34,12 +34,12 @@ using bf16__ = __hip_bfloat16;
 
 constexpr int amax_kernel_threads = 512;
 
-<<<<<<< HEAD
 #ifdef __HIP_PLATFORM_AMD__
 
 template <int BLOCK_THREADS>
 __global__ void amax_final_reduce(const float* __restrict__ block_amax,
                                   float* __restrict__ global_amax,
+                                  float* __restrict__ columnwise_amax,
                                   int num_blocks) {
   float val = 0.f;
 
@@ -53,16 +53,16 @@ __global__ void amax_final_reduce(const float* __restrict__ block_amax,
 
   if (threadIdx.x == 0) {
     *global_amax = block_max;
+    if (columnwise_amax != nullptr) {
+      *columnwise_amax = block_max;
+    }
   }
 }
 
 #endif
 
-__launch_bounds__(1) __global__ void zero_amax_kernel(float *amax_ptr, const float *noop_ptr) {
-=======
 __launch_bounds__(1) __global__
     void zero_amax_kernel(float *rowwise_amax_ptr, float *colwise_amax_ptr, const float *noop_ptr) {
->>>>>>> ef7f51595
   if (noop_ptr != nullptr && noop_ptr[0] == 1.0f) {
     return;
   }
@@ -74,18 +74,13 @@ __launch_bounds__(1) __global__
 
 template <int nvec, bool aligned, typename InputType>
 __launch_bounds__(amax_kernel_threads) __global__
-<<<<<<< HEAD
-    void amax_kernel(const InputType *input, float *amax,
+    void amax_kernel(const InputType *input, float *amax, float *columnwise_amax,
 #ifdef __HIP_PLATFORM_AMD__
                      float* __restrict__ block_amax,
 #else
                      [[maybe_unused]] void* __restrict__ block_amax,
 #endif
                      const size_t N, const size_t num_aligned_elements, const float *noop_ptr) {
-=======
-    void amax_kernel(const InputType *input, float *amax, float *columnwise_amax, const size_t N,
-                     const size_t num_aligned_elements, const float *noop_ptr) {
->>>>>>> ef7f51595
   if (noop_ptr != nullptr && noop_ptr[0] == 1.0f) {
     return;
   }
@@ -125,39 +120,33 @@ __launch_bounds__(amax_kernel_threads) __global__
   if (threadIdx.x == 0) {
 #ifdef __HIP_PLATFORM_AMD__
     if (block_amax != nullptr) {
-      // 2-stage: write per-block result
+      // 2-stage: write per-block result; amax_final_reduce writes amax and columnwise_amax
       block_amax[blockIdx.x] = max;
     } else {
       // Atomic path: directly update global amax
       atomicMaxFloat(amax, max);
+      if (columnwise_amax != nullptr) {
+        atomicMaxFloat(columnwise_amax, max);
+      }
     }
 #else
     atomicMaxFloat(amax, max);
-<<<<<<< HEAD
-#endif
-=======
     if (columnwise_amax != nullptr) {
       atomicMaxFloat(columnwise_amax, max);
     }
->>>>>>> ef7f51595
+#endif
   }
 }
 
 template <int nvec, typename InputType>
-<<<<<<< HEAD
 void launch_amax_kernel(const InputType *input, float *amax, const size_t N,
 #ifdef __HIP_PLATFORM_AMD__
                         float *block_amax, size_t block_capacity,
 #endif
-                        const float *noop_ptr, cudaStream_t stream) {
-  // Zero out amax so we can update with atomic max
-  zero_amax_kernel<<<1, 1, 0, stream>>>(amax, noop_ptr);
-=======
-void launch_amax_kernel(const InputType *input, float *amax, const size_t N, const float *noop_ptr,
-                        cudaStream_t stream, float *columnwise_amax = nullptr) {
+                        const float *noop_ptr, cudaStream_t stream,
+                        float *columnwise_amax = nullptr) {
   // Zero out amax (and the optional columnwise_amax) so we can update with atomic max
   zero_amax_kernel<<<1, 1, 0, stream>>>(amax, columnwise_amax, noop_ptr);
->>>>>>> ef7f51595
   NVTE_CHECK_CUDA(cudaGetLastError());
 
   // Return immediately if tensor is empty
@@ -165,7 +154,7 @@ void launch_amax_kernel(const InputType *input, float *amax, const size_t N, con
     return;
   }
 #ifdef __HIP_PLATFORM_AMD__
-  if (dispatch::common::compute_amax_tdm(input, amax, N, noop_ptr, stream)) {
+  if (dispatch::common::compute_amax_tdm(input, amax, columnwise_amax, N, noop_ptr, stream)) {
     return;
   }
 #endif  //__HIP_PLATFORM_AMD__
@@ -191,31 +180,18 @@ void launch_amax_kernel(const InputType *input, float *amax, const size_t N, con
   // Launch kernel
   switch (align) {
     case Alignment::SAME_ALIGNED:
-<<<<<<< HEAD
-      amax_kernel<nvec, true, InputType>
-          <<<num_blocks, threads, 0, stream>>>(input, amax, block_amax, N, num_aligned_elements, noop_ptr);
-      break;
-    case Alignment::SAME_UNALIGNED:
-      amax_kernel<nvec, false, InputType>
-          <<<num_blocks, threads, 0, stream>>>(input, amax, block_amax, N, num_aligned_elements, noop_ptr);
-=======
       amax_kernel<nvec, true, InputType><<<num_blocks, threads, 0, stream>>>(
-          input, amax, columnwise_amax, N, num_aligned_elements, noop_ptr);
+          input, amax, columnwise_amax, block_amax, N, num_aligned_elements, noop_ptr);
       break;
     case Alignment::SAME_UNALIGNED:
       amax_kernel<nvec, false, InputType><<<num_blocks, threads, 0, stream>>>(
-          input, amax, columnwise_amax, N, num_aligned_elements, noop_ptr);
->>>>>>> ef7f51595
+          input, amax, columnwise_amax, block_amax, N, num_aligned_elements, noop_ptr);
       break;
     case Alignment::DIFFERENT: {
       // This case is a logic error, since there is only one pointer (input)
       // in the alignment check. Still safe to process without vectorization.
       amax_kernel<1, true, InputType>
-<<<<<<< HEAD
-          <<<num_blocks, threads, 0, stream>>>(input, amax, block_amax, N, N, noop_ptr);
-=======
-          <<<num_blocks, threads, 0, stream>>>(input, amax, columnwise_amax, N, N, noop_ptr);
->>>>>>> ef7f51595
+          <<<num_blocks, threads, 0, stream>>>(input, amax, columnwise_amax, block_amax, N, N, noop_ptr);
       break;
     }
   }
@@ -226,8 +202,8 @@ void launch_amax_kernel(const InputType *input, float *amax, const size_t N, con
     dim3 fr_block(FINAL_REDUCE_THREADS);
     dim3 fr_grid(1);
 
-    amax_final_reduce<FINAL_REDUCE_THREADS>
-        <<<fr_grid, fr_block, 0, stream>>>(block_amax, amax, static_cast<int>(num_blocks));
+    amax_final_reduce<FINAL_REDUCE_THREADS><<<fr_grid, fr_block, 0, stream>>>(
+        block_amax, amax, columnwise_amax, static_cast<int>(num_blocks));
   }
 #endif
 
@@ -333,19 +309,13 @@ void compute_amax_impl(const NVTETensor input_, const NVTETensor output_, cudaSt
     columnwise_amax = reinterpret_cast<float *>(output.columnwise_amax.dptr);
   }
   TRANSFORMER_ENGINE_TYPE_SWITCH_INPUT(
-<<<<<<< HEAD
       input.data.dtype, IType, constexpr int nvec = 32 / sizeof(IType);
       launch_amax_kernel<nvec>(
           reinterpret_cast<const IType *>(input.data.dptr), amax_ptr, input.data.numel(),
 #ifdef __HIP_PLATFORM_AMD__
           block_amax, block_capacity,
 #endif
-          noop_ptr, stream););  // NOLINT(*)
-=======
-      input.data.dtype, IType, constexpr int nvec = 32 / sizeof(IType); launch_amax_kernel<nvec>(
-          reinterpret_cast<const IType *>(input.data.dptr), amax_ptr, input.data.numel(), noop_ptr,
-          stream, columnwise_amax););  // NOLINT(*)
->>>>>>> ef7f51595
+          noop_ptr, stream, columnwise_amax););  // NOLINT(*)
 }
 
 void group_compute_amax_impl(const NVTEGroupedTensor input_, NVTEGroupedTensor output_,

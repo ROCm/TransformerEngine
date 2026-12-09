@@ -1,4 +1,6 @@
 /*************************************************************************
+ * This file was modified for portability to AMDGPU
+ * Copyright (c) 2026, Advanced Micro Devices, Inc. All rights reserved.
  * Copyright (c) 2022-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  *
  * See LICENSE for license information.
@@ -122,6 +124,15 @@ void run_gemm_test(const GemmTestParams &params, bool with_C) {
   if (fp8_input && getDeviceComputeCapability() < 89) {
     GTEST_SKIP() << "FP8 GEMM requires compute capability 8.9+";
   }
+#ifdef __HIP_PLATFORM_AMD__
+  if (fp8_output && with_C) {
+    GTEST_SKIP() << "FP8 output with an accumulation input C is not supported on ROCm";
+  }
+  const int32_t arch = getDeviceComputeCapability();
+  if (fp8_output && (arch == 95 || arch == 125)) {
+    GTEST_SKIP() << "hipBLASLt does not support FP8 GEMM output on gfx950 and gfx1250";
+  }
+#endif
 
   // FP8 output requires FP16 or BF16 C
   const DType C_dtype = fp8_output ? DType::kBFloat16 : output_dtype;
