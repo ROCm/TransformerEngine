@@ -44,7 +44,7 @@ def get_config(
         "nptgmm",
     }, f"'{gmm_type}' is an invalid GMM variant."
     if not hasattr(get_config, "_config_dict"):
-        dev = get_arch().removesuffix("-strict")
+        dev = get_arch()
         config_filename = os.path.join(os.path.dirname(__file__), f"configs/{dev}-GMM.json")
         assert os.path.exists(config_filename) and os.path.isfile(
             config_filename
