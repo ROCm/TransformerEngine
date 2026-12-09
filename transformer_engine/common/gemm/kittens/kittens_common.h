@@ -109,20 +109,22 @@ struct MXFP8GemmArgs {
     int M, N, K;
     bool transa, transb;
     int a_dtype, b_dtype;
-    bool mxfp8_compact;   // both operands' scales compact (row-major [rows][K/32])
-    bool mxfp8_swizzled;  // both operands' scales gfx1250 GEMM-swizzled (group-major [K/128][padded rows][4])
     const void *bias;
     int bias_dtype;
     void *aux_gelu;
     int out_dtype, aux_dtype;
     bool grad;
     float alpha, beta;
-    int splitk;
-    int tile_m, tile_n;
     int cu_count;
     void *workspace;
     size_t workspace_size;
     hipStream_t stream;
+    // Per operand: scales gfx1250 GEMM-swizzled (group-major [K/128][pitch][4]) or compact (row-major [rows][K/32]),
+    // and the swizzled row pitch (TE's scale_inv.shape[0] / columnwise_scale_inv.shape[1]; 0 = rows rounded up to 128).
+    bool a_swizzled;
+    bool b_swizzled;
+    int scale_a_pitch;
+    int scale_b_pitch;
 };
 
 struct MXFP8GroupedGemmArgs {
@@ -182,12 +184,12 @@ inline bool kittens_mxfp8_gemm(
     const void *scale_A, const void *scale_B,
     int M, int N, int K,
     bool transa, bool transb,
-    int a_dtype, int b_dtype, bool mxfp8_compact, bool mxfp8_swizzled,
+    int a_dtype, int b_dtype,
     const void *bias, int bias_dtype,
     void *aux_gelu, int out_dtype, int aux_dtype,
-    bool grad, float alpha, float beta, int splitk, int tile_m, int tile_n, int cu_count,
+    bool grad, float alpha, float beta, int cu_count,
     void *workspace, size_t workspace_size,
-    hipStream_t stream) {
+    hipStream_t stream, bool a_swizzled, bool b_swizzled, int scale_a_pitch, int scale_b_pitch) {
     MXFP8GemmBackend *backend = MXFP8GemmBackend::get();
     if (backend == nullptr) {
         return false;
@@ -195,8 +197,9 @@ inline bool kittens_mxfp8_gemm(
 
     MXFP8GemmArgs args{
         A, B, C, scale_A, scale_B, M, N, K, transa, transb,
-        a_dtype, b_dtype, mxfp8_compact, mxfp8_swizzled, bias, bias_dtype, aux_gelu, out_dtype, aux_dtype,
-        grad, alpha, beta, splitk, tile_m, tile_n, cu_count, workspace, workspace_size, stream};
+        a_dtype, b_dtype, bias, bias_dtype, aux_gelu, out_dtype, aux_dtype,
+        grad, alpha, beta, cu_count, workspace, workspace_size, stream,
+        a_swizzled, b_swizzled, scale_a_pitch, scale_b_pitch};
     return backend->gemm(args);
 }
 
@@ -250,8 +253,6 @@ struct Bf16GemmArgs {
     int out_dtype, aux_dtype;
     bool grad;
     float alpha, beta;
-    int splitk;
-    int tile_m, tile_n;
     int cu_count;
     void *workspace;
     size_t workspace_size;
@@ -281,7 +282,7 @@ inline bool kittens_bf16_gemm(
     int a_dtype, int b_dtype,
     const void *bias, int bias_dtype,
     void *aux_gelu, int out_dtype, int aux_dtype,
-    bool grad, float alpha, float beta, int splitk, int tile_m, int tile_n, int cu_count,
+    bool grad, float alpha, float beta, int cu_count,
     void *workspace, size_t workspace_size,
     hipStream_t stream) {
     Bf16GemmBackend *backend = Bf16GemmBackend::get();
@@ -292,6 +293,6 @@ inline bool kittens_bf16_gemm(
     Bf16GemmArgs args{
         A, B, C, M, N, K, transa, transb, a_dtype, b_dtype,
         bias, bias_dtype, aux_gelu, out_dtype, aux_dtype,
-        grad, alpha, beta, splitk, tile_m, tile_n, cu_count, workspace, workspace_size, stream};
+        grad, alpha, beta, cu_count, workspace, workspace_size, stream};
     return backend->gemm(args);
 }

@@ -2235,31 +2235,6 @@ bool use_hipblaslt(bool hipblaslt_default) {
          (legacy != nullptr && strcmp(legacy, "1") == 0);
 }
 
-// gfx1250 HipKittens GEMMs without bias/GELU epilogue pick their tile and split-K themselves unless forced:
-// NVTE_HK_SPLITK: "auto" (default), "0" or "1" for no split, N to force N splits (invalid N runs unsplit).
-// NVTE_HK_TILE: "auto" (default) or BMxBN with BM, BN in {128, 256}. Forcing only the split keeps 256x256,
-// forcing only the tile runs it unsplit.
-int hk_splitk() {
-  const char *env = std::getenv("NVTE_HK_SPLITK");
-  if (env == nullptr || env[0] == '\0' || strcmp(env, "auto") == 0) {
-    return 0;
-  }
-  const int splits = getenv<int>("NVTE_HK_SPLITK");
-  NVTE_CHECK(splits >= 0, "NVTE_HK_SPLITK must be auto or a non-negative integer, got ", env);
-  return splits > 1 ? splits : 1;
-}
-
-void hk_tile(int *tile_m, int *tile_n) {
-  const char *env = std::getenv("NVTE_HK_TILE");
-  if (env == nullptr || env[0] == '\0' || strcmp(env, "auto") == 0) {
-    return;
-  }
-  char end = '\0';
-  const bool valid = sscanf(env, "%dx%d%c", tile_m, tile_n, &end) == 2 &&
-                     (*tile_m == 128 || *tile_m == 256) && (*tile_n == 128 || *tile_n == 256);
-  NVTE_CHECK(valid, "NVTE_HK_TILE must be auto or BMxBN with BM, BN in {128, 256}, got ", env);
-}
-
 // HipKittens runs MXFP8 GEMMs, and bf16/fp16 GEMMs on gfx1250. False means nothing was launched.
 bool try_kittens_gemm(const Tensor *inputA, cublasOperation_t transa, const Tensor *inputB,
                       cublasOperation_t transb, Tensor *outputD, const Tensor *inputBias,
@@ -2276,42 +2251,55 @@ bool try_kittens_gemm(const Tensor *inputA, cublasOperation_t transa, const Tens
                         inputB->data.dtype == a_dtype;
   const bool is_mxfp8  = a_mxfp8 || b_mxfp8;
   const bool supported = is_16bit ? kittens_bf16_supported() : is_mxfp8 && kittens_mxfp8_supported();
-  // On gfx1250, HipKittens is opt-in (NVTE_ROCM_USE_HIPBLASLT=0), except for the MXFP8 GEMMs that
-  // hipBLASLt cannot run there: with bias, or accumulating in a layout other than TN.
+  // On gfx1250, HipKittens is opt-in (NVTE_ROCM_USE_HIPBLASLT=0), except for the GEMMs hipBLASLt cannot run there
+  // (it would throw or has no kernel): MXFP8 with bias or accumulating outside TN; 16-bit GELU epilogues (TN
+  // GELU_AUX(_BIAS), NN DGELU).
+  const bool tn_layout = transa == CUBLAS_OP_T && transb != CUBLAS_OP_T;
+  const bool nn_layout = transa != CUBLAS_OP_T && transb != CUBLAS_OP_T;
   const bool hipblaslt_unsupported =
-      is_mxfp8 && (inputBias->data.dptr != nullptr ||
-                   (beta != 0.0f && !(transa == CUBLAS_OP_T && transb != CUBLAS_OP_T)));
-  if (!supported || use_hipblaslt(gfx1250 && !hipblaslt_unsupported)) {
+      gfx1250 &&
+      ((is_mxfp8 && (inputBias->data.dptr != nullptr || (beta != 0.0f && !tn_layout))) ||
+       (is_16bit && outputPreGelu->data.dptr != nullptr && ((!grad && tn_layout) || (grad && nn_layout))));
+  if (!supported || (!hipblaslt_unsupported && use_hipblaslt(gfx1250))) {
+    return false;
+  }
+  // gfx1250 MXFP8: both operands MXFP8 (their scales compact or GEMM-swizzled, per operand)
+  if (gfx1250 && is_mxfp8 && !(a_mxfp8 && b_mxfp8)) {
     return false;
   }
 
   const GemmParam p = CanonicalizeGemmInput(*inputA, transa, *inputB, transb, m, n, k);
-  const int splitk = gfx1250 ? hk_splitk() : 0;
-  int tile_m = 0;
-  int tile_n = 0;
-  if (gfx1250) {
-    hk_tile(&tile_m, &tile_n);
-  }
   if (is_16bit) {
     return kittens_bf16_gemm(p.A, p.B, outputD->data.dptr, m, n, k, transa == CUBLAS_OP_T,
                              transb == CUBLAS_OP_T, static_cast<int>(p.Atype),
                              static_cast<int>(p.Btype), inputBias->data.dptr,
                              static_cast<int>(inputBias->data.dtype), outputPreGelu->data.dptr,
                              static_cast<int>(outputD->data.dtype),
-                             static_cast<int>(outputPreGelu->data.dtype), grad, alpha, beta, splitk,
-                             tile_m, tile_n, cu_count, workspace, workspaceSize, stream);
+                             static_cast<int>(outputPreGelu->data.dtype), grad, alpha, beta, cu_count,
+                             workspace, workspaceSize, stream);
   }
-  const bool mxfp8_compact = a_mxfp8 && b_mxfp8 && !inputA->with_gemm_swizzled_scales &&
-                             !inputB->with_gemm_swizzled_scales;
-  const bool mxfp8_swizzled = a_mxfp8 && b_mxfp8 && inputA->with_gemm_swizzled_scales &&
-                              inputB->with_gemm_swizzled_scales;
+  // Swizzled scales: per operand, with the row pitch of the scale tensor the GEMM reads (row-wise: scale_inv.shape[0],
+  // column-wise: columnwise_scale_inv.shape[1]); TE pads it to 4 on gfx1250, not to 128.
+  auto mx_pitch = [](const Tensor *t, const void *scale) -> int {
+    if (scale == t->scale_inv.dptr && t->scale_inv.shape.size() == 2) {
+      return static_cast<int>(t->scale_inv.shape[0]);
+    }
+    if (scale == t->columnwise_scale_inv.dptr && t->columnwise_scale_inv.shape.size() == 2) {
+      return static_cast<int>(t->columnwise_scale_inv.shape[1]);
+    }
+    return 0;
+  };
+  const bool a_swizzled = inputA->with_gemm_swizzled_scales;
+  const bool b_swizzled = inputB->with_gemm_swizzled_scales;
   return kittens_mxfp8_gemm(p.A, p.B, outputD->data.dptr, p.A_scale_inv, p.B_scale_inv, m, n, k,
                             transa == CUBLAS_OP_T, transb == CUBLAS_OP_T,
-                            static_cast<int>(p.Atype), static_cast<int>(p.Btype), mxfp8_compact, mxfp8_swizzled,
+                            static_cast<int>(p.Atype), static_cast<int>(p.Btype),
                             inputBias->data.dptr, static_cast<int>(inputBias->data.dtype),
                             outputPreGelu->data.dptr, static_cast<int>(outputD->data.dtype),
-                            static_cast<int>(outputPreGelu->data.dtype), grad, alpha, beta, splitk,
-                            tile_m, tile_n, cu_count, workspace, workspaceSize, stream);
+                            static_cast<int>(outputPreGelu->data.dtype), grad, alpha, beta, cu_count,
+                            workspace, workspaceSize, stream, a_swizzled, b_swizzled,
+                            a_swizzled ? mx_pitch(inputA, p.A_scale_inv) : 0,
+                            b_swizzled ? mx_pitch(inputB, p.B_scale_inv) : 0);
 }
 #endif
 

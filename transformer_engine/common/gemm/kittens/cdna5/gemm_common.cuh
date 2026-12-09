@@ -11,8 +11,6 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
-#include <cstdlib>
-#include <string>
 #include <type_traits>
 #include <utility>
 #include "kittens.cuh"
@@ -31,7 +29,6 @@ enum struct GemmEpilogue {
     SPLIT_K,
 };
 
-constexpr int CLUSTER_DIM       = 4;
 constexpr int REDUCE_MAX_BLOCKS = 65536;
 constexpr int MAX_SPLITS        = 8;
 constexpr int WS_ALIGN          = 256;
@@ -41,25 +38,12 @@ constexpr int WGM               = 8;
 constexpr int STAGGER_U         = 64;
 constexpr int STAGGER_STEP      = 2;
 
-// 4-wave kernels (hipBLASLt-style 4 x 128x128 waves, 256x256 tile, register-resident K step pair, TDM never drains).
-// MXFP8 TN: used for the 256x256 tile when the group-major ("pre-swizzled") scales are free (the inputs carry them) or
-// when 2*M*N*K >= W4_MIN_FLOP and K >= W4_MIN_K, where the in-call swizzle of compact scales pays for itself.
-constexpr double W4_MIN_FLOP = 5.0e11;
-constexpr int W4_MIN_K       = 4096;
-// bf16 / fp16 TN: the 4-wave kernel for the 256x256 tile when K >= W4BF_MIN_K (K = 512 loses to the 8-wave kernel).
-constexpr int W4BF_MIN_K = 1024;
 // MXFP8: StaggerU key n_tile instead of m_tile for K >= STAGGER_KEY_N_MIN_K (helps long K, hurts small compact GEMMs).
 constexpr int STAGGER_KEY_N_MIN_K = 8192;
 
 // K-loop rotation (StaggerU) of a tile: (key % STAGGER_U) * STAGGER_STEP blocks, modulo k_iters - 1.
 __host__ __device__ __forceinline__ int stagger_shift(int key, int k_iters) {
     return k_iters < 3 ? 0 : key % STAGGER_U * STAGGER_STEP % (k_iters - 1);
-}
-
-// Run-time kill switch: environment variable `name` set to "0" disables (read once per name by the caller).
-inline bool env_enabled(const char *name) {
-    const char *e = std::getenv(name);
-    return e == nullptr || e[0] != '0';
 }
 
 // Compile-time loop: f(std::integral_constant<int, I>{}) for I = 0 .. N-1, in order.
@@ -70,20 +54,10 @@ __device__ __forceinline__ void static_for(F &&f) {
     }(std::make_integer_sequence<int, N>{});
 }
 
-
-// 128x128 runs 4 waves of 64x64 and two workgroups per CU; the other tiles run 8 waves, one workgroup per CU.
-constexpr int wg_threads(int bm, int bn) { return bm * bn <= 128 * 128 ? 128 : 256; }
-
 typedef int v4i __attribute__((ext_vector_type(4)));
 
-#ifdef __gfx1250_strict__
-constexpr bool ARCH_MCAST = false;
-#else
-constexpr bool ARCH_MCAST = true;
-#endif
-
 // A function rather than inline at the call site: the kernels' codegen depends on it.
-__device__ __forceinline__ int warpid_uniform() { return __builtin_amdgcn_readfirstlane(threadIdx.x >> 5); }
+__device__ __forceinline__ int warpid_uniform() { return kittens::warpid_uniform(); }
 
 struct TileCoord {
     int m;
@@ -92,13 +66,10 @@ struct TileCoord {
 };
 
 // XCD remap of the dispatch id (runs of XCD_CHUNK ids per XCD share its L2), split-major, then a raster grouped by
-// WGM tile columns. A bijection of the grid.
-__device__ __forceinline__ TileCoord workgroup_tile() {
+// WGM tile columns. A bijection of the gx x gy x gz grid. Persistent kernels pass tile id t = wg + i * (grid size, a
+// multiple of NUM_XCDS) and the tile grid: t % NUM_XCDS is still the XCD the workgroup runs on.
+__device__ __forceinline__ TileCoord tile_of(int wg, int gx, int gy, int gz) {
     constexpr int BLOCK = NUM_XCDS * XCD_CHUNK;
-    const int wg    = blockIdx.x + gridDim.x * (blockIdx.y + gridDim.y * blockIdx.z);
-    const int gx    = gridDim.x;
-    const int gy    = gridDim.y;
-    const int gz    = gridDim.z;
     const int plane = gx * gy;
     const int nwg   = plane * gz;
     const int full  = nwg / BLOCK * BLOCK;
@@ -119,6 +90,10 @@ __device__ __forceinline__ TileCoord workgroup_tile() {
     return TileCoord{r / w, n0 + r % w, id / plane};
 }
 
+__device__ __forceinline__ TileCoord workgroup_tile() {
+    return tile_of(blockIdx.x + gridDim.x * (blockIdx.y + gridDim.y * blockIdx.z), gridDim.x, gridDim.y, gridDim.z);
+}
+
 // StaggerU: physical K block of logical block it >= 1 (block 0, the partial head, never moves).
 __device__ __forceinline__ int stagger_k(int it, int shift, int k_iters) {
     const int p = it + shift;
@@ -127,7 +102,7 @@ __device__ __forceinline__ int stagger_k(int it, int shift, int k_iters) {
 
 // EPI_THREADS: threads of the workgroup storing the tile (the 4-wave kernels store a 256x256 tile with 128).
 template <int BLOCK_ROW, int BLOCK_COL, typename StT, GemmEpilogue EPILOGUE, bool ACCUMULATE, typename OutT,
-          typename AuxT, bool PLAIN_ALPHA, bool EDGE, int EPI_THREADS = wg_threads(BLOCK_ROW, BLOCK_COL)>
+          typename AuxT, bool PLAIN_ALPHA, bool EDGE, int EPI_THREADS>
 __device__ __forceinline__ void gemm_epilogue(uint32_t lds0, OutT *__restrict__ d, const AuxT *__restrict__ bias,
                                               AuxT *__restrict__ aux, float alpha, float beta, int M, int N,
                                               int m_tile, int n_tile) {
@@ -186,6 +161,46 @@ __device__ __forceinline__ void gemm_epilogue(uint32_t lds0, OutT *__restrict__ 
     }
 }
 
+// 4-wave kernels: copy the LDS-staged 256x256 tile (column c at c * STRIDE, 2-byte rows) to D (column-major, ld
+// M) for the non-edge plain epilogue. Per thread 64 columns of 16 B, software-pipelined in batches of 8: batch b + 1
+// is read from LDS before batch b is stored, so a batch's registers are reused only a batch after its stores issued
+// (gemm_epilogue's loop reuses them at once: one s_wait_xcnt 0 per 4 stores), and a uniform base + 32-bit lane
+// offset needs one 64-bit add per store instead of 64-bit multiply-adds. Needs 512 * M < 2^32 (callers check
+// M < 2^23).
+template <int THREADS, int STRIDE, typename OutT>
+__device__ __forceinline__ void w4_copy_out(uint32_t lds0, OutT *d, int M, int m_tile, int n_tile) {
+    constexpr int ROW_CHUNKS = 32;
+    constexpr int CPI        = THREADS / ROW_CHUNKS;
+    constexpr int NB         = 8;
+    constexpr int BATCHES    = 256 / CPI / NB;
+    static_assert(sizeof(OutT) == 2 && THREADS == 128 && BATCHES * NB * CPI == 256);
+    const int m8 = threadIdx.x % ROW_CHUNKS;
+    const int c0 = threadIdx.x / ROW_CHUNKS;
+    char *base = reinterpret_cast<char *>(d + (size_t(n_tile) * 256 * M + size_t(m_tile) * 256));
+    const uint32_t off0 = (uint32_t(c0) * uint32_t(M) + uint32_t(m8) * 8) * 2;
+    const uint32_t step = uint32_t(CPI) * uint32_t(M) * 2;
+    const uint32_t src0 = lds0 + c0 * STRIDE + m8 * 16;
+    v4i buf[2][NB];
+    auto load_batch = [&](auto B) {
+        constexpr int b = decltype(B)::value;
+        static_for<NB>([&](auto J) {
+            constexpr int c = b * NB + decltype(J)::value;
+            buf[b % 2][decltype(J)::value] = *lds_ptr<v4i>(src0 + c * CPI * STRIDE);
+        });
+    };
+    load_batch(std::integral_constant<int, 0>{});
+    static_for<BATCHES>([&](auto B) {
+        constexpr int b = decltype(B)::value;
+        if constexpr (b + 1 < BATCHES) {
+            load_batch(std::integral_constant<int, b + 1>{});
+        }
+        static_for<NB>([&](auto J) {
+            constexpr int c = b * NB + decltype(J)::value;
+            *reinterpret_cast<v4i *>(base + (off0 + uint32_t(c) * step)) = buf[b % 2][decltype(J)::value];
+        });
+    });
+}
+
 // All partials of an element are loaded before the first add; fixed z order keeps the sum deterministic.
 template <typename OutT, bool ACC>
 __global__ void __launch_bounds__(REDUCE_THREADS)
@@ -225,20 +240,11 @@ static void launch_reduce(const Args &args, const void *workspace, int splits) {
                        mn, splits);
 }
 
-struct TileModel {
-    double e_rect;
-    double e_lone;
-    double c0;
-    double a;
-    double b;
-};
-
 struct GemmPlan {
     GemmEpilogue epilogue;
     int splits;
     int bm;
     int bn;
-    bool mcast;
     void *workspace;
     size_t workspace_size;  // usable bytes at workspace (aligned)
     // MXFP8 4-wave path: group-major scale tensors (row pitches sr_a / sr_b) to launch it with, else w4 = false.
@@ -247,10 +253,13 @@ struct GemmPlan {
     const void *w4_scale_b;
     int w4_sr_a;
     int w4_sr_b;
+    bool w4_mn_sw;  // MXFP8 4-wave NN / NT: the MN-major operands' scales are group-major (else columnwise compact)
 };
 
+// Epilogue and workspace of a GEMM; the tile is 256x256, unsplit (the epilogue-fused GEMMs run it), and the kernels'
+// plan_tile chooses the tile and split of DEFAULT GEMMs.
 template <typename Args>
-static bool plan_gemm(const Args &args, const TileModel &model, int block_k, GemmPlan *plan) {
+static bool plan_gemm(const Args &args, GemmPlan *plan) {
     const bool bias = args.bias != nullptr;
     const bool aux  = args.aux_gelu != nullptr;
     if ((bias && aux && args.bias_dtype != args.aux_dtype) || (args.grad && bias && aux)) {
@@ -262,64 +271,15 @@ static bool plan_gemm(const Args &args, const TileModel &model, int block_k, Gem
     } else if (bias || aux) {
         epilogue = !aux ? GemmEpilogue::BIAS : bias ? GemmEpilogue::GELU_AUX_BIAS : GemmEpilogue::GELU_AUX;
     }
-    if (args.transa && epilogue == GemmEpilogue::DEFAULT && args.beta == 0.f && args.out_dtype != KITTENS_FLOAT32 &&
-        args.alpha != 1.f) {
-        return false;
-    }
 
     const uintptr_t ws_raw = reinterpret_cast<uintptr_t>(args.workspace);
     const uintptr_t ws     = (ws_raw + WS_ALIGN - 1) & ~uintptr_t(WS_ALIGN - 1);
     const size_t pad         = ws - ws_raw;
     const size_t ws_size     = args.workspace_size > pad ? args.workspace_size - pad : 0;
-    const size_t split_bytes = size_t(args.M) * args.N * sizeof(float);
     plan->epilogue = epilogue;
     plan->splits   = 1;
     plan->bm       = 256;
     plan->bn       = 256;
-    // DEFAULT: NVTE_HK_TILE / NVTE_HK_SPLITK force the tile / split (an invalid split falls back to 1), else the
-    // tile x split minimizing busiest-CU runs x per-tile time plus the split-K reduction (model).
-    if (epilogue == GemmEpilogue::DEFAULT) {
-        const int max_splits = args.M % 8 == 0 ? int(std::min<size_t>(ws_size / split_bytes, MAX_SPLITS)) : 1;
-        const int cu         = std::max(args.cu_count, 1);
-        if (args.splitk != 0) {
-            plan->splits = args.splitk <= args.K / block_k && args.splitk <= max_splits ? args.splitk : 1;
-        }
-        if (args.tile_m != 0) {
-            plan->bm = args.tile_m;
-            plan->bn = args.tile_n;
-        }
-        if (args.tile_m == 0 && args.splitk == 0) {
-            const int tm[4] = {256, 128, 256, 128};
-            const int tn[4] = {256, 256, 128, 128};
-            const int ts[6] = {1, 2, 3, 4, 6, 8};
-            const int nb    = kittens::ceil_div(args.K, block_k);
-            double best = 0;
-            for (int t = 0; t < 4; t++) {
-                for (int s : ts) {
-                    if (s > 1 && (s > args.K / block_k || s > max_splits)) {
-                        continue;
-                    }
-                    const int64_t wg =
-                        int64_t(kittens::ceil_div(args.M, tm[t])) * kittens::ceil_div(args.N, tn[t]) * s;
-                    const int64_t busy = (wg + cu - 1) / cu;
-                    double runs = t == 0 ? double(busy) : double(busy) / model.e_rect;
-                    if (t == 3) {
-                        runs = double(busy - busy % 2) / model.e_rect + double(busy % 2) / model.e_lone;
-                    }
-                    double time = runs * tm[t] * tn[t] / 65536.0 * (kittens::ceil_div(nb, s) + model.c0);
-                    if (s > 1) {
-                        time += model.a * s * double(args.M) * args.N / cu / 65536.0 + model.b;
-                    }
-                    if (best == 0 || time < best) {
-                        best         = time;
-                        plan->bm     = tm[t];
-                        plan->bn     = tn[t];
-                        plan->splits = s;
-                    }
-                }
-            }
-        }
-    }
     plan->workspace      = reinterpret_cast<void *>(ws);
     plan->workspace_size = ws_size;
     plan->w4             = false;
@@ -327,11 +287,7 @@ static bool plan_gemm(const Args &args, const TileModel &model, int block_k, Gem
     plan->w4_scale_b     = nullptr;
     plan->w4_sr_a        = 0;
     plan->w4_sr_b        = 0;
-#ifdef NVTE_HK_GFX1250_MCAST
-    plan->mcast = NVTE_HK_GFX1250_MCAST != 0;
-#else
-    plan->mcast = transformer_engine::cuda::sm_arch_name().find("-strict") == std::string::npos;
-#endif
+    plan->w4_mn_sw       = false;
     return true;
 }
 

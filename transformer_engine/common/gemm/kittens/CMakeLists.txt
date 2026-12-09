@@ -91,9 +91,6 @@ else()
                      FLAGS -gline-tables-only)
 
     set(_cdna5_flags "SHELL:-mllvm -amdgpu-expert-scheduling-mode")
-    if(DEFINED ENV{NVTE_HK_GFX1250_MCAST})
-        list(APPEND _cdna5_flags -DNVTE_HK_GFX1250_MCAST=$ENV{NVTE_HK_GFX1250_MCAST})
-    endif()
 
     # ROCm 10.3's pre-RA optimizations make the MXFP8 kernels spill VGPRs for gfx1250-strict (all 256x256 instances,
     # about half the MXFP8 throughput). Disabling them keeps every cdna5 kernel spill-free with expert scheduling and

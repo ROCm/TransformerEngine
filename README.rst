@@ -363,7 +363,6 @@ To select the backend, use NVTE_ROCM_USE_HIPBLASLT environment variable which ca
 The default is 0 on gfx950. On gfx1250, the default is 1, except for these MXFP8 GEMMs, which use HipKittens.
 NVTE_ROCM_USE_HIPBLASLT_MXFP8 is deprecated; NVTE_ROCM_USE_HIPBLASLT_MXFP8=1 is equivalent to NVTE_ROCM_USE_HIPBLASLT=1.
 hipBLASLt algorithm selection (TE_HIPBLASLT_ALGO_LOAD and TE_HIPBLASLT_ALGO_SAVE) only applies to GEMMs that run on hipBLASLt.
-On gfx1250, NVTE_HK_SPLITK sets the number of K splits of the HipKittens GEMMs: auto (default) or a number, where 0 and 1 disable split-K.
 
 MXFP4 GEMM support on ROCm (gfx95x only)
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
