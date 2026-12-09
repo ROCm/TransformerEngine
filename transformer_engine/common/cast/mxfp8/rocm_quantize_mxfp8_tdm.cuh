@@ -96,7 +96,9 @@ __device__ __forceinline__ float quantize_band_rowwise(const band_t<IType> &in, 
     if constexpr (IS_2D) {
       biased_exponent = tile_exponent(tile_exponents, lane_offset_X);
     } else {
-      float thread_amax = 0;
+      // Initial amax as NaN, which loses all comparisons unless the other value is also NaN,
+      // so per-block amax will be NaN if all values in the block are NaN.
+      float thread_amax = __int_as_float(0x7FC00000);
 #pragma unroll
       for (int j = 0; j < ELEMS; j++) {
         thread_amax = fmaxf(thread_amax, fabsf(static_cast<float>(x.data.elt[j])));
@@ -151,7 +153,12 @@ __device__ __forceinline__ float quantize_band_colwise(const band_t<IType> &in, 
                                                        const size_t valid_cols,
                                                        const uint32_t tile_exponents = 0) {
   const int lane_offset_X = (threadIdx.x % WAVE_SIZE) * COLS_PER_LANE;
-  float col_amax[COLS_PER_LANE] = {};
+  // NaN-seeded as in quantize_band_rowwise; the lane's amax below still ignores NaN.
+  float col_amax[COLS_PER_LANE];
+#pragma unroll
+  for (int i = 0; i < COLS_PER_LANE; i++) {
+    col_amax[i] = __int_as_float(0x7FC00000);
+  }
   if constexpr (!IS_2D) {
     band_column_amaxes(in, col_amax);
   }
@@ -271,9 +278,14 @@ __device__ __forceinline__ void quantize_chunk(
     uint32_t tile_exponents = 0;
     if constexpr (IS_2D) {
       constexpr int TILE_LANES = TILE_2D / COLS_PER_LANE;  // 8
-      float col_amax[COLS_PER_LANE] = {};
+      // NaN-seeded so that an all-NaN tile gets the NaN scale; amax below still ignores NaN.
+      float col_amax[COLS_PER_LANE];
+#pragma unroll
+      for (int i = 0; i < COLS_PER_LANE; i++) {
+        col_amax[i] = __int_as_float(0x7FC00000);
+      }
       band_column_amaxes(in, col_amax);
-      float lane_amax = 0;
+      float lane_amax = __int_as_float(0x7FC00000);
 #pragma unroll
       for (int i = 0; i < COLS_PER_LANE; i++) {
         lane_amax = fmaxf(lane_amax, col_amax[i]);
