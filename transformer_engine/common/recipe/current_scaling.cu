@@ -40,7 +40,11 @@ template <int BLOCK_THREADS>
 __global__ void amax_final_reduce(const float* __restrict__ block_amax,
                                   float* __restrict__ global_amax,
                                   float* __restrict__ columnwise_amax,
-                                  int num_blocks) {
+                                  int num_blocks, const float* __restrict__ noop_ptr) {
+  // amax_kernel skipped writing block_amax, so it holds stale values.
+  if (noop_ptr != nullptr && noop_ptr[0] == 1.0f) {
+    return;
+  }
   float val = 0.f;
 
   for (int i = threadIdx.x; i < num_blocks; i += BLOCK_THREADS) {
@@ -203,7 +207,7 @@ void launch_amax_kernel(const InputType *input, float *amax, const size_t N,
     dim3 fr_grid(1);
 
     amax_final_reduce<FINAL_REDUCE_THREADS><<<fr_grid, fr_block, 0, stream>>>(
-        block_amax, amax, columnwise_amax, static_cast<int>(num_blocks));
+        block_amax, amax, columnwise_amax, static_cast<int>(num_blocks), noop_ptr);
   }
 #endif
 
