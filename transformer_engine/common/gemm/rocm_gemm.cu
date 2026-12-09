@@ -9,6 +9,7 @@
 #include <transformer_engine/transpose.h>
 #include <transformer_engine/transformer_engine.h>
 #include <map>
+#include <set>
 #include <unistd.h>
 #include <vector>
 #include <forward_list>
@@ -31,7 +32,6 @@
 #include "../util/cuda_runtime.h"
 #include "../util/vectorized_pointwise.h"
 #include "../util/logging.h"
-#include "rocm_fp4_e2m1_table.h"
 
 #ifdef USE_HIPKITTENS_GEMM
 #include "kittens/kittens_common.h"
@@ -335,10 +335,7 @@ Tensor make_mxfp8_rowwise_from_columnwise(const Tensor& input, std::vector<void*
   return output;
 }
 
-// FP4 e2m1 lookup table
-__device__ constexpr float kFP4E2M1Table[16] = NVTE_ROCM_FP4_E2M1_VALUES;
-
-// Dequantize FP4 (e2m1) packed data with FP8 e4m3 block scales to BF16.
+// Dequantize FP4 (e2m1) packed data with FP8 (E4M3 or UE5M3) block scales to BF16.
 // Only applies block scales: output = fp4_value * block_scale.
 // The per-tensor amax correction is applied separately via the GEMM alpha scalar.
 //
@@ -348,55 +345,83 @@ __device__ constexpr float kFP4E2M1Table[16] = NVTE_ROCM_FP4_E2M1_VALUES;
 // Scale layout: 2D tensor of shape {num_rows_padded, scale_stride} where
 // scale_stride = roundup(num_cols / 16, 4).  Each scale covers a block of 16
 // consecutive elements along the fast (column) dimension.
-__global__ void dequant_fp4_to_bf16_kernel(
-    const uint8_t* __restrict__ data,
-    const fp8e4m3* __restrict__ scale_inv,
-    hip_bfloat16* __restrict__ output,
-    int64_t total_elements,
-    int64_t num_cols,
-    int64_t scale_stride)
+//
+// Each thread converts one such block: 8 bytes of FP4 in, one scale decode, 32 bytes of BF16 out.
+template <typename ScaleType>
+__global__ void __launch_bounds__(256) dequant_fp4_to_bf16_kernel(
+    const uint2* __restrict__ data,
+    const ScaleType* __restrict__ scale_inv,
+    uint4* __restrict__ output,
+    uint64_t num_blocks,
+    uint64_t blocks_per_row,
+    uint64_t scale_stride)
 {
-  // Process 2 elements (1 byte) per iteration for coalesced access
-  const int64_t pair_idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  const int64_t total_pairs = total_elements / 2;
-  if (pair_idx >= total_pairs) return;
+  using fp32x2 = float __attribute__((ext_vector_type(2)));
+  using bf16x2 = __bf16 __attribute__((ext_vector_type(2)));
 
-  const uint8_t byte = data[pair_idx];
-  const uint8_t lo_nibble = byte & 0xF;
-  const uint8_t hi_nibble = byte >> 4;
+  const uint64_t block = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (block >= num_blocks) {
+    return;
+  }
+  uint64_t scale_idx = block;
+  if (scale_stride != blocks_per_row) {
+    const uint64_t row = block / blocks_per_row;
+    scale_idx = row * scale_stride + (block - row * blocks_per_row);
+  }
 
-  const int64_t elem_base = pair_idx * 2;
-  const int64_t row0 = elem_base / num_cols;
-  const int64_t col0 = elem_base % num_cols;
-  const int64_t row1 = (elem_base + 1) / num_cols;
-  const int64_t col1 = (elem_base + 1) % num_cols;
-  const float s0 = static_cast<float>(scale_inv[row0 * scale_stride + col0 / 16]);
-  const float s1 = static_cast<float>(scale_inv[row1 * scale_stride + col1 / 16]);
+  // E2M1 magnitudes are k/2 with k in {0, 1, 2, 3, 4, 6, 8, 12}, one k per nibble of 0xC8643210.
+  // k * (scale/2) rounds once, exactly like the table value times the scale.
+  const float half_scale = 0.5f * static_cast<float>(scale_inv[scale_idx]);
+  auto dequant = [half_scale](uint32_t nibble) {
+    const float mag = static_cast<float>((0xC8643210u >> ((nibble & 7u) * 4)) & 0xFu) * half_scale;
+    return __uint_as_float(__float_as_uint(mag) ^ ((nibble & 8u) << 28));
+  };
 
-  output[elem_base]     = static_cast<hip_bfloat16>(kFP4E2M1Table[lo_nibble] * s0);
-  output[elem_base + 1] = static_cast<hip_bfloat16>(kFP4E2M1Table[hi_nibble] * s1);
+  const uint2 packed = data[block];
+  uint32_t out[8];
+#pragma unroll
+  for (int i = 0; i < 8; ++i) {
+    const uint32_t byte = ((i < 4 ? packed.x : packed.y) >> (8 * (i % 4))) & 0xFFu;
+    const fp32x2 pair{dequant(byte & 0xFu), dequant(byte >> 4)};
+    out[i] = __builtin_bit_cast(uint32_t, __builtin_convertvector(pair, bf16x2));
+  }
+  output[2 * block]     = make_uint4(out[0], out[1], out[2], out[3]);
+  output[2 * block + 1] = make_uint4(out[4], out[5], out[6], out[7]);
 }
 
-// Launch helper for dequant kernel
+// Launch helper for dequant kernel. The output must be 16-byte aligned (see dequant_fp4_gemm_inputs).
 static void launch_dequant_fp4_to_bf16(
-    const void* data, const void* scale_inv,
+    const void* data, const void* scale_inv, DType scale_dtype,
     void* output, int64_t total_elements,
     int64_t num_cols, int64_t scale_stride,
     hipStream_t stream)
 {
+  NVTE_CHECK(num_cols % 16 == 0, "NVFP4 GEMM requires the FP4 row length (", num_cols,
+             ") to be a multiple of 16.");
+  NVTE_CHECK(reinterpret_cast<uintptr_t>(data) % 8 == 0, "NVFP4 GEMM requires 8-byte aligned FP4 data.");
   constexpr int kBlockSize = 256;
-  const int64_t total_pairs = total_elements / 2;
-  const int64_t num_blocks = (total_pairs + kBlockSize - 1) / kBlockSize;
+  const int64_t num_scale_blocks = total_elements / 16;
+  const int64_t num_blocks = (num_scale_blocks + kBlockSize - 1) / kBlockSize;
 
-  dequant_fp4_to_bf16_kernel<<<num_blocks, kBlockSize, 0, stream>>>(
-      reinterpret_cast<const uint8_t*>(data),
-      reinterpret_cast<const fp8e4m3*>(scale_inv),
-      reinterpret_cast<hip_bfloat16*>(output),
-      total_elements, num_cols, scale_stride);
+  if (scale_dtype == DType::kFloat8UE5M3) {
+    dequant_fp4_to_bf16_kernel<<<num_blocks, kBlockSize, 0, stream>>>(
+        reinterpret_cast<const uint2*>(data),
+        reinterpret_cast<const fp8ue5m3*>(scale_inv),
+        reinterpret_cast<uint4*>(output),
+        num_scale_blocks, num_cols / 16, scale_stride);
+  } else {
+    NVTE_CHECK(scale_dtype == DType::kFloat8E4M3, "Unsupported NVFP4 scale dtype ",
+               to_string(scale_dtype));
+    dequant_fp4_to_bf16_kernel<<<num_blocks, kBlockSize, 0, stream>>>(
+        reinterpret_cast<const uint2*>(data),
+        reinterpret_cast<const fp8e4m3*>(scale_inv),
+        reinterpret_cast<uint4*>(output),
+        num_scale_blocks, num_cols / 16, scale_stride);
+  }
 }
 
 // Compute per-row alpha vector on device for NVFP4 GEMM:
-//   alpha_out[i] = alpha_in * amax_A * amax_B / (fp4_max^2 * fp8_max^2)  for i in [0, m)
+//   alpha_out[i] = alpha_in * amax_A * amax_B / (fp4_max^2 * fp8_max_A * fp8_max_B)  for i in [0, m)
 // Used with HIPBLASLT_POINTER_MODE_ALPHA_DEVICE_VECTOR_BETA_HOST, which
 // expects a device vector of length m for alpha, while beta stays on the host.
 // A null amax (second-level scale disabled) means a unit global scale: amax = fp4_max * fp8_max.
@@ -420,7 +445,8 @@ __global__ void compute_fp4_alpha_vector_kernel(float alpha_in, const float* __r
 // [dim x 8] row-major with block stride 8 (one 128-element K-tile == 8 blocks of 16), dim rows tall
 // (NOT padded to 128). Iterating over the OUTPUT writes every byte once -- valid scale or 0 for the
 // padded blocks of the last K-tile -- so no separate zeroing memset is needed. Both operands are
-// processed in one grid; thread 0 also writes c0 = alpha * amax_A * amax_B / (fp4_max^2 fp8_max^2).
+// processed in one grid; thread 0 also writes
+// c0 = alpha * amax_A * amax_B / (fp4_max^2 * fp8_max_A * fp8_max_B).
 __global__ void nvfp4_prep_kernel(const uint8_t* __restrict__ inA, uint8_t* __restrict__ outA,
                                   int dimA, int in_strideA, const uint8_t* __restrict__ inB,
                                   uint8_t* __restrict__ outB, int dimB, int in_strideB, int k_scale,
@@ -613,33 +639,28 @@ GemmParam CanonicalizeGemmInput(const transformer_engine::Tensor &A, const cubla
   return ret;
 }
 
-// Prepare a native (gfx1250) NVFP4 hipBLASLt GEMM: swizzle the block scales and fold the per-tensor
-// amax correction into a HOST scalar alpha.
+// Prepare a native (gfx1250) NVFP4 hipBLASLt GEMM: swizzle the block scales and compute the
+// per-tensor amax correction on device.
 //
-// hipBLASLt applies the FP8 (E4M3) block scales but has no NVFP4 solution that accepts a device
-// alpha, so the per-tensor (global) correction cannot ride on a device alpha the way the CUDA path
-// does. A single fused kernel swizzles both operands' scales and forms
-//   c0 = alpha * amax_A * amax_B / (fp4_max^2 * fp8_max^2)
-// on device; only that scalar is copied back to the host. The GEMM then computes c0*(A*B) + beta*C
-// in its fp32 accumulator with a single round to the output dtype (matching the reference addmm).
-// No post-GEMM scaling or C copy is needed.
-//
-// FIXME(AIHPBLAS-3571): the host-scalar-alpha detour (device->host c0 copy + stream sync) only
-// exists because hipBLASLt has no NVFP4 device-alpha solution. Once
-// https://amd-hub.atlassian.net/browse/AIHPBLAS-3571 is fixed, pass c0 as a device scalar alpha and
-// drop the c0 readback / hipStreamSynchronize below.
+// hipBLASLt applies the FP8 (E4M3) block scales. A single fused kernel swizzles both operands'
+// scales and forms
+//   c0 = alpha * amax_A * amax_B / (fp4_max^2 * fp8_max_A * fp8_max_B)
+// in device memory. c0 is then used as the GEMM alpha, so the GEMM computes c0*(A*B) + beta*C in
+// its fp32 accumulator with a single round to the output dtype (matching the reference addmm).
+// No post-GEMM scaling or C copy is needed. hipblaslt_gemm() passes c0 as a device scalar alpha
+// when hipBLASLt has a matching solution and otherwise reads it back to the host.
 static void setup_nvfp4_gemm_native(
     const transformer_engine::Tensor& inputA, cublasOperation_t transa,
     const transformer_engine::Tensor& inputB, cublasOperation_t transb,
     int m, int n, int k, float alpha_in,
-    void* workspace, size_t& workspaceSize, float* alpha_out,
+    void* workspace, size_t& workspaceSize, const float** c0_dev_out,
     const void** a_scale_swz_out, const void** b_scale_swz_out,
     hipStream_t stream) {
 
   const float fp4_max = 6.0f;
-  // Read the bound per operand: 4over6 tensors carry 256, not 448.
-  const float fp8_max_A = te_fp8_fnuz() ? 240.0f : static_cast<float>(inputA.get_nvfp4_scale_max());
-  const float fp8_max_B = te_fp8_fnuz() ? 240.0f : static_cast<float>(inputB.get_nvfp4_scale_max());
+  // 4over6 tensors carry an E4M3 bound of 256, not 448.
+  const float fp8_max_A = static_cast<float>(inputA.get_nvfp4_scale_max());
+  const float fp8_max_B = static_cast<float>(inputB.get_nvfp4_scale_max());
   const float factor_inv = 1.0f / (fp4_max * fp4_max * fp8_max_A * fp8_max_B);
 
   const float* amax_A = (transa == CUBLAS_OP_T)
@@ -681,15 +702,11 @@ static void setup_nvfp4_gemm_native(
   float* c0_dev = reinterpret_cast<float*>(base + res_a + res_b);
 
   // One fused launch swizzles both operands' scales (padding written inline, no memset) and forms
-  // c0 on device; a single 4-byte copy then brings c0 to the host for the GEMM's host scalar alpha.
+  // c0 on device.
   launch_nvfp4_prep(a_sinv.dptr, swz_a, m, static_cast<int>(a_sinv.shape[1]), b_sinv.dptr, swz_b, n,
                     static_cast<int>(b_sinv.shape[1]), k_scale, num_ktiles, amax_A, amax_B,
                     fp4_max * fp8_max_A, fp4_max * fp8_max_B, alpha_in, factor_inv, c0_dev, stream);
-  float host_c0 = 0.0f;
-  // FIXME(AIHPBLAS-3571): drop this c0 readback + sync once hipBLASLt supports NVFP4 device alpha.
-  NVTE_CHECK_CUDA(hipMemcpyAsync(&host_c0, c0_dev, sizeof(float), hipMemcpyDeviceToHost, stream));
-  NVTE_CHECK_CUDA(hipStreamSynchronize(stream));
-  *alpha_out = host_c0;
+  *c0_dev_out = c0_dev;
   *a_scale_swz_out = swz_a;
   *b_scale_swz_out = swz_b;
 }
@@ -711,8 +728,8 @@ static void dequant_fp4_gemm_inputs(
 
   const float fp4_max = 6.0f;
   // Read the bound per operand as upstream does: 4over6 tensors carry 256, not 448.
-  const float fp8_max_A = te_fp8_fnuz() ? 240.0f : static_cast<float>(inputA.get_nvfp4_scale_max());
-  const float fp8_max_B = te_fp8_fnuz() ? 240.0f : static_cast<float>(inputB.get_nvfp4_scale_max());
+  const float fp8_max_A = static_cast<float>(inputA.get_nvfp4_scale_max());
+  const float fp8_max_B = static_cast<float>(inputB.get_nvfp4_scale_max());
   const float factor_inv = 1.0f / (fp4_max * fp4_max * fp8_max_A * fp8_max_B);
 
   const float* amax_A = (transa == CUBLAS_OP_T)
@@ -722,26 +739,31 @@ static void dequant_fp4_gemm_inputs(
       ? reinterpret_cast<const float*>(inputB.amax.dptr)
       : reinterpret_cast<const float*>(inputB.columnwise_amax.dptr);
 
-  // Compute total extra bytes needed from the workspace:
+  // Compute total extra bytes needed from the workspace, each region rounded up to 16 bytes
+  // (the dequant kernel stores 16-byte vectors):
   //   alpha vector:  m * sizeof(float)
   //   dequant A:     m * k * sizeof(bf16)   (if A is FP4)
   //   dequant B:     k * n * sizeof(bf16)   (if B is FP4)
-  const size_t alpha_vec_bytes = static_cast<size_t>(m) * sizeof(float);
+  constexpr size_t kRegionAlign = 16;
+  auto align_up = [](size_t bytes) { return (bytes + kRegionAlign - 1) / kRegionAlign * kRegionAlign; };
+  const size_t alpha_vec_bytes = align_up(static_cast<size_t>(m) * sizeof(float));
   const size_t a_bf16_bytes = is_fp4_dtype(param.Atype)
-      ? static_cast<size_t>(m) * k * sizeof(hip_bfloat16) : 0;
+      ? align_up(static_cast<size_t>(m) * k * sizeof(hip_bfloat16)) : 0;
   const size_t b_bf16_bytes = is_fp4_dtype(param.Btype)
-      ? static_cast<size_t>(k) * n * sizeof(hip_bfloat16) : 0;
+      ? align_up(static_cast<size_t>(k) * n * sizeof(hip_bfloat16)) : 0;
   const size_t fp4_total_bytes = alpha_vec_bytes + a_bf16_bytes + b_bf16_bytes;
-  NVTE_CHECK(workspaceSize >= fp4_total_bytes,
+  const uintptr_t ws_begin = reinterpret_cast<uintptr_t>(workspace);
+  const uintptr_t ws_end = (ws_begin + workspaceSize) / kRegionAlign * kRegionAlign;
+  NVTE_CHECK(ws_end >= ws_begin + fp4_total_bytes,
              "NVFP4 GEMM requires at least ", fp4_total_bytes, " bytes workspace (",
              fp4_total_bytes / (1024 * 1024), " MiB) for alpha vector + BF16 dequant buffers, "
              "but only ", workspaceSize, " bytes (", workspaceSize / (1024 * 1024),
              " MiB) available. Increase the cuBLAS workspace size.");
 
-  // Carve regions from the end of the workspace.
+  // Carve regions from the (16-byte aligned) end of the workspace.
   // Layout: [cublas workspace ... | alpha_vec | dequant_a | dequant_b]
-  workspaceSize = (workspaceSize / sizeof(float)) * sizeof(float) - fp4_total_bytes;
-  uint8_t* ws_ptr = reinterpret_cast<uint8_t*>(workspace) + workspaceSize;
+  workspaceSize = ws_end - fp4_total_bytes - ws_begin;
+  uint8_t* ws_ptr = reinterpret_cast<uint8_t*>(ws_end - fp4_total_bytes);
 
   float* device_alpha_vec = reinterpret_cast<float*>(ws_ptr);
   ws_ptr += alpha_vec_bytes;
@@ -768,7 +790,7 @@ static void dequant_fp4_gemm_inputs(
     const int64_t num_cols = use_rowwise ? input.data.shape.back()
                                         : input.columnwise_data.shape.back();
     const int64_t scale_stride = (sinv.shape.size() >= 2) ? sinv.shape[1] : (num_cols / 16);
-    launch_dequant_fp4_to_bf16(op_data, op_scale_inv, bf16_buf,
+    launch_dequant_fp4_to_bf16(op_data, op_scale_inv, sinv.dtype, bf16_buf,
                                rows * cols, num_cols, scale_stride, stream);
     op_data = bf16_buf;
     op_type = DType::kBFloat16;
@@ -781,6 +803,58 @@ static void dequant_fp4_gemm_inputs(
   stage_fp4_operand(param.Btype, param.B, param.B_scale_inv,
                     inputB, transb == CUBLAS_OP_N, k, n, b_bf16_bytes);
 }
+
+#if (HIPBLASLT_VERSION_MAJOR > 1) || (HIPBLASLT_VERSION_MAJOR == 1 && HIPBLASLT_VERSION_MINOR >= 3)
+// Whether hipBLASLt has native UE5M3 NVFP4 kernels for this output type. A small TN problem that
+// allows no workspace answers it for every GEMM, so the result is cached per (device, output type).
+static bool nvfp4_ue5m3_native_available(hipblasLtHandle_t handle, int device_id,
+                                         hipDataType d_type) {
+  static std::mutex mutex;
+  static std::map<std::pair<int, int>, bool> cache;
+  std::lock_guard<std::mutex> lock(mutex);
+  const auto key = std::make_pair(device_id, static_cast<int>(d_type));
+  if (auto it = cache.find(key); it != cache.end()) {
+    return it->second;
+  }
+
+  constexpr int dim = 256;
+  hipblasLtMatrixLayout_t a_desc, b_desc, d_desc;
+  NVTE_CHECK_HIPBLASLT(hipblasLtMatrixLayoutCreate(&a_desc, HIP_R_4F_E2M1, dim, dim, dim));
+  NVTE_CHECK_HIPBLASLT(hipblasLtMatrixLayoutCreate(&b_desc, HIP_R_4F_E2M1, dim, dim, dim));
+  NVTE_CHECK_HIPBLASLT(hipblasLtMatrixLayoutCreate(&d_desc, d_type, dim, dim, dim));
+  hipblasLtMatmulDesc_t op_desc;
+  NVTE_CHECK_HIPBLASLT(hipblasLtMatmulDescCreate(&op_desc, HIPBLAS_COMPUTE_32F, HIP_R_32F));
+  const hipblasOperation_t trans_a = HIPBLAS_OP_T;
+  const hipblasOperation_t trans_b = HIPBLAS_OP_N;
+  const hipblasLtMatmulMatrixScale_t scale_mode = HIPBLASLT_MATMUL_MATRIX_SCALE_VEC16_UE5M3_EXT;
+  NVTE_CHECK_HIPBLASLT(hipblasLtMatmulDescSetAttribute(op_desc, HIPBLASLT_MATMUL_DESC_TRANSA,
+                                                       &trans_a, sizeof(trans_a)));
+  NVTE_CHECK_HIPBLASLT(hipblasLtMatmulDescSetAttribute(op_desc, HIPBLASLT_MATMUL_DESC_TRANSB,
+                                                       &trans_b, sizeof(trans_b)));
+  NVTE_CHECK_HIPBLASLT(hipblasLtMatmulDescSetAttribute(op_desc, HIPBLASLT_MATMUL_DESC_A_SCALE_MODE,
+                                                       &scale_mode, sizeof(scale_mode)));
+  NVTE_CHECK_HIPBLASLT(hipblasLtMatmulDescSetAttribute(op_desc, HIPBLASLT_MATMUL_DESC_B_SCALE_MODE,
+                                                       &scale_mode, sizeof(scale_mode)));
+  hipblasLtMatmulPreference_t pref;
+  NVTE_CHECK_HIPBLASLT(hipblasLtMatmulPreferenceCreate(&pref));
+  const size_t no_workspace = 0;
+  NVTE_CHECK_HIPBLASLT(hipblasLtMatmulPreferenceSetAttribute(
+      pref, HIPBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &no_workspace, sizeof(no_workspace)));
+  hipblasLtMatmulHeuristicResult_t result{};
+  int count = 0;
+  const bool available =
+      hipblasLtMatmulAlgoGetHeuristic(handle, op_desc, a_desc, b_desc, d_desc, d_desc, pref, 1,
+                                      &result, &count) == HIPBLAS_STATUS_SUCCESS &&
+      count > 0;
+  NVTE_CHECK_HIPBLASLT(hipblasLtMatmulPreferenceDestroy(pref));
+  NVTE_CHECK_HIPBLASLT(hipblasLtMatmulDescDestroy(op_desc));
+  NVTE_CHECK_HIPBLASLT(hipblasLtMatrixLayoutDestroy(d_desc));
+  NVTE_CHECK_HIPBLASLT(hipblasLtMatrixLayoutDestroy(b_desc));
+  NVTE_CHECK_HIPBLASLT(hipblasLtMatrixLayoutDestroy(a_desc));
+  cache[key] = available;
+  return available;
+}
+#endif
 
 
 static class HandlePool {
@@ -1105,6 +1179,7 @@ public:
     int index;
     size_t ws_size_min;
     size_t ws_size_max;
+    bool device_scalar_alpha = false;  // Native NVFP4: algo was selected with a device scalar alpha
     Algo(): algo(), index(-1), algoId(), ws_size_min(0), ws_size_max(0) {}
     Algo(int idx, int64_t id, size_t ws_min, size_t ws_max): algo(), index(idx), algoId(id), ws_size_min(ws_min), ws_size_max(ws_max) {}
     inline bool hasId() { return index>=0; } const
@@ -1158,7 +1233,7 @@ public:
 
     //Merge to adjusted entry if possible
     auto* pentry = find_(cfg, ws_size_min - 1, ws_size_min);
-    if (pentry && pentry->algoId == algo.algoId)
+    if (pentry && pentry->algoId == algo.algoId && pentry->device_scalar_alpha == algo.device_scalar_alpha)
     {
       pentry->algo = algo.algo;
       pentry->ws_size_max = ws_size_max;
@@ -1194,7 +1269,7 @@ protected:
     fs << "dev_cap" << "m" << "n"  << "k" << "trans_a" << "trans_b" 
     << "type_a" << "type_b" << "type_d" << "bias_type" << "aux_type"
     << "lda" << "ldb" << "ldd" << "scale_mode" << "epi" << "comp" << "scale_type"
-    << "fp4_alpha" << "ws_min" << "ws_max" << "algo_id" << "aidx";
+    << "fp4_alpha" << "dev_scalar_alpha" << "ws_min" << "ws_max" << "algo_id" << "aidx";
   }
   
   void load_()
@@ -1273,7 +1348,8 @@ protected:
       std::getline(is, comp, csv_sep);
       std::getline(is, scale, csv_sep);
       int fp4_alpha = 0;
-      is >> fp4_alpha >> c >> ws_min >> c >> ws_max >> c >> algo_id >> c >> algo_idx;
+      int dev_scalar_alpha = 0;
+      is >> fp4_alpha >> c >> dev_scalar_alpha >> c >> ws_min >> c >> ws_max >> c >> algo_id >> c >> algo_idx;
       cfg.fp4_alpha_device_vector = (fp4_alpha != 0);
   
       if (is.bad())
@@ -1333,7 +1409,9 @@ protected:
           continue;
       }
 
-      d.emplace(cfg, Algo(algo_idx, algo_id, ws_min, ws_max));
+      Algo algo(algo_idx, algo_id, ws_min, ws_max);
+      algo.device_scalar_alpha = (dev_scalar_alpha != 0);
+      d.emplace(cfg, algo);
     }
   }
 
@@ -1410,6 +1488,7 @@ protected:
       << cfg.lda << cfg.ldb << cfg.ldd << cfg.scaling_mode << epilogueNameMapper.getName(cfg.epilogue)
       << computeNameMapper.getName(HIPBLAS_COMPUTE_32F) << typeNameMapper.getName(HIP_R_32F)
       << (cfg.fp4_alpha_device_vector ? 1 : 0)
+      << (algo.device_scalar_alpha ? 1 : 0)
       << algo.ws_size_min << algo.ws_size_max << algo.algoId << algo.index
       << csv_helper::end() << "\n";
   }
@@ -1455,6 +1534,64 @@ static void init_hipblaslt_handles(hipblasLtHandle_t* hipblaslt_handles) {
   }
 }
 
+// Select device scalar alpha for a native NVFP4 GEMM if hipBLASLt has a kernel for this config (not all
+// NVFP4 kernels support it yet). `cached` is the mode stored with a known algo and is applied as is; without
+// one, hipBLASLt is probed. Returns false and leaves host pointer mode otherwise.
+static bool use_device_scalar_alpha(hipblasLtHandle_t handle, hipblasLtMatmulDesc_t operationDesc,
+                                    hipblasLtMatrixLayout_t Adesc, hipblasLtMatrixLayout_t Bdesc,
+                                    hipblasLtMatrixLayout_t Ddesc, size_t workspaceSize,
+                                    const GemmAlgoCache::Key& cfg, std::optional<bool> cached) {
+#ifdef NVTE_HIPBLASLT_DEVICE_SCALAR_ALPHA
+  if (cached.has_value() && !*cached) {
+    return false;
+  }
+  int32_t pointer_mode = HIPBLASLT_POINTER_MODE_ALPHA_DEVICE_SCALAR_BETA_HOST_EXT;
+  NVTE_CHECK_HIPBLASLT(hipblasLtMatmulDescSetAttribute(
+      operationDesc, HIPBLASLT_MATMUL_DESC_POINTER_MODE, &pointer_mode, sizeof(pointer_mode)));
+  if (cached.has_value()) {
+    return true;
+  }
+
+  hipblasLtMatmulPreference_t preference = nullptr;
+  NVTE_CHECK_HIPBLASLT(hipblasLtMatmulPreferenceCreate(&preference));
+  NVTE_CHECK_HIPBLASLT(hipblasLtMatmulPreferenceSetAttribute(
+      preference, HIPBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &workspaceSize, sizeof(workspaceSize)));
+  hipblasLtMatmulHeuristicResult_t result;
+  int count = 0;
+  const hipblasStatus_t status = hipblasLtMatmulAlgoGetHeuristic(
+      handle, operationDesc, Adesc, Bdesc, Ddesc, Ddesc, preference, 1, &result, &count);
+  NVTE_CHECK_HIPBLASLT(hipblasLtMatmulPreferenceDestroy(preference));
+  if (status == HIPBLAS_STATUS_SUCCESS && count > 0) {
+    return true;
+  }
+
+  {
+    // Shapes vary with MoE routing but kernel availability does not, so warn once per shape-free config.
+    static std::mutex mt;
+    static std::set<GemmAlgoCache::Key, GemmAlgoCache::Key::Comp> warned;
+    GemmAlgoCache::Key family = cfg;
+    family.m = family.n = family.k = family.lda = family.ldb = family.ldd = 0;
+    std::lock_guard<std::mutex> lock(mt);
+    if (warned.insert(family).second) {
+      // std::string because concat_strings would print a string_view char by char.
+      const std::string d_type(typeNameMapper.getName(cfg.d_type));
+      const std::string epilogue(cfg.epilogue == HIPBLASLT_EPILOGUE_DEFAULT
+                                     ? "none" : epilogueNameMapper.getName(cfg.epilogue));
+      NVTE_WARN("hipBLASLt has no device scalar alpha kernel for NVFP4 GEMM d_type=", d_type,
+                " epilogue=", epilogue, " (first seen at m=", cfg.m, " n=", cfg.n, " k=", cfg.k,
+                "); falling back to host alpha, which synchronizes the stream on every call.");
+    }
+  }
+
+  pointer_mode = HIPBLASLT_POINTER_MODE_HOST;
+  NVTE_CHECK_HIPBLASLT(hipblasLtMatmulDescSetAttribute(
+      operationDesc, HIPBLASLT_MATMUL_DESC_POINTER_MODE, &pointer_mode, sizeof(pointer_mode)));
+  return false;
+#else
+  return false;
+#endif
+}
+
 
 void hipblaslt_gemm(const Tensor *inputA,
                     const Tensor *inputB,
@@ -1487,40 +1624,71 @@ void hipblaslt_gemm(const Tensor *inputA,
   // On every other architecture hipBLASLt cannot consume the block scales, so we fall
   // back to dequantizing FP4 -> BF16 (block scales only) and running a standard BF16 GEMM.
   //
-  // The per-tensor amax correction (alpha * amax_A * amax_B / (fp4_max^2 * fp8_max^2)) is applied
-  // differently per path because hipBLASLt has no NVFP4 solution that accepts a device alpha: the
-  // native path folds it into a HOST scalar alpha (setup_nvfp4_gemm_native) so the GEMM computes
-  // c0*(A*B) + beta*C directly, while the BF16 dequant fallback folds it into a device alpha vector
-  // (HIPBLASLT_POINTER_MODE_ALPHA_DEVICE_VECTOR_BETA_HOST).
+  // The per-tensor amax correction c0 = alpha * amax_A * amax_B / (fp4_max^2 * fp8_max_A * fp8_max_B)
+  // is folded into the GEMM alpha. The native path passes c0 as a device scalar alpha
+  // (HIPBLASLT_POINTER_MODE_ALPHA_DEVICE_SCALAR_BETA_HOST_EXT) when hipBLASLt has a solution for it
+  // and otherwise reads c0 back to a host scalar alpha; the BF16 dequant fallback uses a device
+  // alpha vector (HIPBLASLT_POINTER_MODE_ALPHA_DEVICE_VECTOR_BETA_HOST).
   //
   // Only NVFP4 uses this dequant fallback. MXFP4 (also an FP4 data dtype) has a native
   // hipBLASLt path, so gate on the scaling mode rather than the FP4 data dtype (which
   // would match both).
   const bool use_nvfp4 =
       is_nvfp_scaling(inputA->scaling_mode) || is_nvfp_scaling(inputB->scaling_mode);
-  // Native NVFP4 GEMM on gfx1250: hipBLASLt consumes the FP8 (E4M3) block scales directly, but it
-  // reads them in a K-tiled layout (setup_nvfp4_gemm_native re-lays TE's row-major scales into it).
-  // Every other architecture, and hipBLASLt versions without the VEC16_UE4M3 scale mode, use the
-  // BF16 dequant fallback instead.
+  // Block-scale dtype of each NVFP4 operand as read (mirrors CanonicalizeGemmInput).
+  auto nvfp4_scale_dtype = [](const Tensor* t, bool rowwise) {
+    if (!is_nvfp_scaling(t->scaling_mode)) {
+      return DType::kFloat8E4M3;
+    }
+    return rowwise ? t->scale_inv.dtype : t->columnwise_scale_inv.dtype;
+  };
+  const DType nvfp4_a_scale_dtype = nvfp4_scale_dtype(inputA, transa == CUBLAS_OP_T);
+  const DType nvfp4_b_scale_dtype = nvfp4_scale_dtype(inputB, transb == CUBLAS_OP_N);
+
+  // Needed before the NVFP4 path decision: the UE5M3 kernel probe queries hipBLASLt.
+  int device_id;
+  NVTE_CHECK_CUDA(hipGetDevice(&device_id));
+
+  if (handle == nullptr) {
+    handle = cached_handles.get(device_id);
+    if (handle == nullptr)
+    {
+      handle = cached_handles.obtain(device_id);
+    }
+  }
+
+  // Native NVFP4 GEMM on gfx1250: hipBLASLt consumes the FP8 (E4M3 or UE5M3) block scales directly,
+  // but it reads them in a K-tiled layout (setup_nvfp4_gemm_native re-lays TE's row-major scales
+  // into it). Everything else, including UE5M3 GEMMs hipBLASLt has no kernels for, uses the BF16
+  // dequant fallback.
 #if HIPBLASLT_VERSION_MAJOR > 0 || HIPBLASLT_VERSION_MINOR >= 15
-  const bool use_nvfp4_native = use_nvfp4 && cuda::sm_arch() == 125;
+  bool use_nvfp4_native = use_nvfp4 && cuda::sm_arch() == 125;
+  if (use_nvfp4_native && (nvfp4_a_scale_dtype == DType::kFloat8UE5M3 ||
+                           nvfp4_b_scale_dtype == DType::kFloat8UE5M3)) {
+#if (HIPBLASLT_VERSION_MAJOR > 1) || (HIPBLASLT_VERSION_MAJOR == 1 && HIPBLASLT_VERSION_MINOR >= 3)
+    use_nvfp4_native = nvfp4_a_scale_dtype == nvfp4_b_scale_dtype &&
+                       nvfp4_ue5m3_native_available(handle, device_id,
+                                                    get_hipblaslt_dtype(outputD->data.dtype));
+#else
+    use_nvfp4_native = false;
+#endif
+  }
 #else
   const bool use_nvfp4_native = false;
 #endif
   const void* alpha_ptr = static_cast<const void*>(&alpha);
   const void* beta_ptr  = static_cast<const void*>(&beta);
 
-  // Native NVFP4 (gfx1250) folds the per-tensor amax correction into a host scalar alpha (c0) so
-  // hipBLASLt computes c0*(A*B) + beta*C in one fp32-accumulated round; beta stays the caller's.
+  // Native NVFP4 (gfx1250) uses c0 as alpha so hipBLASLt computes c0*(A*B) + beta*C in one
+  // fp32-accumulated round; beta stays the caller's. alpha_ptr is set once the pointer mode is known.
   float nvfp4_c0 = 1.0f;
+  const float* nvfp4_c0_dev = nullptr;
   const void* nvfp4_scaleA_swz = nullptr;
   const void* nvfp4_scaleB_swz = nullptr;
   if (use_nvfp4_native) {
     setup_nvfp4_gemm_native(*inputA, transa, *inputB, transb, m, n, k, alpha,
-                            workspace, workspaceSize, &nvfp4_c0,
+                            workspace, workspaceSize, &nvfp4_c0_dev,
                             &nvfp4_scaleA_swz, &nvfp4_scaleB_swz, stream);
-    alpha_ptr = static_cast<const void*>(&nvfp4_c0);
-    beta_ptr = static_cast<const void*>(&beta);
   } else if (use_nvfp4) {
     dequant_fp4_gemm_inputs(param, *inputA, transa, *inputB, transb,
                             m, n, k, alpha, workspace, workspaceSize,
@@ -1603,17 +1771,6 @@ void hipblaslt_gemm(const Tensor *inputA,
     NVTE_CHECK(!gelu, "fp8 gemm + gelu fusion is unavailable right now!");
   }
 #endif
-
-  int device_id;
-  NVTE_CHECK_CUDA(hipGetDevice(&device_id));
-
-  if (handle == nullptr) {
-    handle = cached_handles.get(device_id);
-    if (handle == nullptr)
-    {
-      handle = cached_handles.obtain(device_id);
-    }
-  }
 
   hipblasLtMatmulDesc_t       operationDesc = nullptr;
   hipblasLtMatrixLayout_t     Adesc = nullptr, Bdesc = nullptr, Cdesc = nullptr, Ddesc = nullptr;
@@ -1719,11 +1876,17 @@ void hipblaslt_gemm(const Tensor *inputA,
 
 #if HIPBLASLT_VERSION_MAJOR > 0 || HIPBLASLT_VERSION_MINOR >= 15
   if (use_nvfp4_native) {
-    // Native NVFP4 GEMM (gfx1250): the FP4 (E2M1) operands carry FP8 (E4M3) scales, one per
-    // 16-element block along the contraction (innermost) dimension. hipBLASLt applies these block
-    // scales (K-tiled, see setup_nvfp4_gemm_native); the per-tensor amax correction rides on the
-    // host scalar alpha (c0) so it is folded into the GEMM itself.
+    // Native NVFP4 GEMM (gfx1250): the FP4 (E2M1) operands carry FP8 (E4M3 or UE5M3) scales, one
+    // per 16-element block along the contraction (innermost) dimension. hipBLASLt applies these
+    // block scales (K-tiled, see setup_nvfp4_gemm_native); the per-tensor amax correction rides on
+    // the alpha (c0) so it is folded into the GEMM itself.
+#if (HIPBLASLT_VERSION_MAJOR > 1) || (HIPBLASLT_VERSION_MAJOR == 1 && HIPBLASLT_VERSION_MINOR >= 3)
+    scaling_mode = (nvfp4_a_scale_dtype == DType::kFloat8UE5M3)
+                       ? HIPBLASLT_MATMUL_MATRIX_SCALE_VEC16_UE5M3_EXT
+                       : HIPBLASLT_MATMUL_MATRIX_SCALE_VEC16_UE4M3;
+#else
     scaling_mode = HIPBLASLT_MATMUL_MATRIX_SCALE_VEC16_UE4M3;
+#endif
     NVTE_CHECK_HIPBLASLT(
         hipblasLtMatmulDescSetAttribute(operationDesc, HIPBLASLT_MATMUL_DESC_A_SCALE_POINTER,
                                         &nvfp4_scaleA_swz, sizeof(nvfp4_scaleA_swz)));
@@ -1784,8 +1947,8 @@ void hipblaslt_gemm(const Tensor *inputA,
                                                    HIPBLASLT_MATMUL_DESC_EPILOGUE,
                                                    &epilogue, sizeof(epilogue)));
 
-  // Only the BF16 dequant fallback uses the device alpha vector; the native NVFP4 path applies
-  // its per-tensor correction after the GEMM, so it keeps the default host pointer mode.
+  // Only the BF16 dequant fallback uses the device alpha vector; the native NVFP4 path selects its
+  // pointer mode below.
   if (use_nvfp4 && !use_nvfp4_native) {
     int32_t pointer_mode = HIPBLASLT_POINTER_MODE_ALPHA_DEVICE_VECTOR_BETA_HOST;
     NVTE_CHECK_HIPBLASLT(hipblasLtMatmulDescSetAttribute(
@@ -1798,8 +1961,31 @@ void hipblaslt_gemm(const Tensor *inputA,
     ((use_fp8 || use_mxfp4) && gelu) ? aux_type : (hipDataType)-1,
     m, n, k, param.lda, param.ldb, ldd, param.transA, param.transB, scaling_mode, epilogue,
     use_nvfp4 && !use_nvfp4_native);
+
   GemmAlgoCache::Algo cached_algo;
-  if (algoCache.find(gemm_cfg, workspaceSize, cached_algo) == 0 || !cached_algo.algo.has_value())
+  algoCache.find(gemm_cfg, workspaceSize, cached_algo);
+
+  // Native NVFP4: put the alpha mode on the matmul descriptor; std::nullopt probes hipBLASLt.
+  auto set_nvfp4_alpha_mode = [&](std::optional<bool> device_scalar_alpha) {
+    cached_algo.device_scalar_alpha = use_device_scalar_alpha(
+        handle, operationDesc, Adesc, Bdesc, Ddesc, workspaceSize, gemm_cfg, device_scalar_alpha);
+    if (cached_algo.device_scalar_alpha) {
+      alpha_ptr = static_cast<const void*>(nvfp4_c0_dev);
+    } else {
+      NVTE_CHECK_CUDA(hipMemcpyAsync(&nvfp4_c0, nvfp4_c0_dev, sizeof(float), hipMemcpyDeviceToHost,
+                                     stream));
+      NVTE_CHECK_CUDA(hipStreamSynchronize(stream));
+      alpha_ptr = static_cast<const void*>(&nvfp4_c0);
+    }
+  };
+
+  if (use_nvfp4_native) {
+    // A known algo (cached or loaded via TE_HIPBLASLT_ALGO_LOAD) runs in its stored mode.
+    set_nvfp4_alpha_mode(cached_algo.hasId() ? std::optional<bool>(cached_algo.device_scalar_alpha)
+                                             : std::nullopt);
+  }
+
+  if (!cached_algo.algo.has_value())
   {
     bool logTuning = getIntEnv("TE_HIPBLASLT_LOG_TUNING", 0, 0) != 0;
 
@@ -1837,6 +2023,11 @@ void hipblaslt_gemm(const Tensor *inputA,
 
       if (logTuning && !cached_algo.algo.has_value()) {
         std::cout << "[WARNING] Cannot get corresponding solution from cached algoId " << cached_algo.algoId << std::endl;
+      }
+
+      // Stored algo not usable here (e.g. other hipBLASLt): choose the alpha mode for a new algo.
+      if (use_nvfp4_native && !cached_algo.algo.has_value()) {
+        set_nvfp4_alpha_mode(std::nullopt);
       }
     }
 
@@ -2201,6 +2392,21 @@ bool try_mxfp8_non_tn_transpose_to_tn(const Tensor *inputA, const Tensor *inputB
 } // namespace
 
 
+// FP8 block scaling on ROCm: K must be a whole number of 128-element blocks (callers pad), and the
+// A/B data the GEMM reads must be 128-byte aligned.
+void check_blockwise_fp8_gemm(const Tensor *inputA, const Tensor *inputB, bool transa, bool transb,
+                              size_t k) {
+  NVTE_CHECK(k % 128 == 0,
+             "GEMM K dimension must be multiple of 128 for blockwise FP8 scaling (got K=", k, ")");
+  const uintptr_t a_offset =
+      reinterpret_cast<uintptr_t>(transa ? inputA->data.dptr : inputA->columnwise_data.dptr) % 128;
+  const uintptr_t b_offset =
+      reinterpret_cast<uintptr_t>(transb ? inputB->columnwise_data.dptr : inputB->data.dptr) % 128;
+  NVTE_CHECK(a_offset == 0 && b_offset == 0,
+             "Blockwise FP8 GEMM requires 128-byte aligned A and B data (got A offset ", a_offset,
+             ", B offset ", b_offset, " bytes)");
+}
+
 #pragma GCC diagnostic push
 #pragma GCC diagnostic error "-Wmissing-declarations"
 
@@ -2287,6 +2493,11 @@ void cublas_gemm(const Tensor *inputA, const Tensor *inputB, Tensor *outputD,
     NVTE_ERROR("MXFP4 GEMM requires hipBLASLt >= 1.3");
 #endif
   }
+#ifdef USE_HIPKITTENS_GEMM
+  if (is_fp8_block_scaling(inputA->scaling_mode) || is_fp8_block_scaling(inputB->scaling_mode)) {
+    check_blockwise_fp8_gemm(inputA, inputB, is_transa, is_transb, k);
+  }
+#endif
 
   const int lda = is_transa ? k : m;
   const int ldb = is_transb ? n : k;
@@ -2337,8 +2548,6 @@ void cublas_gemm(const Tensor *inputA, const Tensor *inputB, Tensor *outputD,
                  "Blockwise FP8 GEMM DGELU epilogue only supports bfloat16 output");
       NVTE_CHECK(use_split_accumulator,
                  "Blockwise FP8 GEMM requires split accumulator");
-      NVTE_CHECK((k % 16) == 0,
-                 "GEMM K dimension must be multiple of 16 for blockwise FP8 scaling (got K=", k, ")");
       NVTE_CHECK((m % 16) == 0,
                  "GEMM M dimension must be multiple of 16 for blockwise FP8 scaling (got M=", m, ")");
 

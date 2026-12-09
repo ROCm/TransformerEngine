@@ -557,9 +557,10 @@ bool group_quantize_tdm(const GroupedTensor *input, const GroupedTensor *activat
   const bool same_last_dim = output->all_same_last_dim();
   const int64_t *const offsets_ptr = reinterpret_cast<const int64_t *>(output->tensor_offsets.dptr);
   // Varying dimensions are device-side and, as upstream requires, divisible by 128. Upstream also
-  // has no dbias for varying last dimensions.
+  // has no dbias for varying last dimensions. GEMM-swizzled scales take the generic path.
   const size_t tensor_rows = same_shape ? first_logical_dim / num_tensors : first_logical_dim;
-  if ((!output->varying_both_dims() && tensor_rows % CHUNK_DIM_Y != 0) ||
+  if (output->with_gemm_swizzled_scales ||
+      (!output->varying_both_dims() && tensor_rows % CHUNK_DIM_Y != 0) ||
       (!same_last_dim && (IS_DBIAS || offsets_ptr == nullptr)) ||
       !use_tdm(first_logical_dim, last_logical_dim,
                {input->data.dptr, IS_DACT ? activations->data.dptr : nullptr,
