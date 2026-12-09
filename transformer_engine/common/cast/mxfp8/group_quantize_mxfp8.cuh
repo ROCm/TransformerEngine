@@ -1185,6 +1185,15 @@ void group_quantize(const GroupedTensor *input, const GroupedTensor *activations
       ? DIVUP(last_logical_dim, size_t{32}) : 1;
   const size_t scale_stride_colwise = use_colwise_scaling ? last_logical_dim : 1;
 
+  // GEMM-swizzled scales take, tensor by tensor, the layout of swizzle_scaling_factors_mx.
+  const bool swizzle_scales = output->with_gemm_swizzled_scales && cuda::sm_arch() == 125;
+  NVTE_CHECK(!swizzle_scales ||
+                 ((!output->all_same_first_dim() || output->get_common_first_dim() % 128 == 0) &&
+                  (!output->all_same_last_dim() || output->get_common_last_dim() % 128 == 0) &&
+                  (output->varying_both_dims() || first_logical_dim % 128 == 0)),
+             "Grouped MXFP8 quantization with GEMM-swizzled scales requires tensor dimensions "
+             "divisible by 128.");
+
   float *const workspace_ptr = IS_DBIAS ? reinterpret_cast<float *>(workspace->data.dptr) : nullptr;
 
   if constexpr (IS_DBIAS) {
@@ -1222,9 +1231,11 @@ void group_quantize(const GroupedTensor *input, const GroupedTensor *activations
               (use_rowwise_scaling ? 32 : 1), SCALE_DIM_X,
                 TRANSFORMER_ENGINE_SWITCH_CONDITION(
                   !(last_logical_dim % (32 * sizeof(IType))), IS_ALIGNED,
+                TRANSFORMER_ENGINE_SWITCH_CONDITION(
+                  use_2d_quantization, IS_2D_SCALING,
                   grouped_quantize_mxfp8_kernel<IS_DBIAS, IS_DACT, IS_ACT, ParamOP, OP, IType, OType,
                                       SCALE_DIM_Y, SCALE_DIM_X, IS_ALIGNED,
-                                      CDY, CDX, TPC>
+                                      CDY, CDX, TPC, IS_2D_SCALING>
                     <<<grid, TPC, 0, stream>>>(
                       reinterpret_cast<const IType *>(input->data.dptr),
                       (IS_DACT) ? reinterpret_cast<const IType *>(activations->data.dptr) : nullptr,
@@ -1235,9 +1246,9 @@ void group_quantize(const GroupedTensor *input, const GroupedTensor *activations
                       first_logical_dim, last_logical_dim,
                       scale_stride_rowwise, scale_stride_colwise,
                       num_tensors, offsets_ptr, first_dims_ptr, last_dims_ptr,
-                      first_logical_dim);
+                      first_logical_dim, swizzle_scales);
                   NVTE_CHECK_CUDA(cudaGetLastError());
-          )))));
+          ))))));
 
   if constexpr (IS_DBIAS) {
     TRANSFORMER_ENGINE_TYPE_SWITCH_NON_FP8ONLY(

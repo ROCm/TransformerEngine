@@ -285,7 +285,9 @@ def check_fp8_ue5m3_support() -> Tuple[bool, str]:
 
         def _check_support() -> Tuple[bool, str]:
             if IS_HIP_EXTENSION:
-                return False, "FP8 UE5M3 is not supported on ROCm."
+                # UE5M3 scales work wherever NVFP4 does: gfx1250 runs the GEMM natively where
+                # hipBLASLt has the kernels, otherwise (and on gfx950) TE dequantizes to BF16.
+                return check_nvfp4_support()
             if get_device_compute_capability() != (10, 7):  # Rubin
                 return False, "Device compute capability 10.7 is required for FP8 UE5M3 support."
             if float(torch.version.cuda) < 13.4:
@@ -389,13 +391,9 @@ def get_align_size_for_quantization(recipe: Recipe) -> int:
     if recipe.mxfp4():
         return 256
     if IS_HIP_EXTENSION and recipe.float8_block_scaling():
-        # CDNA3 (gfx942) blockwise FP8 GEMM needs K padded to 128; the Triton path
-        # (NVTE_USE_BLOCKWISE_GMM_TRITON) pads K internally, so it stays 16-aligned.
-        if (
-            get_device_compute_capability() == (9, 4)
-            and os.environ.get("NVTE_USE_BLOCKWISE_GMM_TRITON", "0") != "1"
-        ):
-            return 128
+        # ROCm blockwise FP8 GEMMs need K % 128 == 0, and the split size is K in grouped wgrad.
+        # Triton GroupedLinear pads K itself but falls back to these GEMMs when ineligible.
+        return 128
     return 16
 
 
