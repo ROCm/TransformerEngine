@@ -1758,6 +1758,9 @@ def test_linear_tight_dims(recipe, inference, dtype):
             # noise averages out.
             pytest.skip("NVFP4 with RHT: backward comparison needs Hadamard-aware baseline")
 
+    if IS_HIP_EXTENSION and recipe.mxfp8() and inference:
+        pytest.skip("ROCm MXFP8 requires both tensor dims divisible by 32; the weight here is 16x32")
+
     # Seed deterministically so outputs don't depend on pytest parametrization order.
     torch.manual_seed(0)
 
