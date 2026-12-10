@@ -29,7 +29,7 @@ from typing import List
 def install_requirements() -> List[str]:
     """Install dependencies for TE/PyTorch extensions."""
     requirements = [
-        "torch>=2.1",
+        "torch>=2.8",
         "einops",
         "onnxscript",
         "onnx",
@@ -41,7 +41,7 @@ def install_requirements() -> List[str]:
         # supplies the cuDNN headers for the CUDA build (ROCm uses a stub).
         requirements += [
             "nvdlfw-inspect",
-            "nvidia-cudnn-frontend>=1.29.0",
+            "nvidia-cudnn-frontend>=1.31.0",
         ]
     return requirements
 

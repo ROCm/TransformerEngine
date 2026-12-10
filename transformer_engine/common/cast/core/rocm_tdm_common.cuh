@@ -176,11 +176,13 @@ namespace tdm_amax_kernel {
 constexpr size_t TILE_BYTES = 16384;
 constexpr size_t WAVES      = 8;
 
-// Max |x| over the n elements of input, which the waves stream a row tile at a time. Atomics on
-// one address serialize, so a block reduces its waves' amaxes first and grid has a block per CU.
+// Max |x| over the n elements of input, which the waves stream a row tile at a time, into
+// *amax_ptr and, unless null, *columnwise_amax_ptr. Atomics on one address serialize, so a block
+// reduces its waves' amaxes first and grid has a block per CU.
 template <typename IType>
 __global__ void __launch_bounds__(WAVES * ROCM_CT_WARP_SIZE)
-    amax_tdm_kernel(const IType *input, float *amax_ptr, const size_t n, const float *noop) {
+    amax_tdm_kernel(const IType *input, float *amax_ptr, float *columnwise_amax_ptr,
+                    const size_t n, const float *noop) {
 #ifdef __GFX12__
   constexpr size_t TILE = TILE_BYTES / sizeof(IType);
   constexpr size_t VEC  = 16 / sizeof(IType);
@@ -223,16 +225,20 @@ __global__ void __launch_bounds__(WAVES * ROCM_CT_WARP_SIZE)
       block_amax = fmaxf(block_amax, amax_sh[w]);
     }
     rocm_atomicMaxFloat(amax_ptr, block_amax);
+    if (columnwise_amax_ptr != nullptr) {
+      rocm_atomicMaxFloat(columnwise_amax_ptr, block_amax);
+    }
   }
 #endif  // __GFX12__
 }
 
 }  // namespace tdm_amax_kernel
 
-// Raises *amax to the max |x| of input's n elements, so the caller zeroes it first.
+// Raises *amax and, unless null, *columnwise_amax to the max |x| of input's n elements, so the
+// caller zeroes them first.
 template <typename IType>
-bool compute_amax_tdm(const IType *input, float *amax, const size_t n, const float *noop,
-                      hipStream_t stream) {
+bool compute_amax_tdm(const IType *input, float *amax, float *columnwise_amax, const size_t n,
+                      const float *noop, hipStream_t stream) {
   using namespace tdm_amax_kernel;
   // A single row has no row alignment to keep.
   if (n > UINT32_MAX || !use_tdm(1, 0, {input})) {
@@ -241,7 +247,8 @@ bool compute_amax_tdm(const IType *input, float *amax, const size_t n, const flo
   constexpr size_t TILE = TILE_BYTES / sizeof(IType);
   const size_t blocks =
       std::min(DIVUP(n, TILE * WAVES), static_cast<size_t>(cuda::sm_count()));
-  amax_tdm_kernel<IType><<<blocks, WAVES * ROCM_CT_WARP_SIZE, 0, stream>>>(input, amax, n, noop);
+  amax_tdm_kernel<IType><<<blocks, WAVES * ROCM_CT_WARP_SIZE, 0, stream>>>(
+      input, amax, columnwise_amax, n, noop);
   NVTE_CHECK_CUDA(hipGetLastError());
   return true;
 }
