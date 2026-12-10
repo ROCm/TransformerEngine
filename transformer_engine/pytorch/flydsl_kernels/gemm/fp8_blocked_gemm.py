@@ -24,6 +24,7 @@ import torch
 import flydsl.compiler as flyc
 import flydsl.expr as fx
 from flydsl.expr import const_expr, range_constexpr
+from flydsl.expr.rocdl import cluster
 
 from .exceptions import FlyDSLUnsupportedError
 
@@ -34,8 +35,18 @@ BLOCK_K = 128
 NUM_WAVES = 8
 WAVE_32 = 32
 NUM_THREADS = NUM_WAVES * WAVE_32
-DEFAULT_NUM_STAGES = 3
+DEFAULT_NUM_STAGES = 4
+# Default (cluster=None): 2 x 2 WG clusters multicast the A/B loads when K <= MCAST_MAX_K, else no
+# cluster. Measured on gfx1250 over the benchmark_gemm shapes (fwd/dgrad/wgrad, M 1024-8192): 2 x 2
+# is a geomean x1.020 (worst x0.974) for K <= 8192, but x0.988 with 18 of 32 GEMMs slower above.
+DEFAULT_CLUSTER = (2, 2)
+MCAST_MAX_K = 8192
+DEFAULT_CLUSTER_SYNC = 0  # K tiles between in-loop cluster barriers; 0 = none
 A_REPS, B_REPS = 8, 4  # 16x16 WMMA tiles per wave along M and N (wave tile 128 x 64)
+A_FRAG_ROWS, B_FRAG_ROWS = 32, 64  # tile rows between a wave's consecutive A / B fragments
+ROW_GROUP = 2  # A fragment rows per scheduling group: a K tile is A_REPS // ROW_GROUP groups
+SCHED_TAIL_MMAS = 4  # WMMAs of each group left after its interleaved LDS reads
+DSRD_GROUP_MMAS = 4  # WMMAs between LDS-read groups
 # A/B LDS rows: 32 words (128 FP8) padded to 36 by the TDM, so ds_load_b128 reads avoid bank conflicts
 ROW_WORDS = BLOCK_K // 4
 LDS_ROW_WORDS = ROW_WORDS + 4
@@ -45,11 +56,24 @@ PAGE_B_OFF = BLOCK_M * LDS_ROW_WORDS
 PAGE_SA_OFF = PAGE_B_OFF + BLOCK_N * LDS_ROW_WORDS
 PAGE_SB_OFF = PAGE_SA_OFF + BLOCK_M
 PAGE_WORDS = PAGE_SB_OFF + BLOCK_N
-C_HALF_ROWS = BLOCK_M // 2  # C is stored in two halves
-C_WAVE_ROWS = C_HALF_ROWS // NUM_WAVES
 OUT_KINDS = {torch.float32: 0, torch.bfloat16: 1, torch.float16: 2}
 FP8_FMTS = {torch.float8_e4m3fn: 0, torch.float8_e5m2: 1}
 FP32_SCALES_ENV = "NVTE_FP8_BLOCK_SCALING_FP32_SCALES"
+MAX_CLUSTER_WGS = 16  # gfx1250 multicast workgroup_mask is 16 bits
+
+
+def mcast_masks(local_x, local_y, cluster_m, cluster_n):
+    """TDM multicast workgroup_masks (a_mask, b_mask) of this WG in a cluster_m x cluster_n cluster.
+
+    The flat WG index in a cluster is local_x + local_y * cluster_m (x inner). A tiles are shared by
+    the WGs of one cluster row (same local_x), B tiles by those of one cluster column (same
+    local_y). Same as upstream FlyDSL's kernels/common/gfx1250_cluster.compute_mcast_masks.
+    A multicast load only merges the requests of the masked WGs that issue it: every WG still
+    issues its own load and only its own LDS is written, so LDS reuse needs no cluster sync.
+    """
+    a_mask = fx.Int32(sum(1 << (ly * cluster_m) for ly in range(cluster_n))) << fx.Int32(local_x)
+    b_mask = fx.Int32((1 << cluster_m) - 1) << (fx.Int32(local_y) * cluster_m)
+    return a_mask.ir_value(), b_mask.ir_value()
 
 
 @flyc.kernel
@@ -71,7 +95,14 @@ def gemm_kernel(
     OUT_KIND: fx.Constexpr[int],
     NUM_STAGES: fx.Constexpr[int],
     TAIL: fx.Constexpr[int],
+    CLUSTER_M: fx.Constexpr[int],
+    CLUSTER_N: fx.Constexpr[int],
+    CLUSTER_SYNC: fx.Constexpr[int],
 ):
+    # CLUSTER_M x CLUSTER_N WG clusters multicast the A/B tile and scale loads; 1 x 1 is the plain
+    # kernel. CLUSTER_SYNC > 0 adds a cluster barrier every CLUSTER_SYNC K tiles to keep the
+    # cluster's WGs in step so their loads merge (not needed for correctness); 0 never syncs.
+    USE_CLUSTER = CLUSTER_M * CLUSTER_N > 1
 
     def as_words(t, rows, words_per_row):
         src = fx.get_iter(t)
@@ -86,10 +117,15 @@ def gemm_kernel(
     fp8_fx = (fx.Float8E4M3FN, fx.Float8E5M2)
 
     tid = fx.thread_idx.x
-    bid = fx.block_idx.x
-    blocks_n = N // BLOCK_N
-    bid_m = bid // blocks_n
-    bid_n = bid % blocks_n
+    if const_expr(USE_CLUSTER):
+        # 2D grid: cluster dims (CLUSTER_M, CLUSTER_N) tile (block_idx.x, block_idx.y)
+        bid_m = fx.block_idx.x
+        bid_n = fx.block_idx.y
+    else:
+        bid = fx.block_idx.x
+        blocks_n = N // BLOCK_N
+        bid_m = bid // blocks_n
+        bid_n = bid % blocks_n
 
     # wave-uniform, so TDM descriptors derived from it stay in SGPRs
     lane = tid % 32
@@ -153,6 +189,14 @@ def gemm_kernel(
     tdm_SB = fx.rocdl.make_tdm_atom(
         fx.make_view(gSB0, sb_box), [None, None], strides=[fx.Int64(Bs_ld), None], num_warps=1
     )
+
+    if const_expr(USE_CLUSTER):
+        local_x, local_y = cluster.compute_cluster_position()
+        a_mask, b_mask = mcast_masks(local_x, local_y, CLUSTER_M, CLUSTER_N)
+        tdm_A = fx.atom_set_value(tdm_A, "workgroup_mask", a_mask)
+        tdm_SA = fx.atom_set_value(tdm_SA, "workgroup_mask", a_mask)
+        tdm_B = fx.atom_set_value(tdm_B, "workgroup_mask", b_mask)
+        tdm_SB = fx.atom_set_value(tdm_SB, "workgroup_mask", b_mask)
 
     def page_words(t):
         return (t % NUM_STAGES) * PAGE_WORDS
@@ -224,24 +268,19 @@ def gemm_kernel(
     def lds_view(off, layout):
         return fx.make_view(fx.add_offset(lds_ptr, off), layout)
 
-    def load_B(base):
-        # fragment j is words 16j..16j+15: chunk c (4 words) of rows 64j apart
-        frag = fx.make_rmem_tensor(fx.make_layout((16 * B_REPS,), (1,)), fx.Int32)
+    def load_frags(base, first, n, frag_rows):
+        # fragments first .. first+n-1 (frag_rows tile rows apart) into one tensor, fragment f at
+        # words 16f; chunk c of a fragment is its words 4c .. 4c+3
+        frag = fx.make_rmem_tensor(fx.make_layout((16 * n,), (1,)), fx.Int32)
         for c in range_constexpr(4):
             fx.copy(
                 copy_atom_i32,
-                lds_view(base + 8 * c, fx.make_layout((4, B_REPS), (1, 64 * LDS_ROW_WORDS))),
-                frag_view(frag, 4 * c, fx.make_layout((4, B_REPS), (1, 16))),
+                lds_view(
+                    base + first * frag_rows * LDS_ROW_WORDS + 8 * c,
+                    fx.make_layout((4, n), (1, frag_rows * LDS_ROW_WORDS)),
+                ),
+                frag_view(frag, 4 * c, fx.make_layout((4, n), (1, 16))),
             )
-        return frag
-
-    def load_A(base, i):
-        frag = fx.make_rmem_tensor(fx.make_layout((16,), (1,)), fx.Int32)
-        fx.copy(
-            copy_atom_i32,
-            lds_view(base + 32 * i * LDS_ROW_WORDS, fx.make_layout((4, 4), (1, 8))),
-            frag_view(frag, 0, fx.make_layout((4, 4), (1, 4))),
-        )
         return frag
 
     def e8m0_x4(frag):
@@ -262,126 +301,271 @@ def gemm_kernel(
             )
         return frag
 
-    def load_scales_scaled(pw):
-        sa = load_words(pw + sa_lane, 32, A_REPS, fx.Int32)
-        e8m0_x4(sa)
-        sb = load_words(pw + sb_lane, 1 if B_2D else 64, 2 if B_2D else B_REPS, fx.Int32)
-        e8m0_x4(sb)
-        return sa, sb
+    N_SB = 2 if B_2D else B_REPS
+
+    def load_sb(pw):
+        dtype = fx.Int32 if SCALED else fx.Float32
+        return load_words(pw + sb_lane, 1 if B_2D else B_FRAG_ROWS, N_SB, dtype)
 
     def load_sa_split(pw, i):
-        # this lane's 8 contiguous C-row scales, shaped like an accumulator tile
+        # this lane's 8 contiguous C-row scales of A fragment i, shaped like an accumulator tile
         sa = fx.make_rmem_tensor(acc_tile, fx.Float32)
         fx.copy(
             copy_atom_f128,
             fx.make_view(
-                fx.add_offset(fx.recast_iter(fx.Float32, lds_ptr), pw + sa_lane + 32 * i),
+                fx.add_offset(fx.recast_iter(fx.Float32, lds_ptr), pw + sa_lane + A_FRAG_ROWS * i),
                 fx.make_layout((4, 2), (1, 4)),
             ),
             frag_view(sa, 0, fx.make_layout((4, 2), (1, 4))),
         )
         return sa
 
-    def load_sb_split(pw):
-        return load_words(pw + sb_lane, 1 if B_2D else 64, 2 if B_2D else B_REPS, fx.Float32)
-
     def sb_index(j):
         # 2D: fragment j covers tile columns 64j + wn*16 .. +15, all in 128-column block j // 2
         return j // 2 if B_2D else j
 
-    def compute_tile(t):
-        pw = page_words(t)
-        a_base = pw + a_lane
-        frag_B = load_B(pw + b_lane)
-        frag_A = [None] * A_REPS
-        frag_A[0] = load_A(a_base, 0)
-        if const_expr(SCALED):
-            sa, sb = load_scales_scaled(pw)
-            for i in range_constexpr(A_REPS):
-                if const_expr(i + 1 < A_REPS):
-                    frag_A[i + 1] = load_A(a_base, i + 1)
-                for j in range_constexpr(B_REPS):
-                    fx.gemm(
-                        mma_atom,
-                        frag_acc[i][j],
-                        [frag_view(frag_A[i], 0, frag_tile), frag_view(sa, i, scale_tile)],
-                        [
-                            frag_view(frag_B, 16 * j, frag_tile),
-                            frag_view(sb, sb_index(j), scale_tile),
-                        ],
-                        frag_acc[i][j],
-                    )
-                fx.rocdl.sched_barrier(0)
-        else:
-            sb = load_sb_split(pw).load()
-            sa = [None] * A_REPS
-            sa[0] = load_sa_split(pw, 0)
-            prev = None
-            # row i's WMMAs are issued before row i-1's partials are folded into the accumulators
-            for i in range_constexpr(A_REPS + 1):
-                cur = None
-                if const_expr(i < A_REPS):
-                    if const_expr(i + 1 < A_REPS):
-                        frag_A[i + 1] = load_A(a_base, i + 1)
-                        sa[i + 1] = load_sa_split(pw, i + 1)
-                    cur = [fx.make_rmem_tensor(acc_tile, fx.Float32) for _ in range(B_REPS)]
-                    for j in range_constexpr(B_REPS):
-                        fx.gemm(
-                            mma_atom,
-                            cur[j],
-                            frag_view(frag_A[i], 0, frag_tile),
-                            frag_view(frag_B, 16 * j, frag_tile),
-                            zero_acc,
-                        )
-                if const_expr(prev is not None):
-                    sa_v = sa[i - 1].load()
-                    for j in range_constexpr(B_REPS):
-                        s = sa_v * sb[sb_index(j)]
-                        frag_acc[i - 1][j].store(frag_acc[i - 1][j].load() + prev[j].load() * s)
-                prev = cur
-                fx.rocdl.sched_barrier(0)
+    # The K tile is computed in A_REPS // ROW_GROUP groups of ROW_GROUP A fragment rows x B_REPS.
+    # Carried from tile t - 1 into tile t: all of B(t), A fragments 0 .. ROW_GROUP - 1 and the
+    # scales (power-of-two: raw FP32 sa / sb, E8M0-converted on use; split: sa of the carried A
+    # rows, and sb). The groups read ahead: group 0 reads A rows 2-5, group 1 A rows 6-7 of tile
+    # t; group 2 reads B and the scales of t + 1, group 3 A rows 0-1 of t + 1.
+    N_GROUPS = A_REPS // ROW_GROUP
 
-    def k_step(t, issue, pending):
+    def load_carry(pw):
+        B_all = load_frags(pw + b_lane, 0, B_REPS, B_FRAG_ROWS)
+        A_c = load_frags(pw + a_lane, 0, ROW_GROUP, A_FRAG_ROWS)
+        if const_expr(SCALED):
+            sa = load_words(pw + sa_lane, A_FRAG_ROWS, A_REPS, fx.Int32)
+            return [B_all, A_c, sa, load_sb(pw)]
+        return [B_all, A_c, load_sb(pw)] + [load_sa_split(pw, i) for i in range(ROW_GROUP)]
+
+    def from_carry(vals):
+        cur = [
+            fx.make_rmem_tensor(fx.make_layout((16 * B_REPS,), (1,)), fx.Int32),
+            fx.make_rmem_tensor(fx.make_layout((16 * ROW_GROUP,), (1,)), fx.Int32),
+        ]
+        if const_expr(SCALED):
+            cur += [
+                fx.make_rmem_tensor(fx.make_layout((A_REPS,), (1,)), fx.Int32),
+                fx.make_rmem_tensor(fx.make_layout((N_SB,), (1,)), fx.Int32),
+            ]
+        else:
+            cur += [fx.make_rmem_tensor(fx.make_layout((N_SB,), (1,)), fx.Float32)]
+            cur += [fx.make_rmem_tensor(acc_tile, fx.Float32) for _ in range(ROW_GROUP)]
+        for t, v in zip(cur, vals):
+            t.store(v)
+        return cur
+
+    def group_scheduler(n_dsrd):
+        # Spread this group's LDS reads (issued ahead of its WMMAs in program order) over its
+        # first WMMAs in groups, keeping a WMMA tail to cover their latency.
+        n_mma = ROW_GROUP * B_REPS
+        n_groups = max(1, (n_mma - SCHED_TAIL_MMAS) // DSRD_GROUP_MMAS)
+        issued = 0
+        for g in range_constexpr(n_groups):
+            want = (g + 1) * n_dsrd // n_groups
+            if want > issued:
+                fx.rocdl.sched_dsrd(want - issued)
+                issued = want
+            fx.rocdl.sched_mfma(DSRD_GROUP_MMAS)
+        fx.rocdl.sched_mfma(n_mma - n_groups * DSRD_GROUP_MMAS)
+        fx.rocdl.sched_barrier(0)
+
+    def rows_scaled(A_rows, i0, B_all, sa, sb):
+        for ii in range_constexpr(ROW_GROUP):
+            i = i0 + ii
+            for j in range_constexpr(B_REPS):
+                fx.gemm(
+                    mma_atom,
+                    frag_acc[i][j],
+                    [frag_view(A_rows, 16 * ii, frag_tile), frag_view(sa, i, scale_tile)],
+                    [frag_view(B_all, 16 * j, frag_tile), frag_view(sb, sb_index(j), scale_tile)],
+                    frag_acc[i][j],
+                )
+
+    def fold(prev):
+        # acc[i][j] += partial[j] * sA[i] * sB[j]
+        i, part, sa_i, sb = prev
+        sa_v = sa_i.load()
+        for j in range_constexpr(B_REPS):
+            s = sa_v * sb[sb_index(j)]
+            frag_acc[i][j].store(frag_acc[i][j].load() + part[j].load() * s)
+
+    def rows_split(A_rows, i0, B_all, sa_rows, sb, prev):
+        # row i's WMMAs are issued before the previous row's partials are folded
+        for ii in range_constexpr(ROW_GROUP):
+            i = i0 + ii
+            part = [fx.make_rmem_tensor(acc_tile, fx.Float32) for _ in range(B_REPS)]
+            for j in range_constexpr(B_REPS):
+                fx.gemm(
+                    mma_atom,
+                    part[j],
+                    frag_view(A_rows, 16 * ii, frag_tile),
+                    frag_view(B_all, 16 * j, frag_tile),
+                    zero_acc,
+                )
+            if const_expr(prev is not None):
+                fold(prev)
+            prev = (i, part, sa_rows[ii], sb)
+        return prev
+
+    # Power-of-two scales: tile t + 1's carry is read ahead during tile t and tile t + 1 is synced
+    # mid-tile (next_tile_sync, after group 1), refilling tile t's own page: NUM_STAGES - 1 tiles of
+    # TDM lead. Split accumulator: its partials and per-row scales leave no registers for a carry
+    # (it spills), so each tile reads its own carry after a sync at the top of the tile (tile_head),
+    # which refills tile t - 1's page: NUM_STAGES - 2 tiles of lead.
+    PREFETCH = SCALED
+
+    def next_tile_sync(t, pending, issue):
+        # As in mxfp8_gemm.py: wait for tile t + 1 right before its first reads, leaving the later
+        # tiles' TDM ops in flight. After group 1 nothing reads tile t's page any more, so once
+        # those reads retire and every wave is past the barrier, it is refilled with tile
+        # t + NUM_STAGES.
         fx.rocdl.sched_barrier(0)
         fx.rocdl.s_wait_tensorcnt(pending)
         fx.rocdl.s_wait_dscnt(0)
         fx.barrier()
         fx.rocdl.sched_barrier(0)
         if const_expr(issue):
-            issue_tile(t + (NUM_STAGES - 1))
-        compute_tile(t)
+            issue_tile(t + NUM_STAGES)
 
-    # prologue: tiles 0 .. TAIL - 1 (TAIL = min(K_iters, NUM_STAGES - 1))
+    def tile_head(t, pending, issue):
+        # wait for tile t and for every wave to be done with tile t - 1 (its reads were all
+        # consumed by WMMAs, so no LDS drain), then refill that page with tile t + NUM_STAGES - 1
+        fx.rocdl.sched_barrier(0)
+        fx.rocdl.s_wait_tensorcnt(pending)
+        fx.barrier()
+        fx.rocdl.sched_barrier(0)
+        if const_expr(issue):
+            issue_tile(t + (NUM_STAGES - 1))
+
+    def compute_tile(t, cur, prefetch, pending=0, issue=False):
+        """K tile t from page t % NUM_STAGES; returns the carry for tile t + 1 (None without
+        prefetch). With prefetch, tile t + 1 is synced after group 1."""
+        pw = page_words(t)
+        pn = page_words(t + 1)
+        a_base, an_base = pw + a_lane, pn + a_lane
+        B_all, A01 = cur[0], cur[1]
+        nxt = None
+        # A fragment rows 2-5 and 6-7 of this tile (group 0 reads both, group 1 the rest)
+        if const_expr(SCALED):
+            sa, sb = cur[2], cur[3]
+            e8m0_x4(sa)
+            e8m0_x4(sb)
+            fx.rocdl.sched_barrier(0)
+            A23 = load_frags(a_base, 2, 2, A_FRAG_ROWS)
+            A45 = load_frags(a_base, 4, 2, A_FRAG_ROWS)
+            rows_scaled(A01, 0, B_all, sa, sb)
+            group_scheduler(16)
+            A67 = load_frags(a_base, 6, 2, A_FRAG_ROWS)
+            rows_scaled(A23, 2, B_all, sa, sb)
+            group_scheduler(8)
+            if const_expr(prefetch):
+                next_tile_sync(t, pending, issue)
+                nsa = load_words(pn + sa_lane, A_FRAG_ROWS, A_REPS, fx.Int32)
+                nsb = load_sb(pn)
+                nB = load_frags(pn + b_lane, 0, B_REPS, B_FRAG_ROWS)
+            rows_scaled(A45, 4, B_all, sa, sb)
+            group_scheduler(16 + A_REPS + N_SB if prefetch else 0)
+            if const_expr(prefetch):
+                nA01 = load_frags(an_base, 0, 2, A_FRAG_ROWS)
+                nxt = [nB, nA01, nsa, nsb]
+            rows_scaled(A67, 6, B_all, sa, sb)
+            group_scheduler(8 if prefetch else 0)
+        else:
+            # one group read ahead only: the partials and per-row scales leave no room for more.
+            # No read/WMMA pinning here: it slows this VALU-heavy (fold) path down.
+            sb_v = cur[2].load()
+            sa01 = cur[3:5]
+            A23 = load_frags(a_base, 2, 2, A_FRAG_ROWS)
+            sa23 = [load_sa_split(pw, i) for i in (2, 3)]
+            prev = rows_split(A01, 0, B_all, sa01, sb_v, None)
+            fx.rocdl.sched_barrier(0)
+            A45 = load_frags(a_base, 4, 2, A_FRAG_ROWS)
+            sa45 = [load_sa_split(pw, i) for i in (4, 5)]
+            prev = rows_split(A23, 2, B_all, sa23, sb_v, prev)
+            fx.rocdl.sched_barrier(0)
+            A67 = load_frags(a_base, 6, 2, A_FRAG_ROWS)
+            sa67 = [load_sa_split(pw, i) for i in (6, 7)]
+            prev = rows_split(A45, 4, B_all, sa45, sb_v, prev)
+            fx.rocdl.sched_barrier(0)
+            prev = rows_split(A67, 6, B_all, sa67, sb_v, prev)
+            fx.rocdl.sched_barrier(0)
+            fold(prev)
+        return nxt
+
+    def loop_state(cur):
+        return [x.load() for x in cur] + [acc.load() for acc_row in frag_acc for acc in acc_row]
+
+    def from_state(vals):
+        n_c = len(vals) - A_REPS * B_REPS
+        for idx in range_constexpr(A_REPS * B_REPS):
+            frag_acc[idx // B_REPS][idx % B_REPS].store(vals[n_c + idx])
+        return from_carry(vals[:n_c]) if n_c else []
+
+    # prologue: tiles 0 .. TAIL - 1 (TAIL = min(K_iters, NUM_STAGES), or NUM_STAGES - 1 without
+    # PREFETCH); with PREFETCH, then read tile 0's carry
+    if const_expr(USE_CLUSTER):
+        # start the cluster's WGs together so their first loads merge
+        cluster.cluster_barrier()
     for s in range_constexpr(TAIL):
         issue_tile(fx.Int32(s))
+    cur = []
+    if const_expr(PREFETCH):
+        fx.rocdl.s_wait_tensorcnt(TAIL - 1)
+        fx.barrier()
+        cur = load_carry(page_words(fx.Int32(0)))
 
-    # steady state: each step waits for tile t, refills tile t + NUM_STAGES - 1, computes tile t
-    n_loop = K_iters - TAIL
-    init = [acc.load() for acc_row in frag_acc for acc in acc_row]
-    for t, state in range(0, n_loop, 1, init=init):
-        for idx in range_constexpr(A_REPS * B_REPS):
-            frag_acc[idx // B_REPS][idx % B_REPS].store(state[idx])
-        k_step(fx.Int32(t), True, NUM_STAGES - 2)
-        results = yield [acc.load() for acc_row in frag_acc for acc in acc_row]
-    for idx in range_constexpr(A_REPS * B_REPS):
-        frag_acc[idx // B_REPS][idx % B_REPS].store(results[idx])
+    # steady state: step t computes tile t, syncs tile t + 1 and refills the free page
+    n_steady = K_iters - TAIL
+    for t, state in range(0, n_steady, 1, init=loop_state(cur)):
+        cur = from_state(state)
+        if const_expr(PREFETCH):
+            cur = compute_tile(fx.Int32(t), cur, True, NUM_STAGES - 2, True)
+        else:
+            tile_head(fx.Int32(t), NUM_STAGES - 2, True)
+            compute_tile(fx.Int32(t), load_carry(page_words(fx.Int32(t))), False)
+        if const_expr(USE_CLUSTER and CLUSTER_SYNC > 0):
+            if fx.Int32(t) % CLUSTER_SYNC == CLUSTER_SYNC - 1:
+                cluster.cluster_barrier()
+        results = yield loop_state(cur)
+    cur = from_state(results)
 
-    # drain: the last TAIL tiles are already in flight
-    for e in range_constexpr(TAIL):
-        k_step(n_loop + e, False, min(NUM_STAGES - 2, TAIL - 1 - e))
+    # drain: the remaining tiles are already in flight; nothing left to issue
+    if const_expr(PREFETCH):
+        for t, state in range(n_steady, K_iters - 1, 1, init=loop_state(cur)):
+            cur = from_state(state)
+            cur = compute_tile(fx.Int32(t), cur, True, 0, False)
+            results = yield loop_state(cur)
+        cur = from_state(results)
+        # last tile: its page is resident and its carry loaded, nothing to read ahead
+        compute_tile(K_iters - 1, cur, False)
+    else:
+        for t, state in range(n_steady, K_iters, 1, init=loop_state(cur)):
+            from_state(state)
+            tile_head(fx.Int32(t), 0, False)
+            compute_tile(fx.Int32(t), load_carry(page_words(fx.Int32(t))), False)
+            results = yield loop_state(cur)
+        from_state(results)
 
-    # C store: each wave writes C_WAVE_ROWS rows of each half
+    # C store through LDS in C_PASSES passes: one if the whole C tile fits in the LDS ring, else
+    # two halves. Each wave TDM-stores C_WAVE_ROWS rows per pass.
+    out_bytes = (4, 2, 2)[OUT_KIND]
+    C_PASSES = 1 if BLOCK_M * BLOCK_N * out_bytes <= NUM_STAGES * PAGE_WORDS * 4 else 2
+    C_PASS_ROWS = BLOCK_M // C_PASSES
+    C_WAVE_ROWS = C_PASS_ROWS // NUM_WAVES
+    C_PASS_REPS = A_REPS // C_PASSES
     c_wave_box = fx.make_layout((C_WAVE_ROWS, BLOCK_N), (BLOCK_N, 1))
     c_wave_row = bid_m * BLOCK_M + wave * C_WAVE_ROWS
     gC_wave = [
         fx.make_view(
             fx.add_offset(
                 fx.get_iter(C),
-                fx.Int64(c_wave_row + h * C_HALF_ROWS) * N64 + fx.Int64(bid_n * BLOCK_N),
+                fx.Int64(c_wave_row + h * C_PASS_ROWS) * N64 + fx.Int64(bid_n * BLOCK_N),
             ),
             c_wave_box,
         )
-        for h in range(2)
+        for h in range(C_PASSES)
     ]
     tdm_C = fx.rocdl.make_tdm_atom(gC_wave[0], [None, None], strides=[N64, None], num_warps=1)
     lds_C_wave = fx.make_view(fx.add_offset(lds_C_ptr, wave * C_WAVE_ROWS * BLOCK_N), c_wave_box)
@@ -398,15 +582,15 @@ def gemm_kernel(
     fx.rocdl.s_wait_dscnt(0)
     fx.barrier()
     lane_c = (wm * 16 + 8 * khalf) * BLOCK_N + wn * 16 + lane_mod16
-    for h in range_constexpr(2):
+    for h in range_constexpr(C_PASSES):
         if h > 0:
             fx.rocdl.s_wait_tensorcnt(0)
             fx.barrier()
         # sched_barrier(0x7FF) keeps the stores from being merged into ds_store_2addr
-        for ii in range_constexpr(4):
-            for j in range_constexpr(4):
+        for ii in range_constexpr(C_PASS_REPS):
+            for j in range_constexpr(B_REPS):
                 for v in range_constexpr(8):
-                    src_c = frag_view(frag_c[4 * h + ii][j], v, fx.make_layout(1, 1))
+                    src_c = frag_view(frag_c[C_PASS_REPS * h + ii][j], v, fx.make_layout(1, 1))
                     dst_c = fx.make_view(
                         fx.add_offset(lds_C_ptr, lane_c + (32 * ii + v) * BLOCK_N + 64 * j),
                         fx.make_layout(1, 1),
@@ -417,7 +601,6 @@ def gemm_kernel(
         fx.barrier()
         fx.copy(tdm_C, lds_C_wave, gC_wave[h])
     fx.rocdl.s_wait_tensorcnt(0)
-
 
 @flyc.jit
 def launch_gemm(
@@ -438,10 +621,12 @@ def launch_gemm(
     OUT_KIND: fx.Constexpr[int],
     NUM_STAGES: fx.Constexpr[int],
     TAIL: fx.Constexpr[int],
+    CLUSTER_M: fx.Constexpr[int],
+    CLUSTER_N: fx.Constexpr[int],
+    CLUSTER_SYNC: fx.Constexpr[int],
     stream: fx.Stream = fx.Stream(None),
 ):
-    grid_tot = (M // BLOCK_M) * (N // BLOCK_N)
-    gemm_kernel(
+    kernel = gemm_kernel(
         A,
         B,
         A_s,
@@ -459,7 +644,25 @@ def launch_gemm(
         OUT_KIND,
         NUM_STAGES,
         TAIL,
-    ).launch(grid=(grid_tot, 1, 1), block=(NUM_THREADS, 1, 1), stream=stream)
+        CLUSTER_M,
+        CLUSTER_N,
+        CLUSTER_SYNC,
+        value_attrs=(
+            {"rocdl.cluster_dims": f"{CLUSTER_M},{CLUSTER_N},1"}
+            if const_expr(CLUSTER_M * CLUSTER_N > 1)
+            else {}
+        ),
+    )
+    if const_expr(CLUSTER_M * CLUSTER_N > 1):
+        kernel.launch(
+            grid=(M // BLOCK_M, N // BLOCK_N, 1),
+            block=(NUM_THREADS, 1, 1),
+            stream=stream,
+            cluster=(CLUSTER_M, CLUSTER_N, 1),
+        )
+    else:
+        grid_tot = (M // BLOCK_M) * (N // BLOCK_N)
+        kernel.launch(grid=(grid_tot, 1, 1), block=(NUM_THREADS, 1, 1), stream=stream)
 
 
 def use_pow2_scales():
@@ -539,6 +742,8 @@ def fp8_blocked_matmul(
     b_2d: bool,
     pow2_scales=None,
     num_stages: int = DEFAULT_NUM_STAGES,
+    cluster=None,
+    cluster_sync: int = DEFAULT_CLUSTER_SYNC,
     stream=None,
 ):
     """D[M, N] = dequant(a, a_scale) @ dequant(b, b_scale)^T.
@@ -549,6 +754,10 @@ def fp8_blocked_matmul(
       b_scale  1x128 blocks, [K/128, >= N]            (b_2d=False)
                128x128 blocks, [N/128, >= K/128]      (b_2d=True)
     pow2_scales=None reads NVTE_FP8_BLOCK_SCALING_FP32_SCALES. D float32, bfloat16 or float16.
+    cluster = (cluster_m, cluster_n) multicasts the A/B loads across WG clusters; None picks
+    DEFAULT_CLUSTER for K <= MCAST_MAX_K, else (1, 1). A dimension whose tile count the cluster does
+    not divide falls back to 1. cluster_sync: K tiles between in-loop cluster barriers (0 = none;
+    power-of-two scales only, the FP32-scale kernel spills with it).
     """
     if a.ndim != 2 or b.ndim != 2 or D.ndim != 2:
         raise ValueError(
@@ -575,8 +784,17 @@ def fp8_blocked_matmul(
         raise FlyDSLUnsupportedError("FlyDSL FP8 block scaling requires contiguous a, b and D")
     if len({a.device, b.device, a_scale.device, b_scale.device, D.device}) != 1:
         raise ValueError("a, b, scales and D must be on the same device")
-    if num_stages not in (2, 3):
-        raise ValueError(f"num_stages must be 2 or 3, got {num_stages}")
+    if num_stages not in (2, 3, 4):
+        raise ValueError(f"num_stages must be 2, 3 or 4, got {num_stages}")
+    if cluster is None:
+        cluster = DEFAULT_CLUSTER if k <= MCAST_MAX_K else (1, 1)
+    cluster_m, cluster_n = (int(c) for c in cluster)
+    if cluster_m < 1 or cluster_n < 1 or cluster_m * cluster_n > MAX_CLUSTER_WGS:
+        raise ValueError(
+            f"cluster must be >= 1 per dim with at most {MAX_CLUSTER_WGS} WGs, got {cluster}"
+        )
+    if cluster_sync < 0:
+        raise ValueError(f"cluster_sync must be >= 0, got {cluster_sync}")
     check_fp8_blocked_shape(m, n, k)
 
     k_tiles = k // BLOCK_K
@@ -587,6 +805,16 @@ def fp8_blocked_matmul(
         bs_ld = _scale_ld(b_scale, k_tiles, n, "b")
     if pow2_scales is None:
         pow2_scales = use_pow2_scales()
+    if cluster_sync and not pow2_scales:
+        raise FlyDSLUnsupportedError(
+            "FlyDSL FP8 block scaling cluster_sync needs power-of-two scales (the FP32-scale "
+            "kernel spills registers with in-loop cluster barriers)"
+        )
+    if (m // BLOCK_M) % cluster_m:
+        cluster_m = 1
+    if (n // BLOCK_N) % cluster_n:
+        cluster_n = 1
+    use_cluster = cluster_m * cluster_n > 1
 
     if stream is None:
         stream = torch.cuda.current_stream(a.device)
@@ -598,7 +826,10 @@ def fp8_blocked_matmul(
         FP8_FMTS[b_dtype],
         OUT_KINDS[D.dtype],
         num_stages,
-        min(k_tiles, num_stages - 1),
+        min(k_tiles, num_stages if pow2_scales else num_stages - 1),
+        cluster_m,
+        cluster_n,
+        cluster_sync if use_cluster else 0,
     )
     args = (
         a.view(torch.uint8),
