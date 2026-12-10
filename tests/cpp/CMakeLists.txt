@@ -10,12 +10,7 @@ option(USE_ROCM "Use ROCm" ON)
 set(USE_CUDA OFF)
 
 if (USE_ROCM)
-  #Check if ROCm exists
-  if( ((EXISTS "/opt/rocm/") OR (EXISTS $ENV{ROCM_PATH})) )
-    message("Using AMD Platform")
-  else()
-    message(FATAL_ERROR "Could not ROCm installation")
-  endif()
+  include("${CMAKE_CURRENT_SOURCE_DIR}/../../build_tools/rocm_utils.cmake")
 else()
   #Check if CUDA exists
   if (EXISTS "$ENV{CUDA_HOME}/bin/nvcc")
@@ -33,7 +28,6 @@ if(USE_ROCM)
   # Disable Asserts In Code (Can't use asserts on HIP stack.)
   add_definitions(-DNDEBUG)
   add_definitions(-DUSE_ROCM)
-  include("${CMAKE_CURRENT_SOURCE_DIR}/../../build_tools/rocm_utils.cmake")
 else()
   if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES)
     if (CUDAToolkit_VERSION VERSION_GREATER_EQUAL 12.8)
@@ -86,16 +80,64 @@ include_directories(${CMAKE_SOURCE_DIR})
 
 if(USE_CUDA)
   find_package(CUDAToolkit REQUIRED)
-  include(${CMAKE_SOURCE_DIR}/../../3rdparty/cudnn-frontend/cmake/cuDNN.cmake)
+  include(${CMAKE_SOURCE_DIR}/../../transformer_engine/common/cmake/cuDNN.cmake)
 else()
   set(GPU_TARGETS ${CMAKE_HIP_ARCHITECTURES})
   find_package(hip REQUIRED)
+  find_package(hiprand REQUIRED)
+  find_package(hiprtc REQUIRED)
+  find_package(hipblaslt REQUIRED)
+  # ROCm libs used by libtransformer_engine.so must be direct link deps of test
+  # binaries. DT_RUNPATH on the executable does not apply to transitive NEEDED
+  # libs, so gtest_discover_tests fails loading e.g. libroctx64.so.4 otherwise.
+  set(TE_ROCM_TEST_LIBS hip::host hip::device roctx64 hiprtc roc::hipblaslt hip::hiprand)
+  list(APPEND CMAKE_BUILD_RPATH "${ROCM_PATH}/lib")
+  # Emit RPATH (not RUNPATH) so ${ROCM_PATH}/lib also covers any remaining
+  # transitive ROCm NEEDED entries from libtransformer_engine.so.
+  set(CMAKE_EXE_LINKER_FLAGS "${CMAKE_EXE_LINKER_FLAGS} -Wl,--disable-new-dtags")
 endif()
 
 if(USE_ROCM)
   include("${CMAKE_CURRENT_SOURCE_DIR}/../../build_tools/hipify/hipify.cmake")
   TE_Hipify(${CMAKE_CURRENT_SOURCE_DIR})
+
+  # Register original source files as configure dependencies so that
+  # editing them triggers re-configuration and re-hipification.
+  # SOURCES covers explicitly listed .cu/.cpp files; headers (.h, .cuh,
+  # .hpp) are globbed from BASE_DIR since they are not enumerated in SOURCES.
+  function(TE_AddHipifyDeps SOURCES BASE_DIR)
+      set(_deps)
+      foreach(_src ${SOURCES})
+          get_filename_component(_abs "${BASE_DIR}/${_src}" ABSOLUTE)
+          list(APPEND _deps "${_abs}")
+      endforeach()
+      file(GLOB _hdrs
+          "${BASE_DIR}/*.h"
+          "${BASE_DIR}/*.cuh"
+          "${BASE_DIR}/*.hpp"
+      )
+      list(APPEND _deps ${_hdrs})
+      set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${_deps})
+  endfunction()
 endif()
+
+# Must match how libtransformer_engine.so was built, hence the env var default.
+option(NVTE_WITH_CUTEDSL
+       "Link the tests against libpython, required when libtransformer_engine.so was built with NVTE_WITH_CUTEDSL=ON"
+       "$ENV{NVTE_WITH_CUTEDSL}")
 
 add_subdirectory(operator)
 add_subdirectory(util)
+
+if(NVTE_WITH_CUTEDSL)
+  # Executables that link libtransformerengine.so must also link to the Python::Python to provide
+  # the definitions of these CPython symbols at runtime via dynamic linking.
+  # Find the interpreter too so older CMake versions use its version to locate libpython.
+  find_package(Python COMPONENTS Interpreter Development.Embed REQUIRED)
+  foreach(test_target test_operator test_util)
+    target_link_libraries(${test_target} PRIVATE
+                          "-Wl,--no-as-needed"
+                          Python::Python
+                          "-Wl,--as-needed")
+  endforeach()
+endif()

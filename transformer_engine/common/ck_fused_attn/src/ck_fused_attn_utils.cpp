@@ -5,9 +5,7 @@
  ************************************************************************/
 
 #include <utility>
-#include <dlfcn.h>
 #include <filesystem>
-#include <mutex> //once_flag
 
 #include <hip/hip_runtime_api.h>
 
@@ -72,45 +70,6 @@ ck_tile::index_t get_nhead_stride_bias(
   }
 }
 
-void set_aiter_asm_dir() {
-  static std::once_flag aiter_asm_dir_once;
-  std::call_once(aiter_asm_dir_once, []() {
-    Dl_info info;
-    // dladdr expects void*; avoid reinterpret_cast<void*>(fn) (not ISO C++).
-    union {
-      void (*fn)();
-      void *addr;
-    } sym{};
-    sym.fn = set_aiter_asm_dir;
-    dladdr(sym.addr, &info);
-    const char* log_ck_config_env = std::getenv("NVTE_LOG_CK_CONFIG");
-    bool log_ck_config = log_ck_config_env && std::string(log_ck_config_env) == "1";
-    // Check if user has set AITER_ASM_DIR, if yes, skip auto setting and log
-    // the value if NVTE_LOG_CK_CONFIG is set
-    const char* aiter_asm_dir = std::getenv("AITER_ASM_DIR");
-    if (aiter_asm_dir) {
-      if (log_ck_config) {
-        std::cout << "AITER_ASM_DIR is set by user to: " << aiter_asm_dir << std::endl;
-      }
-      return;
-    }
-    // Check standard path
-    auto install_lib_path = std::filesystem::path(info.dli_fname).parent_path() / "aiter";
-    if(std::filesystem::exists(install_lib_path)) {
-      setenv("AITER_ASM_DIR", install_lib_path.c_str(), 1);
-      if (log_ck_config) {
-        std::cout << "AITER_ASM_DIR set to: " << getenv("AITER_ASM_DIR") << std::endl;
-      }
-      return;
-    }
-    if(log_ck_config) {
-      std::cout << "Checked AITER_ASM_DIR path: " << install_lib_path << " does not exist." << std::endl;
-    }
-  });
-}
-
-
-const bool aiterAsmDirInitialized = (set_aiter_asm_dir(), true);
 
 bool open_ck_fused_attn_log_file(std::ofstream& log_file, const char* file_prefix, const std::string& log_dir_str) {
   // Explicitly use std::cout as a fallback
@@ -148,14 +107,18 @@ std::ostream* get_ck_log_stream() {
   return log_stream;
 }
 
+// Return AITER's data_type kernel-selection tag. The tag may encode a
+// combination of input and output types rather than the input dtype alone.
 std::string get_data_type_str(DType dtype){
   std::string data_type_str;
   if(dtype==DType::kFloat16){
     data_type_str = "fp16";
   }else if(dtype==DType::kBFloat16){
     data_type_str = "bf16";
+  }else if(dtype==DType::kFloat8){
+    data_type_str = "fp8bf16";
+    // "fp8bf16" selects FP8 input with BF16 output; "fp8" selects FP8 output.
   }else{
-    //TODO: better error out system
     throw std::runtime_error("Invalid dtype in ck_fused_attn.");
   }
   return data_type_str;
@@ -180,22 +143,22 @@ BiasShape get_bias_shape(uint64_t b, uint64_t h, uint64_t bias_b, uint64_t bias_
   return BiasShape::kNumBiasShapes;
 }
 
-//get ck_tile bias_type and CK_FUSED_ATTN bias_shape
-std::pair<bias_enum, BiasShape> get_ck_bias_type_shape(BiasType attn_bias_type, uint64_t b, uint64_t h, uint64_t bias_b, uint64_t bias_h){
+//get ck_tile bias_type and CK_FUSED_ATTN bias_shape from a fwd/bwd args struct
+std::pair<bias_enum, BiasShape> get_ck_bias_type_shape(const CKAttnCommonArgs* args){
   bias_enum bias_type;
-  BiasShape bias_shape; 
-  if (attn_bias_type==BiasType::no_bias){
+  BiasShape bias_shape;
+  if (args->attn_bias_type==BiasType::no_bias){
     bias_type = bias_enum::no_bias;
-  }else if (attn_bias_type==BiasType::elementwise_bias){
+  }else if (args->attn_bias_type==BiasType::elementwise_bias){
     bias_type = bias_enum::elementwise_bias;
-    bias_shape = get_bias_shape(b, h, bias_b, bias_h);
-  }else if (attn_bias_type==BiasType::alibi){
+    bias_shape = get_bias_shape(args->b, args->h, args->bias_b, args->bias_h);
+  }else if (args->attn_bias_type==BiasType::alibi){
     bias_type = bias_enum::alibi;
   }else{
     //TODO: better error out system
     throw std::runtime_error("Invalid bias_type in ck_fused_attn.");
   }
-  return std::make_pair(bias_type, bias_shape); 
+  return std::make_pair(bias_type, bias_shape);
 }
 
 __global__ void get_runtime_max_seqlen_kernel(

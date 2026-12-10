@@ -8,17 +8,24 @@
 
 #include <hip/hip_runtime.h>
 
+#include <algorithm>
 #include <array>
 #include <type_traits>
 #include <vector>
 #include <memory>
 
 #include <transformer_engine/transformer_engine.h>
+
+#include "common/util/cuda_runtime.h"
 #include "../../common.h"
+#include "../../util/system.h"
 
 #include "ck_tile/core.hpp"
+#include "ck_tile/host/kernel_launch.hpp"
 #include "ck_tile/ops/epilogue.hpp"
+#include "ck_tile/ops/elementwise/unary_element_wise_operation.hpp"
 #include "ck_tile/ops/gemm.hpp"
+#include "ck_tile/ops/gemm/kernel/mx_grouped_gemm_kernel.hpp"
 
 namespace transformer_engine {
 namespace grouped_gemm {
@@ -70,11 +77,33 @@ static inline const transformer_engine::SimpleTensor& scale_inv_view(const trans
   return t.scale_inv;
 }
 
+enum class GPUArch {
+  GFX942,
+  GFX950,
+  GFX1250,
+  UNKNOWN
+};
+
+static inline GPUArch detect_gpu_arch() {
+  switch (cuda::sm_arch()) {
+    case 94:
+      return GPUArch::GFX942;
+    case 95:
+      return GPUArch::GFX950;
+    case 125:
+      return GPUArch::GFX1250;
+    default:
+      return GPUArch::UNKNOWN;
+  }
+}
+
 struct GroupedGemmRunContext {
     const NVTETensor* A = nullptr;
     const NVTETensor* B = nullptr;
     NVTETensor* D = nullptr;
     int64_t N = 0;
+
+    GPUArch arch = GPUArch::UNKNOWN;
 
     int group_num = 0;
     bool transA = false;
@@ -84,6 +113,7 @@ struct GroupedGemmRunContext {
     size_t workspace_bytes = 0;
     hipStream_t stream = nullptr;
 
+    bool use_a_columnwise_data = false;
     bool use_b_columnwise_data = false;
     bool accumulate = false;
 };
@@ -127,19 +157,26 @@ static inline bool has_sufficient_workspace(const GroupedGemmRunContext& ctx) {
   return true;
 }
 
-template <typename Kernel, typename DescContainer>
+template <typename Kernel, int kBlockPerCu = 1, typename DescContainer>
 static inline bool launch_grouped_gemm_kernel(const DescContainer& descs,
                                               const GroupedGemmRunContext& ctx,
                                               const ck_tile::stream_config& stream_cfg) {
-  constexpr int kBlockPerCu = 1;
-
   const dim3 blocks = Kernel::BlockSize();
   const dim3 grids  = Kernel::GridSize(descs);
   auto kargs = Kernel::MakeKargs(descs);
 
   if (!Kernel::IsSupportedArgument(kargs)) {
     NVTE_WARN("ck_tile_grouped_gemm: CK_Tile kernel arguments not supported for this config. "
-              "Falling back.");
+              "transA=", ctx.transA, " transB=", ctx.transB,
+              " accumulate=", ctx.accumulate, " groups=", ctx.group_num,
+              ". Falling back. "
+              "CK_Tile constraints for bf16/fp16: "
+              "contiguous dim of A and B must be dword-aligned (even).");
+    for (size_t i = 0; i < descs.size(); ++i) {
+      NVTE_WARN("  group ", i, ": M=", descs[i].M, " N=", descs[i].N, " K=", descs[i].K,
+                " stride_A=", descs[i].stride_A, " stride_B=", descs[i].stride_B,
+                " stride_E=", descs[i].stride_E);
+    }
     return false;
   }
 

@@ -1,3 +1,5 @@
+# This file was modified for portability to AMDGPU
+# Copyright (c) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2022-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 #
 # See LICENSE for license information.
@@ -12,19 +14,26 @@ import torch
 
 from transformer_engine_torch import CommOverlapType, bulk_overlap_ag_with_external_gemm
 from ...cpp_extensions import general_gemm
-from ...distributed import get_distributed_world_size
+from ...distributed import gather_along_first_dim, get_distributed_world_size
 from ...module.base import (
     _2X_ACC_DGRAD,
     _2X_ACC_WGRAD,
     fill_userbuffers_buffer_for_all_gather,
-    get_dummy_wgrad,
     get_ub,
+    ub_overlap_disabled,
+    using_cublasmp_backend,
 )
 from ...quantized_tensor import Quantizer
 from ...tensor.mxfp8_tensor import MXFP8Quantizer
 from ...utils import canonicalize_device, canonicalize_dtype, clear_tensor_data
 from ..basic import BasicLinear, Bias, ReduceScatter
-from .._common import maybe_dequantize, is_quantized_tensor
+from .._common import (
+    get_accumulate_flag_in_param,
+    get_dummy_wgrads_for_params,
+    get_main_grad_from_param,
+    is_quantized_tensor,
+    maybe_dequantize,
+)
 from ..op import FusedOperation, FusibleOperation, OperationContext
 
 
@@ -125,18 +134,18 @@ class UserbuffersBackwardLinear(FusedOperation):
             Tensor datatype
         grad_weight: torch.Tensor, optional
             Loss gradient w.r.t. weight tensor
-        accumulate_into_grad_weight: bool, default = `False`
+        accumulate_into_grad_weight: bool, default = False
             Add result to weight grad instead of overwriting
-        tensor_parallel_mode: {`None`, "column", "row"}, default = `None`
+        tensor_parallel_mode: {None, "column", "row"}, default = None
             Mode for tensor parallelism
         tensor_parallel_group: torch.distributed.ProcessGroup, default = world group
             Process group for tensor parallelism
-        sequence_parallel: bool, default = `False`
+        sequence_parallel: bool, default = False
             Whether to apply sequence parallelism together with tensor
             parallelism, i.e. distributing input or output tensors
             along outer dimension (sequence or batch dim) when not
             distributing along inner dimension (embedding dim)
-        with_quantized_compute: bool, default = `False`
+        with_quantized_compute: bool, default = False
             Whether to perform compute with quantized data.
         input_quantizer: Quantizer, optional
             Builder class for quantized input tensor.
@@ -229,7 +238,10 @@ class UserbuffersBackwardLinear(FusedOperation):
         # Note: Communication patterns are (1) overlap dy all-gather
         # with dgrad GEMM, (2) overlap x all-gather with dgrad GEMM
         # and dx reduce-scatter with wgrad GEMM, (3) overlap dx
-        # reduce-scatter with dgrad GEMM
+        # reduce-scatter with dgrad GEMM. The cuBLASMp backend does
+        # not support bulk overlaps; we use (3) for column-parallel
+        # and gather x separately for wgrad.
+        is_cublasmp = using_cublasmp_backend()
         ub_comm_dgrad = None
         ub_comm_wgrad = None
         ub_type_dgrad = None
@@ -244,7 +256,7 @@ class UserbuffersBackwardLinear(FusedOperation):
             ub_type_dgrad = CommOverlapType.AG
             with_dgrad_all_gather_dy = True
         elif tensor_parallel_mode == "column":
-            if input_requires_grad and weight_requires_grad:
+            if input_requires_grad and weight_requires_grad and not is_cublasmp:
                 with_bulk_overlap = True
                 ub_comm_dgrad = get_ub(ub_comm_name + "_dgrad", with_quantized_compute)
                 ub_type_dgrad = CommOverlapType.AG
@@ -260,7 +272,9 @@ class UserbuffersBackwardLinear(FusedOperation):
                 ub_comm_dgrad = get_ub(ub_comm_name + "_dgrad", with_quantized_compute)
                 ub_type_dgrad = CommOverlapType.RS
                 with_dgrad_reduce_scatter_dx = True
-                if ub_comm_dgrad.is_fp8_ubuf():
+                # cuBLASMp manages its own buffers, so the FP8 buffer
+                # restriction does not apply.
+                if not is_cublasmp and ub_comm_dgrad.is_fp8_ubuf():
                     raise RuntimeError(
                         "Userbuffers reduce-scatter is not supported with FP8 buffers"
                     )
@@ -310,16 +324,49 @@ class UserbuffersBackwardLinear(FusedOperation):
 
         # Cast input tensor dtype if needed
         x_local = None
+        cublasmp_column_tp = (
+            is_cublasmp and tensor_parallel_mode == "column" and weight_requires_grad
+        )
         if weight_requires_grad:
             if input is None:
                 raise ValueError("Input tensor is required to compute weight grad")
             x_local = input
             if with_quantized_compute:
                 if not is_quantized_tensor(x_local):
-                    input_quantizer.set_usage(columnwise=True)
+                    if cublasmp_column_tp:
+                        # The upcoming all-gather needs rowwise FP8 (transposes
+                        # are computed during the gather) or columnwise MXFP8
+                        # (rowwise->columnwise can't be done after gather).
+                        if isinstance(input_quantizer, MXFP8Quantizer):
+                            input_quantizer.set_usage(rowwise=False, columnwise=True)
+                        else:
+                            input_quantizer.set_usage(rowwise=True, columnwise=False)
+                    else:
+                        input_quantizer.set_usage(columnwise=True)
                     x_local = input_quantizer(x_local)
             else:
                 x_local = maybe_dequantize(x_local, dtype)
+
+        # cuBLASMp does not support bulk overlap so we start an async gather of x_local here
+        # to overlap with the dgrad GEMM+RS in the column-parallel case.
+        x_total = None
+        x_total_work = None
+        if cublasmp_column_tp:
+            quantizer = None
+            if with_quantized_compute:
+                quantizer = input_quantizer
+                if isinstance(quantizer, MXFP8Quantizer):
+                    quantizer.set_usage(rowwise=False, columnwise=True)
+                else:
+                    # FP8 per-tensor: gather rowwise + create the columnwise
+                    # transpose during the gather.
+                    quantizer.set_usage(rowwise=True, columnwise=True)
+            x_total, x_total_work = gather_along_first_dim(
+                x_local,
+                tensor_parallel_group,
+                async_op=True,
+                quantizer=quantizer,
+            )
 
         # dgrad GEMM
         dx_local = None
@@ -389,7 +436,10 @@ class UserbuffersBackwardLinear(FusedOperation):
                 extra_output=dx_local if with_dgrad_reduce_scatter_dx else None,
                 bulk_overlap=with_bulk_overlap,
             )
-            if not (with_dgrad_reduce_scatter_dx or with_wgrad_reduce_scatter_dx):
+
+            # cuBLASMp's GEMM+RS writes the reduce-scattered output directly into the GEMM output
+            # tensor; the extra-output buffer is only used with Userbuffers.
+            if is_cublasmp or not (with_dgrad_reduce_scatter_dx or with_wgrad_reduce_scatter_dx):
                 dx_local = dx
 
         # wgrad GEMM
@@ -397,7 +447,26 @@ class UserbuffersBackwardLinear(FusedOperation):
         if weight_requires_grad:
 
             # Initialize grad output
-            if tensor_parallel_mode == "row" and isinstance(grad_output_quantizer, MXFP8Quantizer):
+            if is_cublasmp and tensor_parallel_mode == "row":
+                # cuBLASMp's AG+GEMM DGRAD does not preserve the gathered dy ensor. Re-gather
+                # dy_local for wgrad with the appropriate quantization direction for each recipe.
+                if grad_output_quantizer is not None:
+                    if isinstance(grad_output_quantizer, MXFP8Quantizer):
+                        # MXFP8 can't convert rowwise to columnwise, so gather
+                        # columnwise data directly.
+                        grad_output_quantizer.set_usage(rowwise=False, columnwise=True)
+                    else:
+                        # FP8 per-tensor: gather rowwise + create the columnwise
+                        # transpose during the gather.
+                        grad_output_quantizer.set_usage(rowwise=True, columnwise=True)
+                dy, _ = gather_along_first_dim(
+                    dy_local,
+                    tensor_parallel_group,
+                    quantizer=grad_output_quantizer,
+                )
+            elif tensor_parallel_mode == "row" and isinstance(
+                grad_output_quantizer, MXFP8Quantizer
+            ):
                 # UB does not support pipelined overlapping grad output
                 # all-gather with wgrad GEMM. Also, we can't
                 # convert row-scaled MXFP8 to column-scaled, so we
@@ -440,6 +509,12 @@ class UserbuffersBackwardLinear(FusedOperation):
             # Initialize input tensor
             if tensor_parallel_mode == "row":
                 x = x_local
+            elif x_total is not None:
+                # cuBLASMp+column TP: use the async-gathered x_total.
+                if x_total_work is not None:
+                    x_total_work.wait()
+                    x_total_work = None
+                x = x_total
             if x is None:
                 raise RuntimeError(
                     "wgrad GEMM requires input tensor, which has not been initialized"
@@ -503,7 +578,7 @@ class UserbuffersBackwardLinear(FusedOperation):
         # Get basic operations
         idx = self._op_idxs["linear"]
         linear_op = self.basic_ops[idx]
-        linear_op_ctx = basic_op_ctxs[-1]
+        linear_op_ctx = basic_op_ctxs[0]
         bias_op = None
         if self._op_idxs["bias"] is not None:
             idx = self._op_idxs["bias"]
@@ -519,16 +594,9 @@ class UserbuffersBackwardLinear(FusedOperation):
         grad_weight = None
         if linear_op_ctx.weight_requires_grad and accumulate_into_main_grad:
             weight_param = linear_op.weight
-            if hasattr(weight_param, "__fsdp_param__"):
-                weight_param.main_grad = weight_param.get_main_grad()
-            accumulate_into_main_grad = not getattr(weight_param, "overwrite_main_grad", False)
-            if not hasattr(weight_param, "main_grad"):
-                raise RuntimeError(
-                    "BasicLinear op is configured with "
-                    "accumulate_into_main_grad=True, "
-                    "but weight parameter does not have main_grad attribute"
-                )
-            grad_weight = weight_param.main_grad.detach()
+            main_grad = get_main_grad_from_param(weight_param, op_label="UserbuffersBackwardLinear")
+            accumulate_into_main_grad = get_accumulate_flag_in_param(weight_param)
+            grad_weight = main_grad.detach()
         else:
             accumulate_into_main_grad = False
 
@@ -563,114 +631,97 @@ class UserbuffersBackwardLinear(FusedOperation):
         # Megatron-LM wgrad fusion
         # Note: Return dummy tensor for grad weight if needed.
         if accumulate_into_main_grad:
-            grad_weight = None
-            weight_param = linear_op.weight
-            if hasattr(weight_param, "grad_added_to_main_grad"):
-                weight_param.grad_added_to_main_grad = True
-                grad_weight = get_dummy_wgrad(
-                    list(weight_param.size()),
-                    weight_param.dtype,
-                    zero=getattr(weight_param, "zero_out_wgrad", False),
-                )
+            grad_weight = get_dummy_wgrads_for_params([linear_op.weight])[0]
 
         # Return gradients
         grad_params = [() for _ in range(len(self.basic_ops))]
         grad_params[self._op_idxs["linear"]] = (grad_weight,)
         if bias_op is not None:
             grad_params[self._op_idxs["bias"]] = (grad_bias,)
-        grad_params.reverse()
         grad_extra_inputs = [() for _ in range(len(self.basic_ops))]
         return grad_input, grad_params, grad_extra_inputs
 
+    @staticmethod
+    def fuse_backward_ops(
+        ops: list[FusibleOperation],
+        **unused,  # pylint: disable=unused-argument
+    ) -> list[FusibleOperation]:
+        """Apply operation fusion for backward pass.
 
-def fuse_userbuffers_backward_linear(
-    ops: list[tuple[FusibleOperation, list[int]]],
-) -> list[tuple[FusibleOperation, list[int]]]:
-    """Substitute linear operations with Userbuffers implementation
+        Parameters
+        ----------
+        ops : list of FusibleOperation
+            Backward pass operations.
+        recipe : Recipe, optional
+            Quantization recipe.
 
-    Parameters
-    ----------
-    ops : list of tuples
-        Backward pass operations and the indices of the corresponding
-        basic operations.
+        Returns
+        -------
+        ops : list of FusibleOperation
+            Updated backward pass operations
 
-    Returns
-    -------
-    ops : list of tuples
-        Updated backward pass operations
+        """
 
-    """
+        # Return immediately if environment is not distributed
+        if not torch.distributed.is_initialized() or torch.distributed.get_world_size() == 1:
+            return ops
 
-    # Return immediately if environment is not distributed
-    if not torch.distributed.is_initialized() or torch.distributed.get_world_size() == 1:
-        return ops
+        # Scan through ops, fusing if possible
+        out = []
+        window = []
+        while ops:
 
-    # Sliding window in list of ops
-    window = []
+            # Shift window
+            out.extend(window)
+            window, ops = ops[:1], ops[1:]
 
-    def peek_next_op() -> Optional[FusibleOperation]:
-        """Get next op in list of ops"""
-        nonlocal ops
-        if not ops:
-            return None
-        return ops[-1][0]
-
-    def pop_next_op() -> FusibleOperation:
-        """Remove next op from list of ops and add to sliding window"""
-        nonlocal ops, window
-        window.insert(0, ops[-1])
-        ops = ops[:-1]
-        return window[0][0]
-
-    # Scan through ops in reverse order, fusing if possible
-    out_reversed = []
-    while ops:
-        out_reversed.extend(reversed(window))
-        window.clear()
-
-        # Check if next op is linear
-        next_op = pop_next_op()
-        if not isinstance(next_op, BasicLinear):
-            continue
-        linear = next_op
-        if linear._userbuffers_options is None:
-            continue
-
-        # Check if next op is bias
-        bias = None
-        if linear.tensor_parallel_mode != "row" and isinstance(peek_next_op(), Bias):
-            bias = pop_next_op()
-
-        # Check if next op is reduce-scatter
-        reduce_scatter = None
-        if linear.tensor_parallel_mode is None and isinstance(peek_next_op(), ReduceScatter):
-            reduce_scatter = pop_next_op()
-
-        # Check for invalid combinations
-        if reduce_scatter is None:
-            if linear.tensor_parallel_mode is None:
+            # Check if first op is linear
+            if not isinstance(window[0], BasicLinear):
                 continue
-            if linear.tensor_parallel_size == 1:
+            linear = window[0]
+            if linear._userbuffers_options is None:
                 continue
-            if linear.tensor_parallel_mode == "row" and bias is not None:
-                continue
-        else:
-            if linear.tensor_parallel_mode is not None:
-                continue
-            if reduce_scatter.process_group_size == 1:
+            # No buffer was registered for these names, so there is nothing to overlap with.
+            comm_name = linear._userbuffers_options["comm_name"]
+            if ub_overlap_disabled(comm_name + "_dgrad") or ub_overlap_disabled(
+                comm_name + "_wgrad"
+            ):
                 continue
 
-        # Replace window with fused op
-        op = UserbuffersBackwardLinear(
-            linear=linear,
-            bias=bias,
-            reduce_scatter=reduce_scatter,
-        )
-        basic_op_idxs = [basic_op_idxs[0] for _, basic_op_idxs in window]
-        window = [(op, basic_op_idxs)]
+            # Check if next op is bias
+            bias = None
+            if linear.tensor_parallel_mode != "row" and ops and isinstance(ops[0], Bias):
+                bias, ops = ops[0], ops[1:]
+                window.append(bias)
 
-    # Return list of ops
-    out_reversed.extend(reversed(window))
-    out = out_reversed
-    out.reverse()
-    return out
+            # Check if next op is reduce-scatter
+            reduce_scatter = None
+            if linear.tensor_parallel_mode is None and ops and isinstance(ops[0], ReduceScatter):
+                reduce_scatter, ops = ops[0], ops[1:]
+                window.append(reduce_scatter)
+
+            # Check for invalid combinations
+            if reduce_scatter is None:
+                if linear.tensor_parallel_mode is None:
+                    continue
+                if linear.tensor_parallel_size == 1:
+                    continue
+                if linear.tensor_parallel_mode == "row" and bias is not None:
+                    continue
+            else:
+                if linear.tensor_parallel_mode is not None:
+                    continue
+                if reduce_scatter.process_group_size == 1:
+                    continue
+
+            # Replace window with fused op
+            op = UserbuffersBackwardLinear(
+                linear=linear,
+                bias=bias,
+                reduce_scatter=reduce_scatter,
+            )
+            window = [op]
+
+        # Return list of ops
+        out.extend(window)
+        return out

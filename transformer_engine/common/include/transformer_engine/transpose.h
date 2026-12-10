@@ -1,4 +1,6 @@
 /*************************************************************************
+ * This file was modified for portability to AMDGPU
+ * Copyright (c) 2026, Advanced Micro Devices, Inc. All rights reserved.
  * Copyright (c) 2022-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  *
  * See LICENSE for license information.
@@ -33,8 +35,11 @@ void nvte_cast_transpose(const NVTETensor input, NVTETensor output, cudaStream_t
 
 /*! \brief Transpose the input.
  *
- *  \param[in]     input               Input tensor of shape [N, H].
- *  \param[out]    transposed_output   Result of the transpose. Shape: [H, N].
+ *  Leading input dimensions are flattened for the transpose. The output
+ *  may retain them after its first dimension: [..., H] -> [H, ...].
+ *
+ *  \param[in]     input               Input tensor of shape [..., H].
+ *  \param[out]    transposed_output   Result of the transpose. Shape: [H, ...].
  *  \param[in]     stream              CUDA stream used for the operation.
  */
 void nvte_transpose(const NVTETensor input, NVTETensor transposed_output, cudaStream_t stream);
@@ -92,6 +97,23 @@ void nvte_fp8_transpose_dbias(const NVTETensor input, NVTETensor transposed_outp
  */
 void nvte_multi_cast_transpose(size_t num_tensors, const NVTETensor* input_list,
                                NVTETensor* output_list, cudaStream_t stream);
+
+#ifdef __HIP_PLATFORM_AMD__
+/*! \brief Cast and transpose multiple tensors with fused padding.
+ *
+ *  Input tensors may have fewer rows than output tensors. Rows beyond
+ *  valid_num_rows are zero-filled in the output and excluded from amax.
+ *
+ *  \param[in]     num_tensors             Number of tensors.
+ *  \param[in]     input_list              List of 2D input tensors (unpadded).
+ *  \param[in,out] output_list             List of casted tensors (padded).
+ *  \param[in]     valid_num_rows_list     Per-tensor valid row count, or NULL
+ *                                         for no padding (all rows valid).
+ *  \param[in]     stream                  CUDA stream used for the operation.
+ */
+void nvte_multi_cast_transpose_with_padding(size_t num_tensors, const NVTETensor *input_list, NVTETensor *output_list,
+                                            const int *valid_num_rows_list, cudaStream_t stream);
+#endif
 
 /*! \brief Compute backward of GeLU operation on the input, then cast and transpose.
  *         Additionally, reduce the result of the GeLU backward along the first dimension.
@@ -325,6 +347,32 @@ void nvte_dsreglu_cast_transpose(const NVTETensor input, const NVTETensor act_in
  *  \param[in]     stream              CUDA stream used for the operation.
  */
 void nvte_swap_first_dims(const NVTETensor input, NVTETensor output, cudaStream_t stream);
+
+/*! \brief Transpose NVFP4 packed data.
+ *
+ *  Unlike FP8, NVFP4 packs two 4-bit values per byte. This function correctly
+ *  handles the nibble repacking during transpose.
+ *
+ *  \param[in]  input   Input tensor with packed FP4 data. Shape: [M, K/2] bytes.
+ *  \param[out] output  Output tensor with transposed packed data. Shape: [K, M/2] bytes.
+ *  \param[in]  stream  CUDA stream.
+ */
+void nvte_nvfp4_data_transpose(const NVTETensor input, NVTETensor output, cudaStream_t stream);
+
+/*! \brief Transpose NVFP4 tile-level scales from rowwise to columnwise format.
+ *
+ * Takes rowwise_scale_inv where scales are stored at every 16th row (tile boundaries)
+ * and produces columnwise_scale_inv where scales are repeated 16 times per tile row.
+ * Scale values are stored as E4M3 (fp8) in uint8 tensors.
+ *
+ *  \param[in]     input       Input tensor with rowwise scales [M_padded, K_tiles], uint8 (E4M3).
+ *  \param[out]    output      Output tensor with columnwise scales [K_padded, M_tiles], uint8 (E4M3).
+ *  \param[in]     M_tiles     Number of tiles in M dimension.
+ *  \param[in]     K_tiles     Number of tiles in K dimension.
+ *  \param[in]     stream      CUDA stream.
+ */
+void nvte_nvfp4_scale_transpose(const NVTETensor input, NVTETensor output, size_t M_tiles,
+                                size_t K_tiles, cudaStream_t stream);
 
 #ifdef __cplusplus
 }  // extern "C"

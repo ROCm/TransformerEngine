@@ -4,16 +4,54 @@
 
 """GEMM API that enables custom GEMM logic for custom quantization recipes."""
 
-from typing import Iterable, Optional
+import dataclasses
+import enum
+from typing import Iterable, Optional, Sequence
 
 import torch
 
-from transformer_engine.pytorch.custom_recipes.quantization import (
-    MMParams,
-    GEMMType,
-)
 from transformer_engine.pytorch.quantized_tensor import QuantizedTensorStorage, Quantizer
 from transformer_engine.pytorch.tensor.utils import is_custom
+
+
+@enum.unique
+class GEMMType(enum.Enum):
+    """Type of GEMM operation being performed."""
+
+    FPROP = "fprop"
+    DGRAD = "dgrad"
+    WGRAD = "wgrad"
+
+
+@dataclasses.dataclass(frozen=True)
+class MMParams:
+    """Matrix multiplication parameters."""
+
+    out_dtype: torch.dtype | None = None
+    # Use split accumulator for more accurate FP8 GEMM
+    use_split_accumulator: bool = True
+
+
+def _restore_activation_shape(
+    result: torch.Tensor,
+    original_shape: Optional[Sequence[int]],
+    gemm_type: GEMMType,
+) -> torch.Tensor:
+    """Restore logical activation dimensions on FPROP and DGRAD outputs.
+
+    Custom ``qgemm`` implementations operate on flattened matrix operands and
+    may return a 2-D result. Shape restoration belongs to this adapter so user
+    implementations do not need to duplicate TE's logical-shape handling.
+    """
+    if original_shape is None:
+        raise ValueError(
+            f"{gemm_type.value.upper()} GEMM: input original_shape is None, "
+            "cannot determine output shape"
+        )
+    output_shape = (*original_shape[:-1], result.shape[-1])
+    if tuple(result.shape) == output_shape:
+        return result
+    return result.view(output_shape)
 
 
 def custom_gemm(
@@ -32,7 +70,8 @@ def custom_gemm(
     grad: bool = False,
 ) -> Iterable[Optional[torch.Tensor]]:
     """Dispatch GEMM to quantizer's qgemm method."""
-    assert is_custom(A) and is_custom(B), "A and B must be custom tensors"
+    if not (is_custom(A) and is_custom(B)):
+        raise TypeError("A and B must be custom tensors")
 
     A, B = B, A
 
@@ -68,12 +107,14 @@ def custom_gemm(
     if gemm_type == GEMMType.FPROP:
         qx, sx = A.data, A.scale
         qw, sw = B.data, B.scale
-        assert qx is not None
-        assert sx is not None
-        assert qw is not None
-        assert sw is not None
-        assert A.original_shape is not None
-
+        if qx is None:
+            raise ValueError("FPROP GEMM: quantized activation data (A.data) is None")
+        if sx is None:
+            raise ValueError("FPROP GEMM: activation scale (A.scale) is None")
+        if qw is None:
+            raise ValueError("FPROP GEMM: quantized weight data (B.data) is None")
+        if sw is None:
+            raise ValueError("FPROP GEMM: weight scale (B.scale) is None")
         # Call quantizer's qgemm method
         result = quantizer.qgemm(
             qx,
@@ -87,18 +128,18 @@ def custom_gemm(
             qresult_x=A,
             qresult_w=B,
         )
-        if len(A.original_shape) > 2:
-            # Original input was 3D, so we need to reshape result back to 3D
-            batch_size = A.original_shape[0]
-            seq_len = A.original_shape[1]
-            result = result.view(batch_size, seq_len, result.shape[-1])
+        result = _restore_activation_shape(result, A.original_shape, gemm_type)
     elif gemm_type == GEMMType.DGRAD:
         qdy, sdy = A.data, A.scale
         qw_t, sw_t = B.data_t, B.scale_t
-        assert qdy is not None
-        assert sdy is not None
-        assert qw_t is not None
-        assert sw_t is not None
+        if qdy is None:
+            raise ValueError("DGRAD GEMM: quantized gradient data (A.data) is None")
+        if sdy is None:
+            raise ValueError("DGRAD GEMM: gradient scale (A.scale) is None")
+        if qw_t is None:
+            raise ValueError("DGRAD GEMM: transposed quantized weight data (B.data_t) is None")
+        if sw_t is None:
+            raise ValueError("DGRAD GEMM: transposed weight scale (B.scale_t) is None")
 
         result = quantizer.qgemm(
             qdy,
@@ -112,13 +153,18 @@ def custom_gemm(
             qresult_x=A,
             qresult_w=B,
         )
+        result = _restore_activation_shape(result, A.original_shape, gemm_type)
     elif gemm_type == GEMMType.WGRAD:
         qdy_t, sdy_t = A.data_t, A.scale_t
         qx_t, sx_t = B.data_t, B.scale_t
-        assert qdy_t is not None
-        assert sdy_t is not None
-        assert qx_t is not None
-        assert sx_t is not None
+        if qdy_t is None:
+            raise ValueError("WGRAD GEMM: transposed quantized gradient data (A.data_t) is None")
+        if sdy_t is None:
+            raise ValueError("WGRAD GEMM: transposed gradient scale (A.scale_t) is None")
+        if qx_t is None:
+            raise ValueError("WGRAD GEMM: transposed quantized activation data (B.data_t) is None")
+        if sx_t is None:
+            raise ValueError("WGRAD GEMM: transposed activation scale (B.scale_t) is None")
 
         result = quantizer.qgemm(
             qdy_t,

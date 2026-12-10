@@ -1,4 +1,6 @@
 /*************************************************************************
+ * This file was modified for portability to AMDGPU
+ * Copyright (c) 2026, Advanced Micro Devices, Inc. All rights reserved.
  * Copyright (c) 2022-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  *
  * See LICENSE for license information.
@@ -9,12 +11,20 @@
 #include <transformer_engine/transpose.h>
 
 #include <algorithm>
+#include <functional>
+#include <numeric>
 
 #include "../common.h"
 #include "../util/rtc.h"
 #include "../util/string.h"
 #include "../utils.cuh"
 #include "./transpose.h"
+#ifdef __HIP_PLATFORM_AMD__
+#include "../util/cuda_runtime.h"
+#include "../util/system.h"
+#include "../cast/core/rocm_tdm_common.cuh"
+#include "./rocm_transpose_tdm.cuh"
+#endif  // #ifdef __HIP_PLATFORM_AMD__
 
 namespace transformer_engine {
 namespace detail {
@@ -191,17 +201,55 @@ __global__ void __launch_bounds__(block_size)
   }
 }
 
+#ifdef __HIP_PLATFORM_AMD__
+// Transposes input, as the num_rows x row_length matrix it flattens to, with the gfx1250 Tensor Data
+// Mover where it applies.
+bool try_transpose_tdm(const Tensor &input, const Tensor &noop, Tensor *output,
+                       const size_t num_rows, const size_t row_length, cudaStream_t stream) {
+  const size_t type_size = typeToSize(input.data.dtype);
+  if (type_size > 4 || num_rows % 16 != 0 ||
+      !dispatch::common::use_tdm(num_rows, row_length, {input.data.dptr, output->data.dptr})) {
+    return false;
+  }
+  const auto *noop_ptr = static_cast<const fp32 *>(noop.data.dptr);
+  if (type_size == 1) {
+    // gfx1250 B0 stores 256-byte rows faster, from about 16 MiB (see transpose_tdm::launch).
+    const bool wide =
+        dispatch::common::wide_tdm_blocks() && num_rows * row_length > (size_t{16} << 20);
+    transpose_tdm::launch(static_cast<const uint8_t *>(input.data.dptr),
+                          static_cast<uint8_t *>(output->data.dptr), num_rows, row_length, noop_ptr,
+                          stream, wide);
+  } else if (type_size == 2) {
+    transpose_tdm::launch(static_cast<const uint16_t *>(input.data.dptr),
+                          static_cast<uint16_t *>(output->data.dptr), num_rows, row_length, noop_ptr,
+                          stream);
+  } else {
+    transpose_tdm::launch(static_cast<const uint32_t *>(input.data.dptr),
+                          static_cast<uint32_t *>(output->data.dptr), num_rows, row_length, noop_ptr,
+                          stream);
+  }
+  NVTE_CHECK_CUDA(cudaGetLastError());
+  return true;
+}
+#endif  // #ifdef __HIP_PLATFORM_AMD__
+
 }  // namespace
 
 void transpose(const Tensor &input, const Tensor &noop, Tensor *output_, cudaStream_t stream) {
   Tensor &output = *output_;
-  NVTE_CHECK(input.data.shape.size() == 2, "Input must have 2 dimensions.");
-  NVTE_CHECK(output.data.shape.size() == 2, "Output must have 2 dimensions.");
-  const size_t row_length = input.data.shape[1];
-  const size_t num_rows = input.data.shape[0];
+  NVTE_CHECK(!input.data.shape.empty(), "Input must have at least one dimension.");
+  NVTE_CHECK(!output.data.shape.empty(), "Output must have at least one dimension.");
+  const auto flat_dims = input.flat_2d_dims();
+  const size_t num_rows = flat_dims[0];
+  const size_t row_length = flat_dims[1];
 
-  NVTE_CHECK(output.data.shape[0] == row_length, "Wrong dimension of output.");
-  NVTE_CHECK(output.data.shape[1] == num_rows, "Wrong dimension of output.");
+  NVTE_CHECK(output.data.shape[0] == row_length, "Output has invalid first dimension (expected ",
+             row_length, ", got ", output.data.shape[0], ").");
+  const size_t output_cols = std::accumulate(output.data.shape.begin() + 1, output.data.shape.end(),
+                                             size_t{1}, std::multiplies<size_t>());
+  NVTE_CHECK(output_cols == num_rows,
+             "Output has invalid product of dimensions after the first (expected ", num_rows,
+             ", got ", output_cols, ").");
 
   NVTE_CHECK(input.data.dptr != nullptr, "Input is not allocated.");
   NVTE_CHECK(output.data.dptr != nullptr, "Output is not allocated.");
@@ -213,6 +261,12 @@ void transpose(const Tensor &input, const Tensor &noop, Tensor *output_, cudaStr
     NVTE_CHECK(noop.data.dtype == DType::kFloat32);
     NVTE_CHECK(noop.data.dptr != nullptr);
   }
+
+#ifdef __HIP_PLATFORM_AMD__
+  if (try_transpose_tdm(input, noop, &output, num_rows, row_length, stream)) {
+    return;
+  }
+#endif  // #ifdef __HIP_PLATFORM_AMD__
 
   TRANSFORMER_ENGINE_TYPE_SWITCH_OUTPUT(
       input.data.dtype, Type, constexpr const char *type_name = TypeInfo<Type>::name;

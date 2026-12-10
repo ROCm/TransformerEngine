@@ -28,7 +28,11 @@ from ...utils import (
     devices_match,
 )
 from ..op import BasicOperation, OperationContext
-from .._common import maybe_autocast_dtype, maybe_dequantize
+from .._common import (
+    get_fused_normalization_quantizer,
+    maybe_autocast_dtype,
+    maybe_dequantize,
+)
 
 if IS_HIP_EXTENSION:
     from ...triton_kernels.norms_common import (
@@ -42,7 +46,7 @@ class RMSNorm(BasicOperation):
 
     Applies Root Mean Square Layer Normalization over a mini-batch of
     inputs as described in the paper
-    `Root Mean Square Layer Normalization <https://arxiv.org/abs/1910.07467>`__
+    `Root Mean Square Layer Normalization <https://arxiv.org/abs/1910.07467>`__ .
 
     .. math::
         y = \frac{x}{\sqrt{\mathrm{Var}[x] + \varepsilon}} * \gamma
@@ -60,8 +64,8 @@ class RMSNorm(BasicOperation):
         Tensor device
     dtype : torch.dtype, default = default dtype
         Tensor datatype
-    zero_centered_gamma : bool, default = 'False'
-        If `True`, the :math:`\gamma` parameter is initialized to zero
+    zero_centered_gamma : bool, default = False
+        If ``True``, the :math:`\gamma` parameter is initialized to zero
         and the calculation changes to
 
             .. math::
@@ -162,11 +166,6 @@ class RMSNorm(BasicOperation):
             weight = torch.nn.Parameter(weight)
         self.weight = weight
 
-    def pre_first_fuser_forward(self) -> None:
-        super().pre_first_fuser_forward()
-        if self.weight.device.type == "meta":
-            self.reset_parameters()
-
     def op_forward(
         self,
         ctx: OperationContext,
@@ -176,6 +175,9 @@ class RMSNorm(BasicOperation):
     ) -> torch.Tensor:
         if is_in_onnx_export_mode():
             return self.op_onnx_forward(input_)
+
+        # Fall back to a high-precision output when fused quantization is unsupported.
+        next_op_input_quantizer = get_fused_normalization_quantizer(next_op_input_quantizer)
 
         # Check tensor dims
         weight = self.weight

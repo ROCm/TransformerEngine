@@ -6,6 +6,7 @@
  * See LICENSE for license information.
  ************************************************************************/
 
+#include <transformer_engine/fused_router.h>
 #include <transformer_engine/transformer_engine.h>
 
 #include <cassert>
@@ -127,6 +128,20 @@ void hash_combine(int64_t &seed, const T &v, Rest... rest) {
   seed ^= std::hash<T>{}(v) + 0x9e3779b9 + (seed << 6) + (seed >> 2);
   (hash_combine(seed, rest), ...);
 }
+
+enum class JAXX_Score_Function : int64_t {
+  SIGMOID = 0,
+  SOFTMAX = 1,
+  SQRTSOFTPLUS = 2,
+};
+
+// Mirror of NVTERoutingMapFormat for JAX FFI plumbing. Values are taken
+// directly from the C enum in
+// transformer_engine/common/include/transformer_engine/fused_router.h.
+enum class JAXX_Routing_Map_Format : int64_t {
+  BYTEMAP = NVTE_ROUTING_MAP_FORMAT_BYTEMAP,
+  BITMAP_U8 = NVTE_ROUTING_MAP_FORMAT_BITMAP_U8,
+};
 
 enum class JAXX_Collective_Op : int64_t {
   NONE = 0,

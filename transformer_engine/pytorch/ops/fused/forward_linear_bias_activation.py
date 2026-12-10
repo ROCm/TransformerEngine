@@ -5,16 +5,13 @@
 """Fused operation for forward GEMM + bias + activation."""
 
 from __future__ import annotations
-from collections.abc import Iterable
-from typing import Any, Optional
+from typing import Optional
 
 import torch
 
-from ...cpu_offload import is_cpu_offload_enabled, mark_activation_offload
-from ...quantization import FP8GlobalStateManager
-from ...tensor import Quantizer
 from ..basic import BasicLinear, Bias
-from ..op import FusedOperation, FusibleOperation, OperationContext
+from ..basic.basic_linear import BasicLinearFwdArgs
+from ..op import FusedOperation, FusibleOperation
 
 
 class ForwardLinearBiasActivation(FusedOperation):
@@ -50,146 +47,105 @@ class ForwardLinearBiasActivation(FusedOperation):
         # Index of each basic operations
         self._op_idxs: dict[str, Optional[int]] = op_idxs
 
-    def fuser_forward(
-        self,
-        basic_op_ctxs: list[OperationContext],
-        input_: torch.Tensor,
-        *,
-        basic_op_extra_inputs: list[tuple[torch.Tensor, ...]],
-        prev_op_grad_output_quantizer: Optional[Quantizer],
-        next_op_input_quantizer: Optional[Quantizer],
-        basic_op_kwargs: list[dict[str, Any]],
-    ) -> tuple[torch.Tensor, Iterable[Iterable[torch.Tensor]]]:
+    fwd_args_type = BasicLinearFwdArgs
 
-        # Get basic operations
-        idx = self._op_idxs["linear"]
-        linear_op = self.basic_ops[idx]
-        linear_op_ctx = basic_op_ctxs[idx]
-        if self._op_idxs["bias"] is None:
-            bias_op = None
-            bias_op_ctx = None
-            bias = None
-        else:
-            idx = self._op_idxs["bias"]
-            bias_op = self.basic_ops[idx]
-            bias_op_ctx = basic_op_ctxs[idx]
-            bias = bias_op.bias
-            if basic_op_kwargs[idx]:
-                raise ValueError("Bias operation forward does not expect keyword arguments")
-        if self._op_idxs["activation"] is None:
-            activation_op = None  # pylint: disable=unused-variable
-        else:
+    def compile_unsupported_reason(self, mode: str) -> Optional[str]:
+        reason = super().compile_unsupported_reason(mode)
+        if reason is not None:
+            return reason
+        return self.basic_ops[0].compile_unsupported_reason(mode)
+
+    def pack_forward_args(self, basic_op_ctxs, input_, *, basic_op_kwargs, **kwargs):
+        if self._op_idxs["activation"] is not None:
             raise NotImplementedError("Activations are not yet supported")
-
-        # Check which grads are required
-        input_requires_grad = linear_op_ctx.requires_grad
-        weight_requires_grad = linear_op_ctx.requires_grad and linear_op.weight.requires_grad
-
-        # Quantizers
-        input_quantizer = linear_op.get_quantizer("forward", 0)
-        weight_quantizer = linear_op.get_quantizer("forward", 1)
-        output_quantizer = next_op_input_quantizer
-        grad_output_quantizer = linear_op.get_quantizer("backward", 0)
-        grad_input_quantizer = prev_op_grad_output_quantizer
-        with_quantized_compute = FP8GlobalStateManager.is_fp8_enabled()
-
-        # Get autocast dtype if needed
-        if torch.is_autocast_enabled():
-            dtype = torch.get_autocast_dtype("cuda")
-        else:
-            dtype = linear_op.weight.dtype
-
-        # Linear forward
-        output, x_local, w = BasicLinear._functional_forward(
-            input=input_,
-            weight=linear_op.weight,
-            bias=bias,
-            dtype=dtype,
-            tensor_parallel_mode=linear_op.tensor_parallel_mode,
-            tensor_parallel_group=linear_op.tensor_parallel_group,
-            sequence_parallel=linear_op.sequence_parallel,
-            with_quantized_compute=with_quantized_compute,
-            input_quantizer=input_quantizer,
-            weight_quantizer=weight_quantizer,
-            output_quantizer=output_quantizer,
-            input_requires_grad=input_requires_grad,
-            weight_requires_grad=weight_requires_grad,
+        args = self.basic_ops[0].pack_forward_args(
+            basic_op_ctxs[:1], input_, basic_op_kwargs=basic_op_kwargs[:1], **kwargs
         )
+        if self._op_idxs["bias"] is not None:
+            idx = self._op_idxs["bias"]
+            if basic_op_kwargs[idx]:
+                raise ValueError("Bias forward does not expect keyword arguments")
+            args.bias = self.basic_ops[idx].bias
+        return args
 
-        # Save state for backward pass
-        if linear_op_ctx.requires_grad:
-            if is_cpu_offload_enabled():
-                mark_activation_offload(x_local)
-            linear_op_ctx.save_for_backward(x_local, w)
-            linear_op_ctx.with_quantized_compute = with_quantized_compute
-            linear_op_ctx.input_quantizer = input_quantizer
-            linear_op_ctx.weight_quantizer = weight_quantizer
-            linear_op_ctx.grad_output_quantizer = grad_output_quantizer
-            linear_op_ctx.grad_input_quantizer = grad_input_quantizer
-            linear_op_ctx.dtype = dtype
-            linear_op_ctx.input_requires_grad = input_requires_grad
-            linear_op_ctx.weight_requires_grad = weight_requires_grad
-        if bias_op is not None and bias_op_ctx.requires_grad:
-            bias_op_ctx.grad_input_quantizer = linear_op.get_grad_output_quantizer()
+    @classmethod
+    def forward_compute(cls, args: BasicLinearFwdArgs, *, in_custom_op: bool = False):
+        output, extras, aux = BasicLinear.forward_compute(args, in_custom_op=in_custom_op)
+        if args.bias is not None:
+            extras.append(())
+        return output, extras, aux
 
-        return output, [() for _ in range(len(self.basic_ops))]
+    @classmethod
+    def forward_compute_fake(cls, args: BasicLinearFwdArgs):
+        output, extras, aux = BasicLinear.forward_compute_fake(args)
+        if args.bias is not None:
+            extras.append(())
+        return output, extras, aux
 
+    def forward_setup_context(self, basic_op_ctxs, args, aux) -> None:
+        self.basic_ops[0].forward_setup_context(basic_op_ctxs[:1], args, aux)
+        if self._op_idxs["bias"] is not None:
+            basic_op_ctxs[self._op_idxs["bias"]].grad_input_quantizer = (
+                args.grad_output_quantizer if args.backward_override is None else None
+            )
 
-def fuse_forward_linear_bias_activation(
-    ops: list[tuple[FusibleOperation, list[int]]],
-) -> list[tuple[FusibleOperation, list[int]]]:
-    """Fuse forward GEMM + bias + activation
+    @staticmethod
+    def fuse_forward_ops(
+        ops: list[FusibleOperation],
+        **unused,  # pylint: disable=unused-argument
+    ) -> list[FusibleOperation]:
+        """Apply operation fusion for forward pass.
 
-    Parameters
-    ----------
-    ops : list of tuples
-        Forward pass operations and the indices of the corresponding
-        basic operations.
+        Parameters
+        ----------
+        ops : list of FusibleOperation
+            Forward pass operations.
 
-    Returns
-    -------
-    ops : list of tuples
-        Updated forward pass operations
+        Returns
+        -------
+        ops : list of FusibleOperation
+            Updated forward pass operations
 
-    """
+        """
 
-    # Scan through ops, fusing if possible
-    out = []
-    window = []
-    while len(ops) >= 2:
+        # Scan through ops, fusing if possible
+        out = []
+        window, ops = ops[:2], ops[2:]
+        while len(window) == 2:
+
+            # Check if window matches pattern
+            matches_pattern = True
+            if not (isinstance(window[0], BasicLinear) and isinstance(window[1], Bias)):
+                matches_pattern = False
+            elif window[0].tensor_parallel_mode == "row":
+                # Row tensor-parallelism requires communication after
+                # the GEMM
+                matches_pattern = False
+            elif window[0].weight.dtype not in (torch.float16, torch.bfloat16):
+                # cuBLAS only supports fused GEMM+bias+activation with
+                # FP16 and BF16 output
+                matches_pattern = False
+
+            if matches_pattern:
+                # Construct fused op if window matches pattern
+                op = ForwardLinearBiasActivation(
+                    linear=window[0],
+                    bias=window[1],
+                    activation=None,
+                )
+                window = [op]
+            else:
+                # Shift window if window doesn't match pattern
+                out.extend(window[:-1])
+                window = window[-1:]
+
+            # Adjust window to expected size
+            out.extend(window[:-2])
+            window = window[-2:]
+            while ops and len(window) < 2:
+                window.append(ops[0])
+                ops = ops[1:]
+
+        # Return list of ops
         out.extend(window)
-
-        # Check if first op is linear
-        window, ops = ops[:1], ops[1:]
-        op1, _ = window[0]
-        if not isinstance(op1, BasicLinear):
-            continue
-        if op1.tensor_parallel_mode == "row":
-            # Row tensor-parallelism requires communication after the
-            # GEMM
-            continue
-        if op1.weight.dtype not in (torch.float16, torch.bfloat16):
-            # cuBLAS only supports fused GEMM+bias+activation with
-            # FP16 and BF16 output
-            continue
-
-        # Check if second op is bias
-        op2, _ = ops[0]
-        if not isinstance(op2, Bias):
-            continue
-        window.extend(ops[:1])
-        ops = ops[1:]
-
-        # Replace window with fused op
-        op = ForwardLinearBiasActivation(
-            linear=window[0][0],
-            bias=window[1][0],
-            activation=None,
-        )
-        basic_op_idxs = [basic_op_idxs[0] for _, basic_op_idxs in window]
-        window = [(op, basic_op_idxs)]
-
-    # Return list of ops
-    out.extend(window)
-    out.extend(ops)
-    return out
+        return out

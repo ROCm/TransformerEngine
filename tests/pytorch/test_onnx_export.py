@@ -32,7 +32,6 @@ from typing import Optional, Union, Tuple, List
 from onnxruntime_extensions import PyCustomOpDef, get_library_path, onnx_op
 import transformer_engine.pytorch as te
 from transformer_engine.common import recipe
-import transformer_engine_torch as tex
 from transformer_engine.pytorch.export import is_in_onnx_export_mode, te_translation_table
 from transformer_engine.pytorch.quantization import FP8GlobalStateManager
 from transformer_engine.pytorch.utils import get_default_init_method
@@ -88,7 +87,7 @@ def trt_fp8_quantize(t, scale_inv):
     q = te.tensor.float8_tensor.Float8Quantizer(
         scale=1 / torch.from_numpy(scale_inv).cuda(),
         amax=torch.zeros([1]).cuda(),
-        fp8_dtype=tex.DType.kFloat8E4M3,
+        fp8_dtype=te.DType.kFloat8E4M3,
     )
     return q(x)._data.cpu().numpy()
 
@@ -108,7 +107,7 @@ def trt_fp8_dequantize(t, scale_inv):
     q = te.tensor.float8_tensor.Float8Quantizer(
         scale=1 / torch.from_numpy(scale_inv).cuda(),
         amax=torch.zeros([1]).cuda(),
-        fp8_dtype=tex.DType.kFloat8E4M3,
+        fp8_dtype=te.DType.kFloat8E4M3,
     )
     quantizer_tensor = q.create_tensor_from_data(x, fake_dtype=torch.float32)
     return quantizer_tensor.dequantize().cpu().numpy()
@@ -125,7 +124,7 @@ def trt_fp8_dequantize(t, scale_inv):
 def trt_mxfp8_quantize(t):
     """MXFP8 quantization extension for ONNX Runtime."""
     x = torch.from_numpy(t).cuda()
-    q = te.tensor.mxfp8_tensor.MXFP8Quantizer(tex.DType.kFloat8E4M3)
+    q = te.tensor.mxfp8_tensor.MXFP8Quantizer(te.DType.kFloat8E4M3)
     return q(x)._rowwise_data.cpu().numpy(), q(x)._rowwise_scale_inv.cpu().numpy()
 
 
@@ -142,7 +141,7 @@ def trt_mxfp8_dequantize(t, scale_inv):
     """MXFP8 dequantization extension for ONNX Runtime."""
     x = torch.from_numpy(t).cuda()
     scale_inv_tensor = torch.from_numpy(scale_inv).cuda()
-    q = te.tensor.mxfp8_tensor.MXFP8Quantizer(tex.DType.kFloat8E4M3)
+    q = te.tensor.mxfp8_tensor.MXFP8Quantizer(te.DType.kFloat8E4M3)
     quantizer_tensor = q.create_tensor_from_data(x, scale_inv_tensor, fake_dtype=torch.float32)
     return quantizer_tensor.dequantize().cpu().numpy()
 
@@ -369,6 +368,11 @@ def validate_result(
     )
 
 
+def get_atol(precision: torch.dtype, default: float = 1e-3) -> float:
+    # ORT runs on CPU while TE runs on GPU; fp16 accumulation differences reach a few ULPs.
+    return 2e-2 if precision is torch.float16 else default
+
+
 def dtype2str(dtype: torch.dtype, fake_bf16_io=False):
     if fake_bf16_io:
         assert dtype == torch.bfloat16
@@ -382,9 +386,9 @@ def dtype2str(dtype: torch.dtype, fake_bf16_io=False):
 
 def as_te_type(dtype: torch.dtype):
     return {
-        torch.float32: tex.DType.kFloat32,
-        torch.float16: tex.DType.kFloat16,
-        torch.bfloat16: tex.DType.kBFloat16,
+        torch.float32: te.DType.kFloat32,
+        torch.float16: te.DType.kFloat16,
+        torch.bfloat16: te.DType.kBFloat16,
     }[dtype]
 
 
@@ -459,7 +463,7 @@ def _test_export_linear(
         if precision in (torch.bfloat16,):
             return
         if fp8_recipe is None:
-            validate_result(fname, inp, model, atol=1e-3, te_outputs=te_outputs)
+            validate_result(fname, inp, model, atol=get_atol(precision), te_outputs=te_outputs)
         else:
             validate_result(
                 fname, inp, model, atol=1e-2, is_fp8=fp8_recipe is not None, te_outputs=te_outputs
@@ -588,7 +592,7 @@ def _test_export_layernorm_linear(
             if precision in (torch.bfloat16,):
                 return
             if fp8_recipe is None:
-                validate_result(fname, inp, model, atol=1e-3, te_outputs=te_outputs)
+                validate_result(fname, inp, model, atol=get_atol(precision), te_outputs=te_outputs)
             elif precision != torch.bfloat16:
                 validate_result(
                     fname,
@@ -596,7 +600,11 @@ def _test_export_layernorm_linear(
                     model,
                     # For current scaling we use Float8Quantizer in tests + amax computed by hand,
                     # which has slightly different numerics than Float8CurrentScalingQuantizer.
-                    atol=1e-3 if fp8_recipe.__class__ is not recipe.Float8CurrentScaling else 2e-2,
+                    atol=(
+                        get_atol(precision)
+                        if fp8_recipe.__class__ is not recipe.Float8CurrentScaling
+                        else 2e-2
+                    ),
                     is_fp8=fp8_recipe is not None,
                     te_outputs=te_outputs,
                 )
@@ -674,7 +682,9 @@ def _test_export_layernorm_mlp(
         if precision in (torch.bfloat16,):
             return
         atol = (
-            2e-2 if fp8_recipe is not None else (5e-1 if activation == "swiglu" else 1e-3)
+            2e-2
+            if fp8_recipe is not None
+            else (5e-1 if activation == "swiglu" else get_atol(precision))
         )  # TODO(pgadzinski) - check 2e-2
         validate_result(
             fname, inp, model, atol=atol, is_fp8=fp8_recipe is not None, te_outputs=te_outputs
@@ -713,6 +723,14 @@ def test_export_layernorm_mlp_activation(seed_default_rng, activation):
     _test_export_layernorm_mlp(activation=activation)
 
 
+# Quantization recipes with fp8_dpa=True for attention emulation export test
+dpa_quantization_recipes = [None]  # None = no quantization
+if fp8_available:
+    dpa_quantization_recipes.append(recipe.DelayedScaling(fp8_dpa=True))
+    dpa_quantization_recipes.append(recipe.Float8CurrentScaling(fp8_dpa=True))
+
+
+@pytest.mark.parametrize("fp8_recipe", dpa_quantization_recipes)
 @pytest.mark.parametrize(
     "precision,      use_mask, attn_mask_type",
     [
@@ -730,6 +748,7 @@ def test_export_core_attention(
     precision: torch.dtype,
     use_mask: bool,
     attn_mask_type: str,
+    fp8_recipe: recipe.Recipe,
 ):
     # Set dimensions (these are arbitrary).
     seq_len, batch_size, num_attention_heads, kv_channels = (64, 4, 1, 64)
@@ -749,22 +768,25 @@ def test_export_core_attention(
 
     mask_str = get_attn_mask_str(use_mask, attn_mask_type)
     high_prec_str = dtype2str(precision)
-    fname = f"te.core_attention{mask_str}{high_prec_str}.onnx"
+    fp8_str = "_fp8_dpa" if fp8_recipe is not None else ""
+    fname = f"te.core_attention{fp8_str}{mask_str}{high_prec_str}.onnx"
+
+    is_fp8 = fp8_recipe is not None
 
     model = te.attention.DotProductAttention(
         num_attention_heads=num_attention_heads,
         kv_channels=kv_channels,
-        attention_dropout=0.5,
         qkv_format=qkv_format,
         attn_mask_type=attn_mask_type,
     ).to(device="cuda")
-    do_export(model, inp, fname, input_names=input_names, fp8_recipe=None)
-    te_outputs = te_infer(model, inp, is_fp8=False, fp8_recipe=None)
+    do_export(model, inp, fname, input_names=input_names, fp8_recipe=fp8_recipe)
+    te_outputs = te_infer(model, inp, is_fp8=is_fp8, fp8_recipe=fp8_recipe)
     serialize_inputs_outputs(fname, inp, te_outputs, input_names=input_names)
     if precision in (torch.bfloat16,):
         return
+    atol = 5e-1 if is_fp8 else 1e-2
     validate_result(
-        fname, inp, model, is_fp8=True, atol=1e-2, input_names=input_names, te_outputs=te_outputs
+        fname, inp, model, is_fp8=True, atol=atol, input_names=input_names, te_outputs=te_outputs
     )
 
 

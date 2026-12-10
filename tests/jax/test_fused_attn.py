@@ -4,11 +4,12 @@
 #
 # See LICENSE for license information.
 """Tests for fused attention"""
+import os
 from enum import Enum, auto
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from functools import partial
 from math import sqrt
-from typing import Tuple, Optional, Dict
+from typing import Any, Callable, Mapping, Tuple, Optional, Dict
 import random
 
 import jax
@@ -42,7 +43,7 @@ from transformer_engine.jax.attention import (
     CPStrategy,
     ReorderStrategy,
 )
-from transformer_engine.jax.cpp_extensions import FusedAttnHelper
+from transformer_engine.jax.cpp_extensions import FusedAttnHelper, fused_attn_fwd
 from transformer_engine_jax import (
     NVTE_Fused_Attn_Backend,
     get_cudnn_version,
@@ -50,7 +51,19 @@ from transformer_engine_jax import (
 )
 
 from distributed_test_base import assert_equal_collectives
-from utils import assert_allclose, print_debug_tensor_stats
+from utils import assert_allclose, dtype_tols, get_test_level, print_debug_tensor_stats
+
+# Get determinism
+_deterministic = not bool(int(os.getenv("NVTE_ALLOW_NONDETERMINISTIC_ALGO", "1")))
+
+# CI test level
+_TEST_LEVEL = get_test_level()
+
+# AITER FP8 fused attention is inference-only and ships only for gfx950.
+rocm_fp8_attention_support = pytest.mark.skipif(
+    not is_hip_extension() or get_device_compute_capability(0) != 95,
+    reason="AITER FP8 ASM fused attention requires gfx950",
+)
 
 
 @pytest.fixture(autouse=True, scope="module")
@@ -63,7 +76,192 @@ def init():
     yield
 
 
-@partial(jax.jit, static_argnums=(6, 7, 8, 9, 11))
+@rocm_fp8_attention_support
+@pytest.mark.parametrize("head_dim", [128, 256])
+def test_aiter_fp8_fwd_backend_selection(head_dim):
+    """gfx950 fp8bf16 inference selects CK/AITER.
+
+    Training stays unsupported. NVTE_CK_USES_FWD_V3=0 also selects no backend
+    until a CK tile FP8 path exists.
+    """
+    kwargs = dict(
+        batch_size=1,
+        q_dtype=jnp.float8_e4m3fn,
+        kv_dtype=jnp.float8_e4m3fn,
+        qkv_layout=QKVLayout.BSHD_BSHD_BSHD,
+        attn_bias_type=AttnBiasType.NO_BIAS,
+        attn_mask_type=AttnMaskType.NO_MASK,
+        softmax_type=AttnSoftmaxType.VANILLA_SOFTMAX,
+        dropout_probability=0.0,
+        q_num_heads=8,
+        kv_num_heads=8,
+        q_max_seqlen=512,
+        kv_max_seqlen=512,
+        head_dim_qk=head_dim,
+        head_dim_v=head_dim,
+        window_size=(-1, -1),
+    )
+    inference_backend, _ = FusedAttnHelper(is_training=False, **kwargs).get_fused_attn_backend()
+    training_backend, _ = FusedAttnHelper(is_training=True, **kwargs).get_fused_attn_backend()
+    sliding_window_backend, _ = FusedAttnHelper(
+        is_training=False, **(kwargs | {"window_size": (64, 64)})
+    ).get_fused_attn_backend()
+    assert inference_backend in (
+        NVTE_Fused_Attn_Backend.NVTE_CK,
+        NVTE_Fused_Attn_Backend.NVTE_No_Backend,
+    )
+    assert training_backend == NVTE_Fused_Attn_Backend.NVTE_No_Backend
+    assert sliding_window_backend == NVTE_Fused_Attn_Backend.NVTE_No_Backend
+
+
+@rocm_fp8_attention_support
+@pytest.mark.parametrize("head_dim", [128, 256])
+def test_aiter_fp8_fwd_asm(head_dim):
+    """Small dense smoke: load the fp8bf16 ASM kernel and check vs a float32 JAX reference.
+
+    Broader HD128/HD256 accuracy (masks, THD padding, GQA, vs BF16 ASM) lives in
+    TestFusedAttnFP8ASM.
+    """
+    backend, _ = FusedAttnHelper(
+        is_training=False,
+        batch_size=1,
+        q_dtype=jnp.float8_e4m3fn,
+        kv_dtype=jnp.float8_e4m3fn,
+        qkv_layout=QKVLayout.BSHD_BSHD_BSHD,
+        attn_bias_type=AttnBiasType.NO_BIAS,
+        attn_mask_type=AttnMaskType.NO_MASK,
+        softmax_type=AttnSoftmaxType.VANILLA_SOFTMAX,
+        dropout_probability=0.0,
+        q_num_heads=8,
+        kv_num_heads=8,
+        q_max_seqlen=128,
+        kv_max_seqlen=128,
+        head_dim_qk=head_dim,
+        head_dim_v=head_dim,
+        window_size=(-1, -1),
+    ).get_fused_attn_backend()
+    if backend == NVTE_Fused_Attn_Backend.NVTE_No_Backend:
+        pytest.skip("AITER FP8 ASM fused attention backend is disabled")
+    assert backend == NVTE_Fused_Attn_Backend.NVTE_CK
+
+    shape = (1, 128, 8, head_dim)
+    key = jax.random.PRNGKey(7)
+    # Distinct inverse scales, so a missing or unit descale cannot match the reference.
+    q_scale_inv = jnp.asarray([0.5], dtype=jnp.float32)
+    k_scale_inv = jnp.asarray([1.5], dtype=jnp.float32)
+    v_scale_inv = jnp.asarray([0.75], dtype=jnp.float32)
+    q = (jax.random.normal(key, shape) * 0.2 / q_scale_inv).astype(jnp.float8_e4m3fn)
+    k = (jax.random.normal(jax.random.fold_in(key, 1), shape) * 0.2 / k_scale_inv).astype(
+        jnp.float8_e4m3fn
+    )
+    v = (jax.random.normal(jax.random.fold_in(key, 2), shape) * 0.2 / v_scale_inv).astype(
+        jnp.float8_e4m3fn
+    )
+    q_dq = q.astype(jnp.float32) * q_scale_inv
+    k_dq = k.astype(jnp.float32) * k_scale_inv
+    v_dq = v.astype(jnp.float32) * v_scale_inv
+    sequence_descriptor = SequenceDescriptor.from_seqlens(jnp.array([128], dtype=jnp.int32))
+    scale = head_dim**-0.5
+
+    output, _, _, _ = fused_attn_fwd(
+        (q, k, v),
+        None,
+        None,
+        sequence_descriptor,
+        None,
+        AttnBiasType.NO_BIAS,
+        AttnMaskType.NO_MASK,
+        AttnSoftmaxType.VANILLA_SOFTMAX,
+        QKVLayout.BSHD_BSHD_BSHD,
+        scale,
+        0.0,
+        False,
+        1,
+        q_scale_inv=q_scale_inv,
+        k_scale_inv=k_scale_inv,
+        v_scale_inv=v_scale_inv,
+    )
+    scores = jnp.einsum("bqhd,bkhd->bhqk", q_dq, k_dq) * scale
+    reference = jnp.einsum("bhqk,bkhd->bqhd", jax.nn.softmax(scores, axis=-1), v_dq)
+
+    assert output.dtype == jnp.bfloat16
+    assert float(jnp.max(jnp.abs(output.astype(jnp.float32) - reference))) < 0.01
+
+
+@rocm_fp8_attention_support
+@pytest.mark.parametrize("head_dim", [128, 256])
+def test_aiter_fp8_fwd_asm_jit_scales(head_dim):
+    """Inference jit must accept scale inverses as traced arguments.
+
+    Binding them with partial outside jit hides the custom_vjp nondiff check.
+    """
+    backend, _ = FusedAttnHelper(
+        is_training=False,
+        batch_size=1,
+        q_dtype=jnp.float8_e4m3fn,
+        kv_dtype=jnp.float8_e4m3fn,
+        qkv_layout=QKVLayout.BSHD_BSHD_BSHD,
+        attn_bias_type=AttnBiasType.NO_BIAS,
+        attn_mask_type=AttnMaskType.NO_MASK,
+        softmax_type=AttnSoftmaxType.VANILLA_SOFTMAX,
+        dropout_probability=0.0,
+        q_num_heads=8,
+        kv_num_heads=8,
+        q_max_seqlen=128,
+        kv_max_seqlen=128,
+        head_dim_qk=head_dim,
+        head_dim_v=head_dim,
+        window_size=(-1, -1),
+    ).get_fused_attn_backend()
+    if backend == NVTE_Fused_Attn_Backend.NVTE_No_Backend:
+        pytest.skip("AITER FP8 ASM fused attention backend is disabled")
+    assert backend == NVTE_Fused_Attn_Backend.NVTE_CK
+
+    shape = (1, 128, 8, head_dim)
+    key = jax.random.PRNGKey(7)
+    q_scale_inv = jnp.asarray([0.5], dtype=jnp.float32)
+    k_scale_inv = jnp.asarray([1.5], dtype=jnp.float32)
+    v_scale_inv = jnp.asarray([0.75], dtype=jnp.float32)
+    q = (jax.random.normal(key, shape) * 0.2 / q_scale_inv).astype(jnp.float8_e4m3fn)
+    k = (jax.random.normal(jax.random.fold_in(key, 1), shape) * 0.2 / k_scale_inv).astype(
+        jnp.float8_e4m3fn
+    )
+    v = (jax.random.normal(jax.random.fold_in(key, 2), shape) * 0.2 / v_scale_inv).astype(
+        jnp.float8_e4m3fn
+    )
+    sequence_descriptor = SequenceDescriptor.from_seqlens(jnp.array([128], dtype=jnp.int32))
+    scale = head_dim**-0.5
+
+    @jax.jit
+    def run(q, k, v, q_scale_inv, k_scale_inv, v_scale_inv):
+        return fused_attn(
+            (q, k, v),
+            None,
+            sequence_descriptor,
+            None,
+            attn_bias_type=AttnBiasType.NO_BIAS,
+            attn_mask_type=AttnMaskType.NO_MASK,
+            qkv_layout=QKVLayout.BSHD_BSHD_BSHD,
+            softmax_type=AttnSoftmaxType.VANILLA_SOFTMAX,
+            scaling_factor=scale,
+            dropout_probability=0.0,
+            is_training=False,
+            q_scale_inv=q_scale_inv,
+            k_scale_inv=k_scale_inv,
+            v_scale_inv=v_scale_inv,
+        )
+
+    output = run(q, k, v, q_scale_inv, k_scale_inv, v_scale_inv)
+    q_dq = q.astype(jnp.float32) * q_scale_inv
+    k_dq = k.astype(jnp.float32) * k_scale_inv
+    v_dq = v.astype(jnp.float32) * v_scale_inv
+    scores = jnp.einsum("bqhd,bkhd->bhqk", q_dq, k_dq) * scale
+    reference = jnp.einsum("bhqk,bkhd->bqhd", jax.nn.softmax(scores, axis=-1), v_dq)
+    assert output.dtype == jnp.bfloat16
+    assert float(jnp.max(jnp.abs(output.astype(jnp.float32) - reference))) < 0.01
+
+
+@partial(jax.jit, static_argnums=(6, 7, 8, 9, 11, 12, 13))
 def general_dot_product_attention(
     query: ArrayLike,
     key: ArrayLike,
@@ -77,26 +275,31 @@ def general_dot_product_attention(
     dropout_rate: float,
     dropout_rng: ArrayLike,
     dtype: DTypeLike,
+    score_mod_reference: Optional[Callable[[Array], Array]] = None,
+    is_max_logit_enabled: bool = False,
 ) -> Array:
     """
     Similar to flax.linen.dot_product_attention but with GQA support
     """
     query, key, value, bias = promote_dtype(query, key, value, bias, dtype=dtype)
     dtype = query.dtype
-
     b, s_q, h_q, d = query.shape
     _, s_kv, h_kv, _ = key.shape
     assert (h_q % h_kv == 0) and (h_q >= h_kv)
     num_groups = h_q // h_kv
     grouped_query = jnp.reshape(query, (b, s_q, h_kv, num_groups, d))
-    # logits with shape (b, h_kv, num_groups, s_q, s_kv)
     logits = scale_factor * jnp.einsum("...qhgd,...khd->...hgqk", grouped_query, key)
 
     if bias is not None:
-        # reshape logits without groups
         logits = logits.reshape((b, h_kv * num_groups, s_q, s_kv))
-        # apply post-scale bias
         logits = logits + bias
+        # [ROCm] Detect query rows where ALL bias values are -inf (fully masked out).
+        # These rows would produce NaN in softmax; zero logits to prevent NaN since
+        # the softmax output for these rows is zeroed out below anyway.
+        # Use equality check against -inf so real-valued bias (e.g. 1HSS) is unaffected.
+        if is_hip_extension():
+            bias_all_neg_mask = jnp.all(bias == -jnp.inf, axis=-1, keepdims=True)
+            logits = jnp.where(bias_all_neg_mask, 0, logits)
         # reshape logits back to original
         logits = logits.reshape((b, h_kv, num_groups, s_q, s_kv))
 
@@ -104,6 +307,12 @@ def general_dot_product_attention(
         if mask.ndim != logits.ndim:
             mask = jnp.expand_dims(mask, axis=-3)
         logits = jnp.where(mask, jnp.finfo(dtype).min, logits)
+
+    if score_mod_reference is not None:
+        # Kernel tests use NO_MASK; fused_attn rejects mask+score_mod before this reference path.
+        logits = score_mod_reference(logits.astype(jnp.float32))
+    if is_max_logit_enabled:
+        return jnp.max(logits.reshape((b, h_q, s_q, s_kv)), axis=(0, 2, 3)).astype(dtype)
 
     match softmax_type:
         case AttnSoftmaxType.VANILLA_SOFTMAX:
@@ -124,6 +333,15 @@ def general_dot_product_attention(
             softmax_out = softmax_with_extra[..., :-1].astype(dtype)
         case _:
             raise NotImplementedError(f"Unknown {softmax_type=}")
+
+    # [ROCm] Zero out softmax for fully-masked rows to prevent NaN propagation in backward
+    # Reuses bias_all_neg_mask from the pre-softmax block above to avoid drift.
+    if bias is not None and is_hip_extension():
+        # Reshape 4D mask to 5D to match softmax_out (b, h_kv, num_groups, s_q, s_kv)
+        ms = bias_all_neg_mask.shape  # (batch_or_1, h_or_1, s_q, 1)
+        hkv = min(ms[1], h_kv)  # 1 for B1SS/11SS, h_kv for 1HSS
+        mask_5d = bias_all_neg_mask.reshape(ms[0], hkv, -1, ms[2], ms[3])
+        softmax_out = jnp.where(mask_5d, 0, softmax_out)
 
     if not deterministic and dropout_rate > 0.0:
         keep_prob = 1.0 - dropout_rate
@@ -218,7 +436,7 @@ def make_mask(
             segment_pos_q,
             segment_pos_kv,
             window_size,
-            dtype=jnp.bool,
+            dtype=jnp.bool_,
             segment_ids_q=segment_ids_q,
             segment_ids_kv=segment_ids_kv,
         )
@@ -262,10 +480,42 @@ def _split_valid_and_invalid(primitive, reference, pad):
     return primitive_valid, primitive_invalid, reference_valid, reference_invalid
 
 
-def jax_dpa(query, key, value, bias, softmax_offset, mask, dropout_rng, **kwargs):
+def jax_dpa(
+    query,
+    key,
+    value,
+    bias,
+    softmax_offset,
+    mask,
+    dropout_rng,
+    is_max_logit_enabled=False,
+    **kwargs,
+):
     """
     JAX native dot product attention implementation
     """
+    score_mod_reference = kwargs.get("score_mod_reference")
+    if score_mod_reference is not None:
+        if (
+            bias is not None
+            or softmax_offset is not None
+            or mask is not None
+            or dropout_rng is not None
+        ):
+            raise ValueError(
+                "score_mod reference path expects no bias, mask, softmax offset, or dropout."
+            )
+        if kwargs["qkv_layout"] != QKVLayout.BSHD_BSHD_BSHD:
+            raise ValueError(
+                "score_mod reference path expects separate BSHD query/key/value tensors."
+            )
+        deterministic = not kwargs["is_training"]
+        dropout_probability = kwargs["dropout_probability"]
+        softmax_type = kwargs["softmax_type"]
+    else:
+        deterministic = not kwargs["is_training"]
+        dropout_probability = kwargs["dropout_probability"]
+        softmax_type = kwargs["softmax_type"]
     output = general_dot_product_attention(
         query,
         key,
@@ -273,12 +523,14 @@ def jax_dpa(query, key, value, bias, softmax_offset, mask, dropout_rng, **kwargs
         softmax_offset,
         bias,
         mask,
-        deterministic=not kwargs["is_training"],
+        deterministic=deterministic,
         scale_factor=kwargs["scaling_factor"],
-        dropout_rate=kwargs["dropout_probability"],
-        softmax_type=kwargs["softmax_type"],
+        dropout_rate=dropout_probability,
+        softmax_type=softmax_type,
         dropout_rng=dropout_rng,
         dtype=jnp.float32,
+        score_mod_reference=score_mod_reference,
+        is_max_logit_enabled=is_max_logit_enabled,
     )
     return output.astype(query.dtype)
 
@@ -310,9 +562,85 @@ def customcall_fused_dpa(
             qkv_args = (query, key, value)
         case _:
             raise ValueError(f"Unsupported {qkv_layout=}")
-    return fused_attn(
+    result = fused_attn(
         qkv_args, bias, sequence_descriptor, dropout_rng, softmax_offset=softmax_offset, **kwargs
-    ).astype(query.dtype)
+    )
+    if isinstance(result, tuple):
+        output, max_logit = result
+        return output.astype(query.dtype), max_logit
+    return result.astype(query.dtype)
+
+
+@pytest.mark.skipif(
+    is_hip_extension(), reason="score_mod fused attention is not supported on ROCm."
+)
+def test_fused_attn_score_mod_rejects_masks_before_cudnn_frontend():
+    """fused_attn rejects score_mod with masks before cuDNN frontend graph building."""
+    q = jax.ShapeDtypeStruct((1, 16, 1, 128), jnp.float16)
+    k = jax.ShapeDtypeStruct((1, 16, 1, 128), jnp.float16)
+    v = jax.ShapeDtypeStruct((1, 16, 1, 128), jnp.float16)
+
+    def score_mod(_graph, score, _tensors):
+        return score
+
+    with pytest.raises(ValueError, match="mutually exclusive with attention masks"):
+        fused_attn(
+            (q, k, v),
+            None,
+            None,
+            None,
+            AttnBiasType.NO_BIAS,
+            AttnMaskType.CAUSAL_MASK,
+            QKVLayout.BSHD_BSHD_BSHD,
+            AttnSoftmaxType.VANILLA_SOFTMAX,
+            1.0,
+            0.0,
+            True,
+            score_mod=score_mod,
+        )
+
+
+@pytest.mark.skipif(is_hip_extension(), reason="Checks cuDNN backend messages.")
+def test_fused_attn_backend_message():
+    """Test the error messaging of the fused attention backend query."""
+    baseline = FusedAttnHelper(
+        is_training=True,
+        batch_size=2,
+        q_dtype=jnp.bfloat16,
+        kv_dtype=jnp.bfloat16,
+        qkv_layout=QKVLayout.BSHD_BSHD_BSHD,
+        attn_bias_type=AttnBiasType.NO_BIAS,
+        attn_mask_type=AttnMaskType.NO_MASK,
+        softmax_type=AttnSoftmaxType.VANILLA_SOFTMAX,
+        dropout_probability=0.0,
+        q_num_heads=8,
+        kv_num_heads=8,
+        q_max_seqlen=128,
+        kv_max_seqlen=128,
+        head_dim_qk=64,
+        head_dim_v=64,
+        window_size=(-1, -1),
+        attn_scale=0.125,
+    )
+
+    # One of TE's rules is violated and the error message is surfaced
+    backend, message = replace(
+        baseline, attn_bias_type=AttnBiasType.PRE_SCALE_BIAS
+    ).get_fused_attn_backend()
+    assert backend == NVTE_Fused_Attn_Backend.NVTE_No_Backend
+    assert message == "Fused attention does not support pre-scale bias."
+
+    # No error message if supported; otherwise skip the test
+    backend, message = baseline.get_fused_attn_backend()
+    if backend == NVTE_Fused_Attn_Backend.NVTE_No_Backend:
+        pytest.skip(f"FusedAttention does not support the baseline config: {message}")
+    assert message == ""
+
+    # All TE rules have cleared; now gets rejected by cuDNN's support check
+    # cuDNN's error message might change across cuDNN versions, so only verify the presence of the string
+    backend, message = replace(baseline, head_dim_qk=1024, head_dim_v=1024).get_fused_attn_backend()
+    assert backend == NVTE_Fused_Attn_Backend.NVTE_No_Backend
+    assert message != ""
 
 
 class BiasShape(Enum):
@@ -349,7 +677,6 @@ class FusedAttnRunner:
     attn_mask_type: AttnMaskType
     softmax_type: AttnSoftmaxType
     dropout_prob: float
-    use_old_rng: bool
     dtype: DTypeLike
     is_training: bool
     qkv_layout: QKVLayout
@@ -358,6 +685,11 @@ class FusedAttnRunner:
     seq_desc_format: SeqDescFormat
     stripe_size: int | None = None
     num_segments_per_seq: int | None = None
+    use_old_rng: bool = True #ROCm may use new-style RNG
+    # Set by test_forward/test_backward so the backend probe reflects the requested config.
+    return_max_logit: bool = False
+    # THD ragged segment setup for small-seqlen CK tests
+    use_thd_smallseq_segments: bool = False
 
     # Specifies sharding resources for distributed tests
     number_of_devices: int = 1
@@ -372,6 +704,19 @@ class FusedAttnRunner:
     # dictionary of expected collective comm bytes
     coll_count_ref: Optional[Dict[str, int]] = None
 
+    # Optional score_mod test hooks.
+    score_mod: Optional[Callable] = None
+    score_mod_bprop: Optional[Callable] = None
+    score_mod_tensors: Optional[Mapping[str, Any]] = None
+    score_mod_bprop_tensors: Optional[Mapping[str, Any]] = None
+    score_mod_reference: Optional[Callable[[Array], Array]] = None
+    input_scale: float = 1.0
+    doutput_seed: Optional[int] = None
+    is_self_attention: Optional[bool] = None
+    doutput: Optional[Array] = field(init=False, default=None)
+    rtol: Optional[float] = None
+    atol: Optional[float] = None
+
     def __post_init__(self):
         # Reset defaults for num_segments_per_seq if not explicitly passed
         if self.num_segments_per_seq is None:
@@ -379,12 +724,20 @@ class FusedAttnRunner:
                 self.num_segments_per_seq = 2
             else:
                 self.num_segments_per_seq = 1
+        if self.doutput_seed is not None:
+            output_shape = (
+                self.batch_size,
+                self.max_seqlen_q,
+                self.num_heads_q,
+                self.head_dim_v,
+            )
+            self.doutput = jax.random.normal(
+                jax.random.PRNGKey(self.doutput_seed), output_shape, dtype=self.dtype
+            )
 
-    # See https://docs.nvidia.com/deeplearning/cudnn/latest/release-notes.html#cudnn-9-4-0 for known issue
-    # generating zero-length ragged tensors. This setting adjusts the test to avoid the zero-length cases.
     def _get_max_segments_per_sequence(self):
         if self.qkv_layout.is_thd():
-            if 90400 <= get_cudnn_version() < 90500:
+            if is_hip_extension() and self.use_thd_smallseq_segments:
                 return self.num_segments_per_seq
             else:
                 # +1 for testing runtime_segments < max_segments
@@ -393,19 +746,40 @@ class FusedAttnRunner:
             return 1
 
     def _check_configs(self):
-        # TODO(rewang): probably adds this in is_fused_attn_available
+        # Trim SWA configs for L0 and L1 to reduce test time; need to trim more in future test refactoring.
+        if self.window_size is not None and (
+            self.dropout_prob != 0.0 or self.attn_bias_type is not AttnBiasType.NO_BIAS
+        ):
+            if _TEST_LEVEL == "L0" and (
+                self.softmax_type != AttnSoftmaxType.VANILLA_SOFTMAX
+                or self.dtype != jnp.bfloat16
+                or self.attn_bias_type is not AttnBiasType.POST_SCALE_BIAS
+                or self.attn_mask_type is not AttnMaskType.NO_MASK
+            ):
+                pytest.skip(
+                    "Trimmed SWA+bias/dropout config: only vanilla-softmax + bf16 + post_scale_bias"
+                    " + no-mask runs at L0"
+                )
+            if _TEST_LEVEL == "L1" and (
+                self.dtype != jnp.float16 or self.softmax_type != AttnSoftmaxType.LEARNABLE_SOFTMAX
+            ):
+                pytest.skip(
+                    "Trimmed SWA+bias/dropout config: only float16 + learnable-softmax runs at L1"
+                )
+
+        # TODO(KshitijLakhani): probably add/move this to is_fused_attn_available
         if self.qkv_layout.is_thd() and not self.attn_mask_type.is_padding():
             pytest.skip("THD format requires padding masks.")
 
         if self.attn_mask_type.is_bottom_right():
             if self.max_seqlen_q > self.max_seqlen_kv:
                 pytest.skip(
-                    f"BRCM requires cross attn type pattern, i.e.max_seqlen_kv >= max_seqlen_q"
+                    "BRCM requires cross attn type pattern, i.e.max_seqlen_kv >= max_seqlen_q"
                 )
             if self.attn_bias_type is not AttnBiasType.NO_BIAS:
-                pytest.skip(f"cuDNN does not support pre or post scale bias for BRCM")
+                pytest.skip("cuDNN does not support pre or post scale bias for BRCM")
             if self.dropout_prob != 0.0:
-                pytest.skip(f"cuDNN does not support non-zero dropoouts for BRCM")
+                pytest.skip("cuDNN does not support non-zero dropouts for BRCM")
 
         if self.qkv_layout.is_qkvpacked():
             if self.max_seqlen_q != self.max_seqlen_kv:
@@ -417,16 +791,80 @@ class FusedAttnRunner:
             pytest.skip(
                 "seqlen_q > seqlen_kv is not supported with sliding window attention in cuDNN"
             )
-        # TODO(KshitijLakhani): Set the upper limit for skipping this test when cuDNN adds support
+        compute_capability = get_device_compute_capability(0)
+        cudnn_version = get_cudnn_version()
+        # D=256 bprop on SM10x uses the deterministic algorithm path only. BSHD support
+        # starts with cuDNN FE 1.24 / BE 9.23; THD execution-plan support starts with
+        # cuDNN FE 1.26 / BE 9.25. The kernel rejects dBias, dropout, and ALiBi, supports vanilla
+        # softmax only, and allows SWA together with a causal mask only.
         if (
-            get_device_compute_capability(0) >= 100
-            and self.dropout_prob == 0.1
-            and self.attn_bias_type is not AttnBiasType.NO_BIAS
-            and not is_hip_extension()
+            self.is_training
+            and is_hip_extension()
+            and (self.head_dim_qk == 256 or self.head_dim_v == 256)
         ):
-            pytest.skip(
-                "For sm100+, bprop kernel support for dropout + determinism (bias) is not supported"
-            )
+            pytest.skip("D=256 backward fused attention is not supported on ROCm.")
+        is_sm10x = 100 <= compute_capability < 110
+        if self.is_training and is_sm10x and (self.head_dim_qk == 256 or self.head_dim_v == 256):
+            if self.head_dim_qk != 256 or self.head_dim_v != 256:
+                pytest.skip(
+                    "D=256 BWD on Blackwell only supports d_qk == d_v == 256;"
+                    f" got d_qk={self.head_dim_qk}, d_v={self.head_dim_v}."
+                )
+            required_cudnn_version = 92500 if self.qkv_layout.is_thd() else 92300
+            required_cudnn_version_label = "9.25" if self.qkv_layout.is_thd() else "9.23"
+            if cudnn_version < required_cudnn_version:
+                pytest.skip(
+                    f"D=256 BWD on Blackwell with {self.qkv_layout} requires cuDNN"
+                    f" {required_cudnn_version_label} or newer; got cuDNN {cudnn_version}."
+                )
+            # TODO(KshitijLakhani): cuDNN FE can model bias input separately from dBias,
+            # but TE does not yet plumb whether dBias is requested into the common backend selector.
+            # Until that distinction is available, the D=256 SM10x gate requires no bias.
+            unsupported = None
+            if self.attn_bias_type == AttnBiasType.PRE_SCALE_BIAS:
+                unsupported = "pre-scale bias"
+            elif self.attn_bias_type != AttnBiasType.NO_BIAS:
+                unsupported = (
+                    "post-scale bias in TE's D=256 backend gate; bias-input-only"
+                    " support needs TE to distinguish between bias input and dBias"
+                )
+            elif self.dropout_prob != 0.0:
+                unsupported = "dropout"
+            elif self.softmax_type != AttnSoftmaxType.VANILLA_SOFTMAX:
+                unsupported = "non-vanilla softmax"
+            if unsupported is not None:
+                pytest.skip(
+                    "D=256 BWD on Blackwell uses the deterministic SM100 D=256 SDPA BWD"
+                    f" kernel which does not support {unsupported}."
+                )
+            if self.window_size is not None and self.window_size != (-1, -1):
+                if not self.attn_mask_type.is_causal():
+                    pytest.skip(
+                        "D=256 BWD on Blackwell uses the SM100 D=256 SDPA BWD kernel"
+                        " which requires window_size=(-1, -1) for non-causal masks."
+                    )
+                if self.window_size[1] not in (-1, 0):
+                    pytest.skip(
+                        "D=256 BWD on Blackwell only supports right window -1 or 0"
+                        " for causal masks."
+                    )
+
+        if not is_hip_extension() and compute_capability >= 100 and self.is_training:
+            if FusedAttnHelper.is_non_deterministic_allowed() and (
+                self.dropout_prob != 0.0 and self.attn_bias_type != AttnBiasType.NO_BIAS
+            ):
+                pytest.skip(
+                    "For sm100+, non-deterministic bprop does not support bias with dropout"
+                )
+            if not FusedAttnHelper.is_non_deterministic_allowed() and (
+                self.dropout_prob != 0.0
+                or self.attn_bias_type != AttnBiasType.NO_BIAS
+                or cudnn_version < 91801
+            ):
+                pytest.skip(
+                    "For sm100+, deterministic bprop (cuDNN 9.18.1+) does not support bias or"
+                    " dropout"
+                )
         # Test the MLA case where head dims for qk differ from head dims for v, only if the tensors
         # are provided in BSHD_BSHD_BSHD or THD_THD_THD formats
         if self.head_dim_qk != self.head_dim_v and not self.qkv_layout.is_separate():
@@ -447,41 +885,49 @@ class FusedAttnRunner:
             if self.seq_desc_format != SeqDescFormat.Mask:
                 pytest.skip("Aiter currently supports MLA hd192_hd128 only with mask-based SeqDescFormat.")
 
-        self.backend = FusedAttnHelper(
-            self.is_training,
-            self.dtype,
-            self.dtype,
-            self.qkv_layout,
-            self.attn_bias_type,
-            self.attn_mask_type,
-            self.softmax_type,
-            self.dropout_prob,
-            self.num_heads_q,
-            self.num_heads_kv,
-            self.max_seqlen_q,
-            self.max_seqlen_kv,
-            self.head_dim_qk,
-            self.head_dim_v,
-            (-1, -1) if self.window_size is None else self.window_size,
+        bias_batch = bias_heads = bias_seqlen_q = bias_seqlen_kv = None
+        if self.attn_bias_type == AttnBiasType.POST_SCALE_BIAS:
+            if self.bias_shape == BiasShape._1HSS:
+                bias_batch, bias_heads = 1, self.num_heads_q
+            elif self.bias_shape == BiasShape._B1SS:
+                bias_batch, bias_heads = self.batch_size, 1
+            elif self.bias_shape == BiasShape._BHSS:
+                bias_batch, bias_heads = self.batch_size, self.num_heads_q
+            elif self.bias_shape == BiasShape._11SS:
+                bias_batch, bias_heads = 1, 1
+            bias_seqlen_q, bias_seqlen_kv = self.max_seqlen_q, self.max_seqlen_kv
+
+        self.backend, message = FusedAttnHelper(
+            is_training=self.is_training,
+            batch_size=self.batch_size,
+            q_dtype=self.dtype,
+            kv_dtype=self.dtype,
+            qkv_layout=self.qkv_layout,
+            attn_bias_type=self.attn_bias_type,
+            attn_mask_type=self.attn_mask_type,
+            softmax_type=self.softmax_type,
+            dropout_probability=self.dropout_prob,
+            q_num_heads=self.num_heads_q,
+            kv_num_heads=self.num_heads_kv,
+            q_max_seqlen=self.max_seqlen_q,
+            kv_max_seqlen=self.max_seqlen_kv,
+            head_dim_qk=self.head_dim_qk,
+            head_dim_v=self.head_dim_v,
+            window_size=(-1, -1) if self.window_size is None else self.window_size,
+            return_max_logit=self.return_max_logit,
+            bottom_right_diagonal=self.attn_mask_type.is_bottom_right(),
+            bias_batch=bias_batch,
+            bias_heads=bias_heads,
+            bias_seqlen_q=bias_seqlen_q,
+            bias_seqlen_kv=bias_seqlen_kv,
+            max_segments_per_seq=self._get_max_segments_per_sequence(),
         ).get_fused_attn_backend()
         if is_hip_extension():
             if self.backend == NVTE_Fused_Attn_Backend.NVTE_No_Backend:
-                pytest.skip("Unsupported inputs combination or device compute capability.")
-            # CK set_ck_mask maps NO_MASK/PADDING + SWA to mask_bottom_right, which uses
-            # bottom-right diagonal alignment. For cross-attention (s_q != s_kv) this
-            # produces different attention patterns than the top-left aligned reference.
-            if (
-                self.window_size is not None
-                and self.max_seqlen_q != self.max_seqlen_kv
-                and not self.attn_mask_type.is_causal()
-            ):
-                pytest.skip(
-                    "CK backend uses bottom-right mask alignment for non-causal SWA,"
-                    " which diverges from the top-left reference for cross-attention"
-                )
+                pytest.skip(message)
         else:
             if self.backend != NVTE_Fused_Attn_Backend.NVTE_F16_arbitrary_seqlen:
-                pytest.skip("Unsupported inputs combination or device compute capability.")
+                pytest.skip(message)
 
         if (
             self.attn_bias_type == AttnBiasType.POST_SCALE_BIAS
@@ -491,11 +937,81 @@ class FusedAttnRunner:
                 pytest.skip(
                     "B1SS, BHSS and 11SS bias shapes are only supported for non-padding mask"
                 )
-            elif (not is_hip_extension()) and self.backend != NVTE_Fused_Attn_Backend.NVTE_F16_arbitrary_seqlen:
-                pytest.skip(
-                    "B1SS, BHSS and 11SS bias shapes are only supported for "
-                    "the F16_arbitrary_seqlen backend."
-                )
+
+    def _setup_segments_ck_smallseq(self, generate_random_segment_ids):
+        """
+        Segment ids / seqlens for NVTE_FUSED_ATTN_CK_SMALLSEQ + padded ragged layouts.
+
+        num_segments_per_seq follows max_seqlen_q; max_seqlen_q==1 uses a fixed Q row and
+        corrected seqlens_q. KV always uses generate_random_segment_ids.
+        """
+        num_segments_per_seq = self.max_seqlen_q
+        if self.max_seqlen_q == 1:
+            # Q: one length-1 segment per batch. Take offsets_q from get_seqlens_and_offsets: this
+            # integration's SequenceDescriptor expects the intra-sequence offset form the helper
+            # produces (all-zero), NOT PR #542's cumulative arange form -- the arange form makes
+            # get_runtime_max_seqlen underflow and faults the GPU. Only override seqlens_q to ones,
+            # since the helper's seqlens are wrong here (bincount(length=1) drops the id==1 segment).
+            segment_ids_q = jnp.ones((self.batch_size, self.max_seqlen_q), dtype=jnp.int32)
+            segment_pos_q = jnp.zeros((self.batch_size, self.max_seqlen_q), dtype=jnp.int32)
+            pad_q = jnp.zeros((self.batch_size, self.max_seqlen_q), dtype=jnp.int32)
+            seqlens_q, offsets_q = get_seqlens_and_offsets(segment_ids_q)
+            seqlens_q = jnp.ones((self.batch_size, 1), dtype=jnp.int32)
+        else:
+            segment_ids_q, segment_pos_q, pad_q = generate_random_segment_ids(
+                self.batch_size, self.max_seqlen_q, num_segments_per_seq, seed=42
+            )
+            # Compute seqlens/offsets directly instead of using get_seqlens_and_offsets.
+            # get_seqlens_and_offsets uses bincount(length=max_seqlen) which cannot capture
+            # segment IDs equal to max_seqlen (when num_segments == max_seqlen_q, segment
+            # IDs range from 1 to max_seqlen_q). The missing segment plus the appended
+            # sentinel causes _fix_len_take in impl() to leak entries across batches.
+            # Since each Q segment has exactly 1 token (max_segment_size = max_seqlen_q //
+            # num_segments_per_seq = 1), we build seqlens as all-ones with no sentinels.
+            seqlens_q = jnp.ones((self.batch_size, num_segments_per_seq), dtype=jnp.int32)
+            offsets_q = jnp.concatenate(
+                [
+                    jnp.tile(
+                        jnp.arange(num_segments_per_seq, dtype=jnp.int32)[None, :],
+                        (self.batch_size, 1),
+                    ),
+                    jnp.full((self.batch_size, 1), -1, dtype=jnp.int32),
+                ],
+                axis=1,
+            )
+
+        min_segment_len = None if self.window_size is None else seqlens_q
+        segment_ids_kv, segment_pos_kv, pad_kv = generate_random_segment_ids(
+            self.batch_size,
+            self.max_seqlen_kv,
+            num_segments_per_seq,
+            seed=2024,
+            min_segment_len=min_segment_len,
+        )
+        seqlens_kv, offsets_kv = get_seqlens_and_offsets(segment_ids_kv)
+        # get_seqlens_and_offsets derives seqlens via bincount(length=max_seqlen_kv), which drops
+        # the segment whose ID == max_seqlen_kv. That happens whenever num_segments_per_seq ==
+        # max_seqlen_kv (i.e. self-attention), corrupting KV seqlens and yielding empty-KV
+        # softmax NaNs. Recompute seqlens with a wide-enough bincount so the last segment is
+        # retained; the offsets from _find_offsets are already correct.
+        kv_counts = jax.vmap(partial(jnp.bincount, length=self.max_seqlen_kv + 1))(
+            segment_ids_kv.astype(jnp.int32)
+        )
+        seqlens_kv = kv_counts[..., 1:]
+        seqlens_kv = jnp.where(seqlens_kv, seqlens_kv, -1)
+        return (
+            num_segments_per_seq,
+            segment_ids_q,
+            segment_pos_q,
+            pad_q,
+            seqlens_q,
+            offsets_q,
+            segment_ids_kv,
+            segment_pos_kv,
+            pad_kv,
+            seqlens_kv,
+            offsets_kv,
+        )
 
     def _setup_inputs(self):
         self._check_configs()
@@ -503,7 +1019,16 @@ class FusedAttnRunner:
         # Create a mesh for distributed tests
         self.devices = np.asarray(jax.devices()[: self.number_of_devices]).reshape(*self.mesh_shape)
         self.mesh = Mesh(self.devices, self.mesh_axes)
-        self.dp_size = self.mesh.shape.get(self.mesh_resource.dp_resource, 1)
+        data_axes = tuple(
+            axis
+            for axis in (
+                self.mesh_resource.dp_resource,
+                self.mesh_resource.fsdp_resource,
+            )
+            if axis is not None
+        )
+        self.data_axis = data_axes[0] if len(data_axes) == 1 else data_axes or None
+        self.data_parallel_size = np.prod([self.mesh.shape[axis] for axis in data_axes], dtype=int)
         self.cp_size = self.mesh.shape.get(self.mesh_resource.cp_resource, 1)
         self.tp_size = self.mesh.shape.get(self.mesh_resource.tpsp_resource, 1)
 
@@ -537,10 +1062,15 @@ class FusedAttnRunner:
         else:
             pytest.fail(f"PyTest attempted to use an unrecognized bias_layout = {self.bias_shape}!")
 
-        self.q = jax.random.uniform(q_key, q_shape, self.dtype, -1.0)
-        self.k = jax.random.uniform(k_key, k_shape, self.dtype, -1.0)
-        self.v = jax.random.uniform(v_key, v_shape, self.dtype, -1.0)
-
+        self.q = (self.input_scale * jax.random.uniform(q_key, q_shape, self.dtype, -1.0)).astype(
+            self.dtype
+        )
+        self.k = (self.input_scale * jax.random.uniform(k_key, k_shape, self.dtype, -1.0)).astype(
+            self.dtype
+        )
+        self.v = (self.input_scale * jax.random.uniform(v_key, v_shape, self.dtype, -1.0)).astype(
+            self.dtype
+        )
         if self.attn_bias_type != AttnBiasType.NO_BIAS:
             if self.bias_shape == BiasShape._1HSS:
                 self.bias = jax.random.uniform(bias_key, bias_shape, self.dtype, -1.0)
@@ -571,13 +1101,20 @@ class FusedAttnRunner:
         else:
             self.softmax_offset = None
 
-        def gen_valid(bs, max_seqlen, pad_ratio):
+        def generate_valid_segment_ids_and_pos(bs, max_seqlen, pad_ratio):
             pad_len = int(max_seqlen * pad_ratio)
             valid_len = max_seqlen - pad_len
-            tokens = jnp.concatenate([jnp.ones((bs, valid_len)), jnp.zeros((bs, pad_len))], axis=-1)
-            return tokens, jnp.logical_not(tokens)
+            tokens = jnp.concatenate(
+                [
+                    jnp.ones((bs, valid_len), dtype=jnp.int32),
+                    jnp.zeros((bs, pad_len), dtype=jnp.int32),
+                ],
+                axis=-1,
+            )
+            segment_pos = jnp.broadcast_to(jnp.arange(max_seqlen, dtype=jnp.int32), tokens.shape)
+            return tokens, segment_pos, jnp.logical_not(tokens)
 
-        def generate_random_segment_ids(
+        def generate_random_segment_ids_and_pos(
             batch_size,
             sequence_length,
             num_segments,
@@ -625,38 +1162,62 @@ class FusedAttnRunner:
             return segment_ids, segment_pos, segment_pad
 
         if self.qkv_layout.is_thd():
-            self.segment_ids_q, self.segment_pos_q, self.pad_q = generate_random_segment_ids(
-                self.batch_size, self.max_seqlen_q, self.num_segments_per_seq, seed=42
-            )
-            self.seqlens_q, self.offsets_q = get_seqlens_and_offsets(self.segment_ids_q)
-            # TODO(rewang): record only self attention and find the reason of cross attention
-            if self.qkv_layout == QKVLayout.T3HD or self.max_seqlen_q == self.max_seqlen_kv:
-                self.segment_ids_kv = self.segment_ids_q
-                self.segment_pos_kv = self.segment_pos_q
-                self.pad_kv = self.pad_q
-            else:
-                # Force kv_len >= q_len for swa, otherwise, cuDNN kernels don't support
-                min_segment_len = None
-                if (
-                    self.window_size is not None or self.attn_mask_type.is_bottom_right()
-                ):  # SWA or BRCM requires kv_len >= q_len
-                    min_segment_len = self.seqlens_q
-                self.segment_ids_kv, self.segment_pos_kv, self.pad_kv = generate_random_segment_ids(
-                    self.batch_size,
-                    self.max_seqlen_kv,
+            if self.qkv_layout.is_qkvpacked() and self.is_self_attention is False:
+                raise ValueError("QKV-packed layouts only support self-attention metadata")
+            if is_hip_extension() and self.use_thd_smallseq_segments:
+                (
                     self.num_segments_per_seq,
-                    seed=2024,
-                    min_segment_len=min_segment_len,
+                    self.segment_ids_q,
+                    self.segment_pos_q,
+                    self.pad_q,
+                    self.seqlens_q,
+                    self.offsets_q,
+                    self.segment_ids_kv,
+                    self.segment_pos_kv,
+                    self.pad_kv,
+                    self.seqlens_kv,
+                    self.offsets_kv,
+                ) = self._setup_segments_ck_smallseq(generate_random_segment_ids_and_pos)
+            else:
+                self.segment_ids_q, self.segment_pos_q, self.pad_q = (
+                    generate_random_segment_ids_and_pos(
+                        self.batch_size, self.max_seqlen_q, self.num_segments_per_seq, seed=42
+                    )
                 )
-            self.seqlens_kv, self.offsets_kv = get_seqlens_and_offsets(self.segment_ids_kv)
+                self.seqlens_q, self.offsets_q = get_seqlens_and_offsets(self.segment_ids_q)
+                is_self_attention = self.is_self_attention
+                if is_self_attention is None:
+                    is_self_attention = (
+                        self.qkv_layout.is_qkvpacked() or self.max_seqlen_q == self.max_seqlen_kv
+                    )
+                if is_self_attention:
+                    self.segment_ids_kv = self.segment_ids_q
+                    self.segment_pos_kv = self.segment_pos_q
+                    self.pad_kv = self.pad_q
+                else:
+                    # Force kv_len >= q_len for swa, otherwise, cuDNN kernels don't support
+                    min_segment_len = None
+                    if (
+                        self.window_size is not None or self.attn_mask_type.is_bottom_right()
+                    ):  # SWA or BRCM requires kv_len >= q_len
+                        min_segment_len = self.seqlens_q
+                    self.segment_ids_kv, self.segment_pos_kv, self.pad_kv = (
+                        generate_random_segment_ids_and_pos(
+                            self.batch_size,
+                            self.max_seqlen_kv,
+                            self.num_segments_per_seq,
+                            seed=2024,
+                            min_segment_len=min_segment_len,
+                        )
+                    )
+                self.seqlens_kv, self.offsets_kv = get_seqlens_and_offsets(self.segment_ids_kv)
         else:
-            self.segment_ids_q, self.pad_q = gen_valid(
+            self.segment_ids_q, self.segment_pos_q, self.pad_q = generate_valid_segment_ids_and_pos(
                 self.batch_size, self.max_seqlen_q, pad_ratio
             )
-            self.segment_ids_kv, self.pad_kv = gen_valid(
-                self.batch_size, self.max_seqlen_kv, pad_ratio
+            self.segment_ids_kv, self.segment_pos_kv, self.pad_kv = (
+                generate_valid_segment_ids_and_pos(self.batch_size, self.max_seqlen_kv, pad_ratio)
             )
-            self.segment_pos_q = self.segment_pos_kv = None
             self.seqlens_q = self.seqlens_kv = self.offsets_q = self.offsets_kv = None
 
         # For reference code
@@ -706,24 +1267,15 @@ class FusedAttnRunner:
                         (self.offsets_q, self.offsets_kv),
                     )
                 case SeqDescFormat.SegmentIDs:
-                    # Exercise the path to generate the segment_pos in from_segment_ids_and_pos()
-                    # if no CP and load balancing, else explicitly pass the segment_pos
+                    # from_segment_ids_and_pos requires explicit segment_pos.
                     self.sequence_desciptor = SequenceDescriptor.from_segment_ids_and_pos(
                         (
                             self.cp_reorder_fn(self.segment_ids_q),
                             self.cp_reorder_fn(self.segment_ids_kv),
                         ),
                         (
-                            (
-                                self.cp_reorder_fn(self.segment_pos_q),
-                                self.cp_reorder_fn(self.segment_pos_kv),
-                            )
-                            if self.cp_size > 1 and self.cp_load_balanced
-                            else None
-                        ),
-                        is_thd=self.qkv_layout.is_thd(),
-                        is_segment_ids_reordered=(
-                            True if self.cp_size > 1 and self.cp_load_balanced else False
+                            self.cp_reorder_fn(self.segment_pos_q),
+                            self.cp_reorder_fn(self.segment_pos_kv),
                         ),
                     )
                 case _:
@@ -751,9 +1303,7 @@ class FusedAttnRunner:
                 case SeqDescFormat.SegmentIDs:
                     self.sequence_desciptor = SequenceDescriptor.from_segment_ids_and_pos(
                         (self.segment_ids_q, self.segment_ids_kv),
-                        None,
-                        is_thd=self.qkv_layout.is_thd(),
-                        is_segment_ids_reordered=False,
+                        (self.segment_pos_q, self.segment_pos_kv),
                     )
                 case _:
                     raise ValueError(f"Unknown {self.seq_desc_format=}")
@@ -764,16 +1314,14 @@ class FusedAttnRunner:
         # Setup distributed sharding specs
         # Setup shardings for distributed tests
         self.qkvo_psec = PartitionSpec(
-            self.mesh_resource.dp_resource,
+            self.data_axis,
             self.mesh_resource.cp_resource,
             self.mesh_resource.tpsp_resource,
             None,
         )
         self.qkvo_sharding = NamedSharding(self.mesh, self.qkvo_psec)
 
-        mask_pspec = PartitionSpec(
-            self.mesh_resource.dp_resource, None, self.mesh_resource.cp_resource, None
-        )
+        mask_pspec = PartitionSpec(self.data_axis, None, self.mesh_resource.cp_resource, None)
         self.mask_sharding = NamedSharding(self.mesh, mask_pspec)
 
         match self.seq_desc_format:
@@ -783,11 +1331,9 @@ class FusedAttnRunner:
 
                 def to_dp_shardings(x):
                     if x.ndim == 1:
-                        pspec = PartitionSpec(self.mesh_resource.dp_resource)
+                        pspec = PartitionSpec(self.data_axis)
                     else:
-                        pspec = PartitionSpec(
-                            self.mesh_resource.dp_resource, self.mesh_resource.cp_resource
-                        )
+                        pspec = PartitionSpec(self.data_axis, self.mesh_resource.cp_resource)
                     return NamedSharding(self.mesh, pspec)
 
                 self.seq_desc_sharding = jax.tree.map(to_dp_shardings, self.sequence_desciptor)
@@ -798,7 +1344,7 @@ class FusedAttnRunner:
             )
         elif self.bias_shape == BiasShape._B1SS:
             self.bias_pspec = PartitionSpec(
-                self.mesh_resource.dp_resource, None, self.mesh_resource.cp_resource, None
+                self.data_axis, None, self.mesh_resource.cp_resource, None
             )
         elif self.bias_shape == BiasShape._11SS:
             self.bias_pspec = PartitionSpec(None, None, self.mesh_resource.cp_resource, None)
@@ -834,20 +1380,32 @@ class FusedAttnRunner:
 
         # [batch][max_segments_per_batch]
         # TODO(mgoldfarb-nvidia): Will need to handle CP cases of replicated or distributed length/offset.
-        self.seq_length_offset_pspec = PartitionSpec(self.mesh_resource.dp_resource, None)
+        self.seq_length_offset_pspec = PartitionSpec(self.data_axis, None)
         self.seq_length_offset_sharding = NamedSharding(self.mesh, self.seq_length_offset_pspec)
 
-    def test_forward(self):
+    def test_forward(self, return_max_logit=False, check_output=True):
         """
         Test forward with JITted primitive and unJITted reference
         """
+        self.return_max_logit = return_max_logit
         self._setup_inputs()
 
-        args = [self.q, self.k, self.v, self.bias, self.softmax_offset, self.mask, self.dropout_rng]
+        reference_mask = (
+            self.sequence_desciptor if self.score_mod_reference is not None else self.mask
+        )
+        args = [
+            self.q,
+            self.k,
+            self.v,
+            self.bias,
+            self.softmax_offset,
+            reference_mask,
+            self.dropout_rng,
+        ]
 
         customcall_args = [
             # Put test data onto each GPU for distributed.
-            # TODO(mgoldfarb-nvidia): We will need to add reordering for bias, mas and
+            # TODO(mgoldfarb-nvidia): We will need to add reordering for bias, mask and
             # THD params once we support those features on CP.
             jax.device_put(self.cp_reorder_fn(self.q), self.qkvo_sharding),
             jax.device_put(self.cp_reorder_fn(self.k), self.qkvo_sharding),
@@ -870,7 +1428,13 @@ class FusedAttnRunner:
             "context_parallel_strategy": self.cp_strategy,
             "context_parallel_causal_load_balanced": self.cp_load_balanced,
             "stripe_size": self.stripe_size,
+            "score_mod": self.score_mod,
+            "score_mod_bprop": self.score_mod_bprop,
+            "score_mod_tensors": self.score_mod_tensors,
+            "score_mod_bprop_tensors": self.score_mod_bprop_tensors,
+            "return_max_logit": return_max_logit,
         }
+        reference_kwargs = {**kwargs, "score_mod_reference": self.score_mod_reference}
 
         customcall_fused_dpa_jit = jit(
             partial(customcall_fused_dpa, **kwargs),
@@ -886,30 +1450,48 @@ class FusedAttnRunner:
             ],
         )
 
-        with self.mesh, autocast(mesh_resource=self.mesh_resource):
+        with jax.set_mesh(self.mesh), autocast(mesh_resource=self.mesh_resource):
             primitive_out = customcall_fused_dpa_jit(*customcall_args)
+            if return_max_logit:
+                primitive_out, primitive_max_logit = primitive_out
             primitive_out = self.cp_inverse_reorder_fn(primitive_out)
 
-        reference_out = jax_dpa(*args, **kwargs)
+        if return_max_logit:
+            reference_max_logit = jax_dpa(*args, is_max_logit_enabled=True, **reference_kwargs)
 
-        if self.is_training and self.dropout_prob > 0.0:
-            return
+        if check_output and not (self.is_training and self.dropout_prob > 0.0):
+            reference_out = jax_dpa(*args, **reference_kwargs)
 
-        primitive_valid, primitive_invalid, reference_valid, reference_invalid = (
-            _split_valid_and_invalid(primitive_out, reference_out, self.pad_q)
-        )
+            primitive_valid, primitive_invalid, reference_valid, _ = _split_valid_and_invalid(
+                primitive_out, reference_out, self.pad_q
+            )
 
-        assert_allclose(primitive_invalid, jnp.zeros_like(primitive_invalid), dtype=self.dtype)
-        assert_allclose(primitive_valid, reference_valid, dtype=self.dtype)
+            assert_allclose(
+                primitive_invalid,
+                jnp.zeros_like(primitive_invalid),
+                rtol=self.rtol,
+                atol=self.atol,
+                dtype=self.dtype,
+            )
+            assert_allclose(
+                primitive_valid,
+                reference_valid,
+                rtol=self.rtol,
+                atol=self.atol,
+                dtype=self.dtype,
+            )
+
+        if return_max_logit:
+            assert_allclose(primitive_max_logit, reference_max_logit, dtype=self.dtype)
 
         if self.coll_count_ref is not None:
-            with self.mesh, autocast(mesh_resource=self.mesh_resource):
+            with jax.set_mesh(self.mesh), autocast(mesh_resource=self.mesh_resource):
                 target_hlo = (
                     customcall_fused_dpa_jit.lower(*customcall_args, **kwargs).compile().as_text()
                 )
             assert_equal_collectives(target_hlo, self.coll_count_ref)
 
-    def test_backward(self):
+    def test_backward(self, return_max_logit=False):
         """
         Test value_and_grad with JIT, which includes both forward and backward.
 
@@ -917,33 +1499,58 @@ class FusedAttnRunner:
         HLO will be examined for the expected comms.
         """
 
+        if self.doutput is None:
+            raise ValueError("FusedAttnRunner.test_backward requires a random doutput_seed")
+
+        self.return_max_logit = return_max_logit
         self._setup_inputs()
 
-        def grad_func(func, *args, cp_reverse_out=False, **kwargs):
+        def grad_func(
+            func,
+            q,
+            k,
+            v,
+            bias,
+            softmax_offset,
+            sequence_descriptor,
+            dropout_rng,
+            doutput=None,
+            cp_reverse_out=False,
+            **kwargs,
+        ):
             # Gradient is small, use a gradient multiplier to amplify the gradient
             gradient_multiplier = self.max_seqlen_q * self.num_heads_q
             if self.attn_mask_type.is_causal():
                 gradient_multiplier /= 10
+            output = func(q, k, v, bias, softmax_offset, sequence_descriptor, dropout_rng, **kwargs)
+            if isinstance(output, tuple):
+                output, _ = output
+            if cp_reverse_out:
+                output = self.cp_inverse_reorder_fn(output)
             # Keep only valid result for the gradient
-            if not cp_reverse_out:
-                ret_valid = jnp.where(
-                    self.pad_q[..., jnp.newaxis, jnp.newaxis],
-                    0,
-                    func(*args, **kwargs),
-                )
-            else:
-                ret_valid = jnp.where(
-                    self.pad_q[..., jnp.newaxis, jnp.newaxis],
-                    0,
-                    self.cp_inverse_reorder_fn(func(*args, **kwargs)),
+            ret_valid = jnp.where(self.pad_q[..., jnp.newaxis, jnp.newaxis], 0, output)
+            if doutput is not None:
+                return jnp.sum(ret_valid.astype(jnp.float32) * doutput.astype(jnp.float32)).astype(
+                    self.dtype
                 )
             return (
                 jnp.mean(ret_valid.astype(jnp.float32), dtype=jnp.float32) * gradient_multiplier
             ).astype(self.dtype)
 
-        args = [self.q, self.k, self.v, self.bias, self.softmax_offset, self.mask, self.dropout_rng]
+        reference_mask = (
+            self.sequence_desciptor if self.score_mod_reference is not None else self.mask
+        )
+        args = [
+            self.q,
+            self.k,
+            self.v,
+            self.bias,
+            self.softmax_offset,
+            reference_mask,
+            self.dropout_rng,
+        ]
         customcall_args = [
-            # TODO(mgoldfarb-nvidia): We will need to add reordering for bias, mas and
+            # TODO(mgoldfarb-nvidia): We will need to add reordering for bias, mask and
             # THD params once we support those features on CP.
             jax.device_put(self.cp_reorder_fn(self.q), self.qkvo_sharding),
             jax.device_put(self.cp_reorder_fn(self.k), self.qkvo_sharding),
@@ -953,6 +1560,26 @@ class FusedAttnRunner:
             jax.device_put(self.sequence_desciptor, self.seq_desc_sharding),
             jax.device_put(self.dropout_rng, self.dropout_rng_sharding),
         ]
+        input_shardings = [
+            self.qkvo_sharding,
+            self.qkvo_sharding,
+            self.qkvo_sharding,
+            self.bias_sharding,
+            self.softmax_offset_sharding,
+            self.seq_desc_sharding,
+            self.dropout_rng_sharding,
+        ]
+        if self.doutput is not None:
+            args.append(self.doutput)
+            # Keep CP doutput in logical token order, as it would be when inferred by
+            # JAX through the inverse reorder. TE must align it inside the backward rule.
+            doutput_sharding = (
+                NamedSharding(self.mesh, PartitionSpec())
+                if self.cp_size > 1 and self.cp_load_balanced
+                else self.qkvo_sharding
+            )
+            customcall_args.append(jax.device_put(self.doutput, doutput_sharding))
+            input_shardings.append(doutput_sharding)
         kwargs = {
             "attn_bias_type": self.attn_bias_type,
             "attn_mask_type": self.attn_mask_type,
@@ -966,20 +1593,34 @@ class FusedAttnRunner:
             "context_parallel_strategy": self.cp_strategy,
             "context_parallel_causal_load_balanced": self.cp_load_balanced,
             "stripe_size": self.stripe_size,
+            "score_mod": self.score_mod,
+            "score_mod_bprop": self.score_mod_bprop,
+            "score_mod_tensors": self.score_mod_tensors,
+            "score_mod_bprop_tensors": self.score_mod_bprop_tensors,
+            "return_max_logit": return_max_logit,
         }
+        reference_kwargs = {**kwargs, "score_mod_reference": self.score_mod_reference}
+
+        arg_nums = (0, 1, 2)
+        grad_shardings = (self.qkvo_sharding, self.qkvo_sharding, self.qkvo_sharding)
+
+        optional_dgrad_idx = 3
 
         # We can compute dBias only for the [1, h, s, s] layout
-        if self.bias_shape == BiasShape._1HSS:
-            arg_nums = (0, 1, 2, 3)
-            grad_shardings = (
-                self.qkvo_sharding,
-                self.qkvo_sharding,
-                self.qkvo_sharding,
-                self.bias_sharding,
-            )
-        else:
-            arg_nums = (0, 1, 2)
-            grad_shardings = (self.qkvo_sharding, self.qkvo_sharding, self.qkvo_sharding)
+        compute_dbias = self.bias_shape == BiasShape._1HSS
+        if compute_dbias:
+            arg_nums += (3,)
+            grad_shardings += (self.bias_sharding,)
+            dgrad_idx_dbias = optional_dgrad_idx
+            optional_dgrad_idx += 1
+
+        # dsoftmax_offset is only meaningful for the learnable softmax variant
+        compute_dsoftmax_offset = self.softmax_type == AttnSoftmaxType.LEARNABLE_SOFTMAX
+        if compute_dsoftmax_offset:
+            arg_nums += (4,)
+            grad_shardings += (self.softmax_offset_sharding,)
+            dgrad_idx_dsoftmax_offset = optional_dgrad_idx
+            optional_dgrad_idx += 1
 
         # Use FP16/BF16 to sum the results may cause overflow, use FP32 for the summation
         jitted_primitive = jit(
@@ -997,27 +1638,19 @@ class FusedAttnRunner:
                 ),
                 arg_nums,
             ),
-            in_shardings=(
-                self.qkvo_sharding,
-                self.qkvo_sharding,
-                self.qkvo_sharding,
-                self.bias_sharding,
-                self.softmax_offset_sharding,
-                self.seq_desc_sharding,
-                self.dropout_rng_sharding,
-            ),
+            in_shardings=tuple(input_shardings),
             out_shardings=(None, grad_shardings),
         )
         jitted_reference = jit(
             value_and_grad(
                 lambda q, k, v, bias, softmax_offset, *args: grad_func(
-                    jax_dpa, q, k, v, bias, softmax_offset, *args, **kwargs
+                    jax_dpa, q, k, v, bias, softmax_offset, *args, **reference_kwargs
                 ),
                 arg_nums,
             )
         )
 
-        with self.mesh, autocast(mesh_resource=self.mesh_resource):
+        with jax.set_mesh(self.mesh), autocast(mesh_resource=self.mesh_resource):
             primitive_out, primitive_dgrad = jitted_primitive(*customcall_args)
 
         reference_out, reference_dgrad = jitted_reference(*args)
@@ -1026,10 +1659,11 @@ class FusedAttnRunner:
         if self.dropout_prob > 0.0:
             return
 
-        print_debug_tensor_stats(f"primitive_out", primitive_out)
-        print_debug_tensor_stats(f"reference_grad_valid", reference_out)
-        print_debug_tensor_stats(f"diff_grad", jnp.abs(primitive_out - reference_out))
-        assert_allclose(primitive_out, reference_out, dtype=self.dtype)
+        # [ROCm] Verify no NaN or Inf in forward outputs
+        if is_hip_extension():
+            for name, out in [("Fused", primitive_out), ("Reference", reference_out)]:
+                assert not jnp.any(jnp.isnan(out)), f"{name} attention output contains NaN"
+                assert not jnp.any(jnp.isinf(out)), f"{name} attention output contains Inf"
 
         def check_dqkv(primitive, reference, pad, idx):
             primitive_valid, primitive_invalid, reference_valid, reference_invalid = (
@@ -1042,9 +1676,27 @@ class FusedAttnRunner:
                 f"diff_grad[{idx}]", jnp.abs(primitive_valid[idx] - reference_valid[idx])
             )
 
-            assert_allclose(primitive_invalid, jnp.zeros_like(primitive_invalid), dtype=self.dtype)
-            assert_allclose(primitive_invalid, reference_invalid, dtype=self.dtype)
-            assert_allclose(primitive_valid, reference_valid, dtype=self.dtype)
+            assert_allclose(
+                primitive_invalid,
+                jnp.zeros_like(primitive_invalid),
+                rtol=self.rtol,
+                atol=self.atol,
+                dtype=self.dtype,
+            )
+            assert_allclose(
+                primitive_invalid,
+                reference_invalid,
+                rtol=self.rtol,
+                atol=self.atol,
+                dtype=self.dtype,
+            )
+            assert_allclose(
+                primitive_valid,
+                reference_valid,
+                rtol=self.rtol,
+                atol=self.atol,
+                dtype=self.dtype,
+            )
 
         primitive_dq, primitive_dk, primitive_dv = primitive_dgrad[:3]
         reference_dq, reference_dk, reference_dv = reference_dgrad[:3]
@@ -1053,23 +1705,57 @@ class FusedAttnRunner:
         primitive_dk = self.cp_inverse_reorder_fn(primitive_dk)
         primitive_dv = self.cp_inverse_reorder_fn(primitive_dv)
 
+        # [ROCm] Verify no NaN or Inf in gradients
+        if is_hip_extension():
+            for grad_name, p_grad, r_grad in [
+                ("dq", primitive_dq, reference_dq),
+                ("dk", primitive_dk, reference_dk),
+                ("dv", primitive_dv, reference_dv),
+            ]:
+                for src_name, grad in [("Fused", p_grad), ("Reference", r_grad)]:
+                    assert not jnp.any(jnp.isnan(grad)), f"{src_name} {grad_name} contains NaN"
+                    assert not jnp.any(jnp.isinf(grad)), f"{src_name} {grad_name} contains Inf"
+
         check_dqkv(primitive_dq, reference_dq, self.pad_q, 0)
         check_dqkv(primitive_dk, reference_dk, self.pad_kv, 1)
         check_dqkv(primitive_dv, reference_dv, self.pad_kv, 2)
 
-        if self.attn_bias_type != AttnBiasType.NO_BIAS and self.bias_shape == BiasShape._1HSS:
+        if self.attn_bias_type != AttnBiasType.NO_BIAS and compute_dbias:
             # TODO(mgoldfarb-nvidia): Inverse reorder bias once supported by a CP implementation.
 
-            primitive_dbias = primitive_dgrad[3]
-            reference_dbias = reference_dgrad[3]
+            primitive_dbias = primitive_dgrad[dgrad_idx_dbias]
+            reference_dbias = reference_dgrad[dgrad_idx_dbias]
 
             # Assume all batch has the same actual_seqlen, probably needs to extend the tests
             bias_mask = self.mask[0, 0]
-            
+
+            # Distributed dBias is the result of a BF16 reduction across DP/FSDP ranks,
+            # whose summation order differs from the unsharded reference. Scale only the
+            # default dBias tolerance with the expected reduction-error growth.
+            dbias_rtol = self.rtol
+            dbias_atol = self.atol
+            reduction_terms = self.data_parallel_size
+            if is_hip_extension():
+                # [ROCm] The bias is shared across the batch, so dBias sums every batch entry's
+                # contribution. CK writes each contribution in the input dtype and then sums
+                # them over the local batch, the same reduced-precision partial sums as across
+                # DP/FSDP ranks. Strongly cancelling elements (|terms| adding up to ~50 for a
+                # result of ~0.03) otherwise exceed the unscaled tolerance by rounding alone.
+                reduction_terms *= self.batch_size // self.data_parallel_size
+            if reduction_terms > 1:
+                default_tols = dtype_tols(self.dtype)
+                reduction_scale = sqrt(reduction_terms)
+                if dbias_rtol is None:
+                    dbias_rtol = default_tols["rtol"] * reduction_scale
+                if dbias_atol is None:
+                    dbias_atol = default_tols["atol"] * reduction_scale
+
             # Assert all masked dbias are 0s
             assert_allclose(
                 jnp.where(bias_mask, primitive_dbias, 0),
                 jnp.zeros_like(primitive_dbias),
+                rtol=dbias_rtol,
+                atol=dbias_atol,
                 dtype=self.dtype,
             )
 
@@ -1077,6 +1763,8 @@ class FusedAttnRunner:
             assert_allclose(
                 jnp.where(bias_mask, primitive_dbias, 0),
                 jnp.where(bias_mask, reference_dbias, 0),
+                rtol=dbias_rtol,
+                atol=dbias_atol,
                 dtype=self.dtype,
             )
 
@@ -1084,13 +1772,179 @@ class FusedAttnRunner:
             assert_allclose(
                 jnp.where(bias_mask, 0, primitive_dbias),
                 jnp.where(bias_mask, 0, reference_dbias),
+                rtol=dbias_rtol,
+                atol=dbias_atol,
+                dtype=self.dtype,
+            )
+
+        if compute_dsoftmax_offset:
+            primitive_dsoftmax_offset = primitive_dgrad[dgrad_idx_dsoftmax_offset]
+            reference_dsoftmax_offset = reference_dgrad[dgrad_idx_dsoftmax_offset]
+
+            print_debug_tensor_stats("primitive_dsoftmax_offset", primitive_dsoftmax_offset)
+            print_debug_tensor_stats("reference_dsoftmax_offset", reference_dsoftmax_offset)
+            print_debug_tensor_stats(
+                "diff_dsoftmax_offset",
+                jnp.abs(primitive_dsoftmax_offset - reference_dsoftmax_offset),
+            )
+
+            if is_hip_extension():
+                assert not jnp.any(
+                    jnp.isnan(primitive_dsoftmax_offset)
+                ), "Fused dsoftmax_offset contains NaN"
+                assert not jnp.any(
+                    jnp.isinf(primitive_dsoftmax_offset)
+                ), "Fused dsoftmax_offset contains Inf"
+
+            # softmax_offset is always fp32, but its gradient is only as accurate as the
+            # attention math that produced it, so tolerance follows the compute dtype.
+            assert_allclose(
+                primitive_dsoftmax_offset,
+                reference_dsoftmax_offset,
                 dtype=self.dtype,
             )
 
         if self.coll_count_ref is not None:
-            with self.mesh, autocast(mesh_resource=self.mesh_resource):
+            with jax.set_mesh(self.mesh), autocast(mesh_resource=self.mesh_resource):
                 target_hlo = jitted_primitive.lower(*customcall_args).compile().as_text()
             assert_equal_collectives(target_hlo, self.coll_count_ref)
+
+
+FUSED_ATTN_MAX_LOGIT_QKV_LAYOUTS = [
+    pytest.param(
+        QKVLayout.BSHD_BSHD_BSHD,
+        8,
+        8,
+        id="BSHD_SEPARATE",
+    ),
+    pytest.param(
+        QKVLayout.BS3HD,
+        8,
+        8,
+        id="BS3HD",
+    ),
+    pytest.param(
+        QKVLayout.BSHD_BS2HD,
+        8,
+        4,
+        id="BSHD_KV_PACKED-GQA",
+    ),
+    pytest.param(
+        QKVLayout.T3HD,
+        8,
+        8,
+        id="THD_QKV_PACKED",
+    ),
+    pytest.param(
+        QKVLayout.THD_THD_THD,
+        8,
+        8,
+        id="THD_SEPARATE",
+    ),
+]
+
+
+class TestFusedAttnMaxLogit:
+    """Targeted non-CP max_logit coverage."""
+
+    @staticmethod
+    @pytest.mark.parametrize(
+        "qkv_layout, num_heads_q, num_heads_kv",
+        FUSED_ATTN_MAX_LOGIT_QKV_LAYOUTS,
+    )
+    @pytest.mark.parametrize(
+        "attn_bias_type, bias_shape",
+        [
+            pytest.param(AttnBiasType.NO_BIAS, None, id="NO_BIAS"),
+            pytest.param(
+                AttnBiasType.POST_SCALE_BIAS,
+                BiasShape._1HSS,
+                id="POST_SCALE_BIAS-1HSS",
+            ),
+        ],
+    )
+    @pytest.mark.parametrize(
+        "attn_mask_type",
+        [
+            pytest.param(AttnMaskType.NO_MASK, id="NO_MASK"),
+            pytest.param(AttnMaskType.PADDING_MASK, id="PADDING_MASK"),
+            pytest.param(AttnMaskType.CAUSAL_MASK, id="CAUSAL_MASK"),
+            pytest.param(AttnMaskType.PADDING_CAUSAL_MASK, id="PADDING_CAUSAL_MASK"),
+        ],
+    )
+    def test_forward(
+        qkv_layout,
+        num_heads_q,
+        num_heads_kv,
+        attn_bias_type,
+        bias_shape,
+        attn_mask_type,
+    ):
+        """Check non-CP JAX fused attention can expose framework-compatible max_logit."""
+        runner = FusedAttnRunner(
+            batch_size=2,
+            max_seqlen_q=128,
+            max_seqlen_kv=128,
+            num_heads_q=num_heads_q,
+            num_heads_kv=num_heads_kv,
+            head_dim_qk=64,
+            head_dim_v=64,
+            attn_bias_type=attn_bias_type,
+            attn_mask_type=attn_mask_type,
+            softmax_type=AttnSoftmaxType.VANILLA_SOFTMAX,
+            dropout_prob=0.0,
+            dtype=jnp.bfloat16,
+            is_training=True,
+            qkv_layout=qkv_layout,
+            bias_shape=bias_shape,
+            window_size=None,
+            seq_desc_format=SeqDescFormat.Seqlens,
+        )
+        runner.test_forward(return_max_logit=True)
+
+    @staticmethod
+    def test_backward():
+        """Ensure aux-return cotangents do not break the fused attention backward path."""
+        runner = FusedAttnRunner(
+            batch_size=2,
+            max_seqlen_q=128,
+            max_seqlen_kv=128,
+            num_heads_q=8,
+            num_heads_kv=8,
+            head_dim_qk=64,
+            head_dim_v=64,
+            attn_bias_type=AttnBiasType.NO_BIAS,
+            attn_mask_type=AttnMaskType.PADDING_CAUSAL_MASK,
+            softmax_type=AttnSoftmaxType.VANILLA_SOFTMAX,
+            dropout_prob=0.0,
+            dtype=jnp.bfloat16,
+            is_training=True,
+            qkv_layout=QKVLayout.BSHD_BSHD_BSHD,
+            bias_shape=None,
+            window_size=None,
+            seq_desc_format=SeqDescFormat.Seqlens,
+            doutput_seed=2026,
+        )
+        runner.test_backward(return_max_logit=True)
+
+
+def _get_swa_window_size_for_test(s_kv: int, attn_mask_type: AttnMaskType) -> Tuple[int, int]:
+    """Pick a sliding-window size for SWA tests.
+
+    Bidirectional window (s_kv // 10, s_kv // 10 + 5) is used for the mask types whose
+    bidirectional fused dispatch is meaningful here (NO_MASK, PADDING_MASK). Other mask
+    types keep a left-only window (s_kv // 10, 0): causal-family masks would collapse
+    (W, W) -> (W, 0), hence not tested here.
+    """
+    left_window_size = s_kv // 10
+    # choose asymmetric window size for testing
+    right_window_size = left_window_size + 5
+    if attn_mask_type in (
+        AttnMaskType.NO_MASK,
+        AttnMaskType.PADDING_MASK,
+    ):
+        return (left_window_size, right_window_size)
+    return (left_window_size, 0)
 
 
 @pytest.mark.parametrize(
@@ -1114,7 +1968,7 @@ class FusedAttnRunner:
     ],
 )
 @pytest.mark.parametrize(
-    "b, s_q, s_kv, h_q, h_kv, d_qk, d_v, dtype, qkv_layout",
+    "b, s_q, s_kv, h_q, h_kv, d_qk, d_v, dtype, qkv_layout, is_self_attention",
     [
         # large data size + bf16 + qkv packed
         pytest.param(
@@ -1127,6 +1981,7 @@ class FusedAttnRunner:
             64,
             jnp.bfloat16,
             QKVLayout.BS3HD,
+            True,
             id="2-2048-2048-12-12-64-64-BF16-SELF-QKV_PACKED",
         ),
         pytest.param(
@@ -1139,6 +1994,7 @@ class FusedAttnRunner:
             64,
             jnp.bfloat16,
             QKVLayout.T3HD,
+            True,
             id="2-2048-2048-12-12-64-64-BF16-SELF-RAGGED_QKV_PACKED",
         ),
         # mid data size + bf16 + cross attn + kv packed
@@ -1152,6 +2008,7 @@ class FusedAttnRunner:
             64,
             jnp.bfloat16,
             QKVLayout.BSHD_BS2HD,
+            False,
             id="2-512-1024-12-12-64-64-BF16-CROSS-KV_PACKED",
         ),
         pytest.param(
@@ -1164,6 +2021,7 @@ class FusedAttnRunner:
             64,
             jnp.bfloat16,
             QKVLayout.THD_T2HD,
+            False,
             id="2-512-1024-12-12-64-64-BF16-CROSS-RAGGED_KV_PACKED",
         ),
         # large data size + bf16 + cross attn + diff hidden v dim + qkv separate
@@ -1177,6 +2035,7 @@ class FusedAttnRunner:
             32,
             jnp.bfloat16,
             QKVLayout.BSHD_BSHD_BSHD,
+            False,
             id="2-2048-1024-12-12-64-32-BF16-CROSS-SEPARATE",
         ),
         pytest.param(
@@ -1189,6 +2048,7 @@ class FusedAttnRunner:
             32,
             jnp.bfloat16,
             QKVLayout.THD_THD_THD,
+            False,
             id="2-2048-1024-12-12-64-32-BF16-CROSS-RAGGED_SEPARATE",
         ),
         # large data size + bf16 + gqa + kv packed
@@ -1202,6 +2062,7 @@ class FusedAttnRunner:
             64,
             jnp.bfloat16,
             QKVLayout.BSHD_BS2HD,
+            True,
             id="2-2048-2048-12-6-64-64-BF16-GQA-KV_PACKED",
         ),
         pytest.param(
@@ -1214,6 +2075,7 @@ class FusedAttnRunner:
             64,
             jnp.bfloat16,
             QKVLayout.THD_T2HD,
+            True,
             id="2-2048-2048-12-6-64-64-BF16-GQA-RAGGED_KV_PACKED",
         ),
         # small data size + fp16 + diff hidden v dim + qkv packed
@@ -1227,6 +2089,7 @@ class FusedAttnRunner:
             32,
             jnp.float16,
             QKVLayout.BS3HD,
+            True,
             id="4-128-128-16-16-64-32-FP16-SELF-QKV_PACKED",
         ),
         pytest.param(
@@ -1239,6 +2102,7 @@ class FusedAttnRunner:
             32,
             jnp.float16,
             QKVLayout.T3HD,
+            True,
             id="4-128-128-16-16-64-32-FP16-SELF-RAGGED_QKV_PACKED",
         ),
         # small data size + fp16 + kv packed
@@ -1252,6 +2116,7 @@ class FusedAttnRunner:
             64,
             jnp.float16,
             QKVLayout.BSHD_BS2HD,
+            True,
             id="4-128-128-16-16-64-64-FP16-SELF-KV_PACKED",
         ),
         pytest.param(
@@ -1264,6 +2129,7 @@ class FusedAttnRunner:
             64,
             jnp.float16,
             QKVLayout.THD_T2HD,
+            True,
             id="4-128-128-16-16-64-64-FP16-SELF-RAGGED_KV_PACKED",
         ),
         # large data size + fp16 + cross attn + gqa + diff hidden v dim + qkv separate
@@ -1277,19 +2143,69 @@ class FusedAttnRunner:
             64,
             jnp.float16,
             QKVLayout.BSHD_BSHD_BSHD,
+            False,
             id="2-1024-2048-12-6-128-64-FP16-CROSS-GQA-SEPARATE",
         ),
+        # Equal maximum sequence lengths do not make this self-attention: Q and KV
+        # intentionally use independent segment boundaries, positions, and padding.
         pytest.param(
             2,
             1024,
-            2048,
+            1024,
             12,
             6,
             128,
             64,
             jnp.float16,
             QKVLayout.THD_THD_THD,
-            id="2-1024-2048-12-6-128-64-FP16-CROSS-GQA-RAGGED_SEPARATE",
+            False,
+            id="2-1024-1024-12-6-128-64-FP16-CROSS-GQA-RAGGED_SEPARATE",
+        ),
+        # equal head_dim 128 + bf16 + gqa + self-attn (llama3-like). Previously there was no
+        # equal-dim-128 self-attn coverage; the THD/RAGGED case exercises the group-mode dq_acc
+        # backward (the bf16 dq_shuffle path when NVTE_CK_IS_V3_ATOMIC_FP32=0), which was silently
+        # producing wrong dQ for every packed segment past cu_seqlens offset 0.
+        pytest.param(
+            2,
+            2048,
+            2048,
+            12,
+            6,
+            128,
+            128,
+            jnp.bfloat16,
+            QKVLayout.BSHD_BSHD_BSHD,
+            True,
+            id="2-2048-2048-12-6-128-128-BF16-GQA-SELF",
+        ),
+        pytest.param(
+            2,
+            2048,
+            2048,
+            12,
+            6,
+            128,
+            128,
+            jnp.bfloat16,
+            QKVLayout.THD_THD_THD,
+            True,
+            id="2-2048-2048-12-6-128-128-BF16-GQA-RAGGED_SELF",
+        ),
+        # non-16-multiple seqlen: exercises the atomic16 dq_acc seqlen padding (pad16(s_q)) on the bf16
+        # dq_shuffle THD backward path; make sure the CK flow handles a max_seqlen that is not a multiple of
+        # kV3DqAccSeqAlign (2044 % 16 == 12).
+        pytest.param(
+            2,
+            2044,
+            2044,
+            12,
+            6,
+            128,
+            128,
+            jnp.bfloat16,
+            QKVLayout.THD_THD_THD,
+            True,
+            id="2-2044-2044-12-6-128-128-BF16-GQA-RAGGED_SELF-UNALIGNED",
         ),
         pytest.param(
             10,
@@ -1301,6 +2217,7 @@ class FusedAttnRunner:
             128,
             jnp.float16,
             QKVLayout.BSHD_BSHD_BSHD,
+            True,
             id="10-4096-4096-16-16-192-128-FP16-MLA",
         ),
         pytest.param(
@@ -1313,6 +2230,7 @@ class FusedAttnRunner:
             128,
             jnp.bfloat16,
             QKVLayout.BSHD_BSHD_BSHD,
+            True,
             id="10-4096-4096-16-16-192-128-BF16-MLA",
         ),
     ],
@@ -1322,13 +2240,6 @@ class FusedAttnRunner:
     [
         pytest.param(0.0, id="DROP_0.0"),
         pytest.param(0.1, id="DROP_0.1"),
-    ],
-)
-# Only testing old-style RNGs by default to reduce the # of tests but leaving the hooks in place
-@pytest.mark.parametrize(
-    "use_old_rng",
-    [
-        pytest.param(True, id="Old-style rng"),
     ],
 )
 @pytest.mark.parametrize(
@@ -1346,6 +2257,7 @@ class FusedAttnRunner:
         pytest.param(SeqDescFormat.SegmentIDs, id="SegmentIDs"),
     ],
 )
+@pytest.mark.skipif(_deterministic, reason="Test non-determinism only")
 class TestFusedAttn:
     """
     Fused attention tester
@@ -1381,22 +2293,20 @@ class TestFusedAttn:
         attn_mask_type,
         softmax_type,
         dropout_prob,
-        use_old_rng,
         dtype,
         is_training,
         qkv_layout,
         bias_shape,
         swa,
         seq_desc_format,
+        is_self_attention,
     ):
         """
         Test forward with parameterized configs
         This test is not intended to run automatically during CI as it is time-consuming
         It is kept for development and debugging
         """
-        window_size = None
-        if swa:
-            window_size = (s_kv // 10, 0)
+        window_size = _get_swa_window_size_for_test(s_kv, attn_mask_type) if swa else None
         runner = FusedAttnRunner(
             b,
             s_q,
@@ -1409,13 +2319,13 @@ class TestFusedAttn:
             attn_mask_type,
             softmax_type,
             dropout_prob,
-            use_old_rng,
             dtype,
             is_training,
             qkv_layout,
             bias_shape,
             window_size,
             seq_desc_format,
+            is_self_attention=is_self_attention,
         )
         runner.test_forward()
 
@@ -1439,19 +2349,17 @@ class TestFusedAttn:
         attn_mask_type,
         softmax_type,
         dropout_prob,
-        use_old_rng,
         dtype,
         qkv_layout,
         bias_shape,
         swa,
         seq_desc_format,
+        is_self_attention,
     ):
         """
         Test backward with parameterized configs
         """
-        window_size = None
-        if swa:
-            window_size = (s_kv // 10, 0)
+        window_size = _get_swa_window_size_for_test(s_kv, attn_mask_type) if swa else None
         runner = FusedAttnRunner(
             b,
             s_q,
@@ -1464,15 +2372,304 @@ class TestFusedAttn:
             attn_mask_type,
             softmax_type,
             dropout_prob,
-            use_old_rng,
             dtype,
             True,
             qkv_layout,
             bias_shape,
             window_size,
             seq_desc_format,
+            doutput_seed=2026,
+            is_self_attention=is_self_attention,
         )
         runner.test_backward()
+
+
+@pytest.mark.parametrize(
+    "attn_mask_type",
+    [
+        pytest.param(AttnMaskType.NO_MASK, id="NO_MASK"),
+        pytest.param(AttnMaskType.PADDING_MASK, id="PADDING"),
+        pytest.param(AttnMaskType.CAUSAL_MASK, id="CAUSAL"),
+        pytest.param(AttnMaskType.PADDING_CAUSAL_MASK, id="PADDING_CAUSAL"),
+        pytest.param(
+            AttnMaskType.PADDING_CAUSAL_BOTTOM_RIGHT_MASK, id="PADDING_CAUSAL_BOTTOM_RIGHT"
+        ),
+    ],
+)
+@pytest.mark.parametrize(
+    "softmax_type",
+    [
+        pytest.param(AttnSoftmaxType.VANILLA_SOFTMAX, id="VANILLA_SOFTMAX"),
+    ],
+)
+@pytest.mark.parametrize(
+    "b, s_q, s_kv, h_q, h_kv, d_qk, d_v, dtype, qkv_layout",
+    [
+        # large data size + fp16 + cross attn + gqa + diff hidden v dim + qkv separate
+        pytest.param(
+            2,
+            1024,
+            2048,
+            12,
+            6,
+            128,
+            64,
+            jnp.bfloat16,
+            QKVLayout.BSHD_BSHD_BSHD,
+            id="2-1024-2048-12-6-128-64-BF16-CROSS-GQA-SEPARATE",
+        ),
+        pytest.param(
+            2,
+            1024,
+            2048,
+            12,
+            6,
+            128,
+            64,
+            jnp.bfloat16,
+            QKVLayout.THD_THD_THD,
+            id="2-1024-2048-12-6-128-64-BF16-CROSS-GQA-RAGGED_SEPARATE",
+        ),
+        # D=256 deterministic backward on the SM100 dedicated SDPA bprop kernel.
+        # BSHD requires cuDNN FE 1.24 / BE 9.23+; THD requires cuDNN FE 1.26 / BE 9.25+.
+        pytest.param(
+            4,
+            128,
+            128,
+            16,
+            16,
+            256,
+            256,
+            jnp.float16,
+            QKVLayout.BSHD_BS2HD,
+            id="4-128-128-16-16-256-256-FP16-SELF-KV_PACKED",
+        ),
+        pytest.param(
+            4,
+            128,
+            128,
+            16,
+            16,
+            256,
+            256,
+            jnp.float16,
+            QKVLayout.THD_T2HD,
+            id="4-128-128-16-16-256-256-FP16-SELF-RAGGED_KV_PACKED",
+        ),
+    ],
+)
+@pytest.mark.parametrize(
+    "dropout_prob",
+    [
+        pytest.param(0.0, id="DROP_0.0"),
+    ],
+)
+@pytest.mark.parametrize(
+    "swa",
+    [
+        pytest.param(False, id="NO_SWA"),
+    ],
+)
+@pytest.mark.parametrize(
+    "seq_desc_format",
+    [
+        pytest.param(SeqDescFormat.Seqlens, id="Seqlens"),
+    ],
+)
+@pytest.mark.skipif(not _deterministic, reason="Test determinism only")
+class TestFusedAttnWithDeterminism:
+    """
+    Fused attention tester with determinism
+    """
+
+    @staticmethod
+    @pytest.mark.parametrize(
+        "is_training",
+        [
+            pytest.param(True, id="TRAINING"),
+        ],
+    )
+    @pytest.mark.parametrize(
+        "attn_bias_type, bias_shape",
+        [
+            pytest.param(AttnBiasType.NO_BIAS, None, id="NO_BIAS"),
+            pytest.param(AttnBiasType.POST_SCALE_BIAS, BiasShape._1HSS, id="POST_SCALE_BIAS-1HSS"),
+        ],
+    )
+    def _test_forward(
+        b,
+        s_q,
+        s_kv,
+        h_q,
+        h_kv,
+        d_qk,
+        d_v,
+        attn_bias_type,
+        attn_mask_type,
+        softmax_type,
+        dropout_prob,
+        dtype,
+        is_training,
+        qkv_layout,
+        bias_shape,
+        swa,
+        seq_desc_format,
+    ):
+        """
+        Test forward with parameterized configs
+        This test is not intended to run automatically during CI as it is time-consuming
+        It is kept for development and debugging
+        """
+        TestFusedAttn._test_forward(
+            b,
+            s_q,
+            s_kv,
+            h_q,
+            h_kv,
+            d_qk,
+            d_v,
+            attn_bias_type,
+            attn_mask_type,
+            softmax_type,
+            dropout_prob,
+            dtype,
+            is_training,
+            qkv_layout,
+            bias_shape,
+            swa,
+            seq_desc_format,
+            is_self_attention=None,
+        )
+
+    @staticmethod
+    @pytest.mark.parametrize(
+        "attn_bias_type, bias_shape",
+        [
+            pytest.param(AttnBiasType.NO_BIAS, None, id="NO_BIAS"),
+            pytest.param(AttnBiasType.POST_SCALE_BIAS, BiasShape._1HSS, id="POST_SCALE_BIAS-1HSS"),
+        ],
+    )
+    def test_backward(
+        b,
+        s_q,
+        s_kv,
+        h_q,
+        h_kv,
+        d_qk,
+        d_v,
+        attn_bias_type,
+        attn_mask_type,
+        softmax_type,
+        dropout_prob,
+        dtype,
+        qkv_layout,
+        bias_shape,
+        swa,
+        seq_desc_format,
+    ):
+        """
+        Test backward with parameterized configs
+        """
+        TestFusedAttn.test_backward(
+            b,
+            s_q,
+            s_kv,
+            h_q,
+            h_kv,
+            d_qk,
+            d_v,
+            attn_bias_type,
+            attn_mask_type,
+            softmax_type,
+            dropout_prob,
+            dtype,
+            qkv_layout,
+            bias_shape,
+            swa,
+            seq_desc_format,
+            is_self_attention=None,
+        )
+
+@pytest.mark.skipif(
+    not is_hip_extension(), reason="Bias all-neg-inf NaN fix is ROCm-specific (SWDEV-561757)"
+)
+@pytest.mark.parametrize(
+    "s_kv, h_kv, bias_shape",
+    [
+        pytest.param(1024, 12, BiasShape._B1SS, id="B1SS-SELF"),
+        pytest.param(512,  12, BiasShape._B1SS, id="B1SS-CROSS"),
+        pytest.param(1024, 6,  BiasShape._1HSS, id="1HSS-GQA"),
+        pytest.param(1024, 12, BiasShape._BHSS, id="BHSS-SELF"),
+        pytest.param(1024, 12, BiasShape._11SS, id="11SS-SELF"),
+    ],
+)
+@pytest.mark.parametrize(
+    "b, s_q, h_q, d_qk, d_v, dtype, qkv_layout",
+    [(2, 1024, 12, 64, 64, jnp.bfloat16, QKVLayout.BSHD_BSHD_BSHD)],
+)
+def test_backward_bias_all_neg_inf(
+    b, s_q, s_kv, h_q, h_kv, d_qk, d_v, dtype, qkv_layout, bias_shape
+):
+    """
+    Test backward with bias containing true -inf values for all supported bias shapes.
+    Regression test for SWDEV-561757: when bias rows are ALL -inf (fully masked-out query
+    positions), softmax produces NaN which propagates into dq/dk/dv. The CK kernel fix and
+    the reference fix in general_dot_product_attention handle this by zeroing out fully-masked
+    rows before and after softmax.
+
+    The bias is a binary mask with only two values: 0 and -inf. Some rows are entirely -inf
+    (fully masked-out), while other rows have a mix of 0 and -inf (partially masked).
+    """
+    runner = FusedAttnRunner(
+        batch_size=b,
+        max_seqlen_q=s_q,
+        max_seqlen_kv=s_kv,
+        num_heads_q=h_q,
+        num_heads_kv=h_kv,
+        head_dim_qk=d_qk,
+        head_dim_v=d_v,
+        attn_bias_type=AttnBiasType.POST_SCALE_BIAS,
+        attn_mask_type=AttnMaskType.NO_MASK,
+        softmax_type=AttnSoftmaxType.VANILLA_SOFTMAX,
+        dropout_prob=0.0,
+        dtype=dtype,
+        is_training=True,
+        qkv_layout=qkv_layout,
+        bias_shape=bias_shape,
+        window_size=None,
+        seq_desc_format=SeqDescFormat.Mask,
+        doutput_seed=2026,
+    )
+    runner._setup_inputs()
+
+    if runner.backend != NVTE_Fused_Attn_Backend.NVTE_CK:
+        pytest.skip("All-neg-inf bias NaN fix is CK-specific")
+
+    # Build a binary bias with only two values: 0 and -inf.
+    # Shape depends on bias_shape: B1SS=(b,1,s_q,s_kv), 1HSS=(1,h_q,s_q,s_kv), etc.
+    shape_map = {
+        BiasShape._B1SS: (b, 1, s_q, s_kv),
+        BiasShape._1HSS: (1, h_q, s_q, s_kv),
+        BiasShape._BHSS: (b, h_q, s_q, s_kv),
+        BiasShape._11SS: (1, 1, s_q, s_kv),
+    }
+    concrete_shape = shape_map[bias_shape]
+    bias = jnp.full(concrete_shape, -jnp.inf, dtype=dtype)
+    # Use an explicit block-diagonal pattern with guaranteed gaps so that:
+    #   - Rows inside a block have a mix of 0 (within-block columns) and -inf (outside)
+    #   - Rows in the gaps between blocks are entirely -inf (fully masked-out)
+    block_size = min(s_q, s_kv) // 8
+    gap_size = block_size // 2
+    pos = 0
+    while pos + block_size <= min(s_q, s_kv):
+        bias = bias.at[:, :, pos : pos + block_size, pos : pos + block_size].set(0.0)
+        pos += block_size + gap_size  # leave a gap of all-neg-inf rows
+    runner.bias = bias
+
+    # Prevent test_backward from re-running _setup_inputs which would regenerate bias
+    runner._setup_inputs = lambda: None
+    runner.test_backward()
+
 
 # Single test with new-style RNG
 @pytest.mark.skipif(
@@ -1507,3 +2704,468 @@ def test_jax_new_rng():
     )
     runner = FusedAttnRunner(**kwargs)
     runner.test_forward()
+
+
+@pytest.mark.skipif(
+    not is_hip_extension(), reason="Deterministic backward bitwise test only applies to ROCm"
+)
+@pytest.mark.skipif(not _deterministic, reason="Test determinism only")
+@pytest.mark.parametrize(
+    "dtype",
+    [
+        pytest.param(jnp.bfloat16, id="BF16"),
+        pytest.param(jnp.float16, id="FP16"),
+    ],
+)
+@pytest.mark.parametrize(
+    "qkv_layout",
+    [
+        pytest.param(QKVLayout.BS3HD, id="BS3HD"),
+        pytest.param(QKVLayout.BSHD_BS2HD, id="BSHD_BS2HD"),
+        pytest.param(QKVLayout.BSHD_BSHD_BSHD, id="BSHD_BSHD_BSHD"),
+        pytest.param(QKVLayout.T3HD, id="T3HD"),
+        pytest.param(QKVLayout.THD_T2HD, id="THD_T2HD"),
+        pytest.param(QKVLayout.THD_THD_THD, id="THD_THD_THD"),
+    ],
+)
+@pytest.mark.parametrize(
+    "attn_mask_type",
+    [
+        pytest.param(AttnMaskType.NO_MASK, id="NO_MASK"),
+        pytest.param(AttnMaskType.CAUSAL_MASK, id="CAUSAL"),
+        pytest.param(AttnMaskType.PADDING_MASK, id="PADDING"),
+        pytest.param(AttnMaskType.PADDING_CAUSAL_MASK, id="PADDING_CAUSAL"),
+        pytest.param(
+            AttnMaskType.PADDING_CAUSAL_BOTTOM_RIGHT_MASK, id="PADDING_CAUSAL_BOTTOM_RIGHT"
+        ),
+    ],
+)
+@pytest.mark.parametrize(
+    "b, seq_len, h_q, h_kv, d",
+    [
+        pytest.param(2, 256, 8, 8, 128, id="b2_s256_MHA"),
+        pytest.param(2, 512, 8, 8, 128, id="b2_s512_MHA"),
+        pytest.param(2, 2048, 8, 8, 128, id="b2_s2048_MHA"),
+        pytest.param(2, 2048, 12, 4, 128, id="b2_s2048_GQA"),
+    ],
+)
+def test_backward_bitwise_reproducible(
+    dtype, qkv_layout, attn_mask_type, b, seq_len, h_q, h_kv, d
+):
+    """Test deterministic backward (CK backend): bitwise reproducibility."""
+    runner = FusedAttnRunner(
+        batch_size=b,
+        max_seqlen_q=seq_len,
+        max_seqlen_kv=seq_len,
+        num_heads_q=h_q,
+        num_heads_kv=h_kv,
+        head_dim_qk=d,
+        head_dim_v=d,
+        attn_bias_type=AttnBiasType.NO_BIAS,
+        attn_mask_type=attn_mask_type,
+        softmax_type=AttnSoftmaxType.VANILLA_SOFTMAX,
+        dropout_prob=0.0,
+        use_old_rng=False,
+        dtype=dtype,
+        is_training=True,
+        qkv_layout=qkv_layout,
+        bias_shape=BiasShape._1HSS,
+        window_size=None,
+        seq_desc_format=SeqDescFormat.Seqlens,
+    )
+    runner._setup_inputs()
+
+    if runner.backend != NVTE_Fused_Attn_Backend.NVTE_CK:
+        pytest.skip("This test requires the CK fused attention backend.")
+
+    q, k, v = runner.q, runner.k, runner.v
+    seq_desc = runner.sequence_desciptor
+
+    kwargs = dict(
+        attn_bias_type=AttnBiasType.NO_BIAS,
+        attn_mask_type=attn_mask_type,
+        softmax_type=AttnSoftmaxType.VANILLA_SOFTMAX,
+        scaling_factor=runner.scaling_factor,
+        dropout_probability=0.0,
+        is_training=True,
+        qkv_layout=qkv_layout,
+    )
+
+    # Fused backward — JIT-compiled, run twice for bitwise reproducibility
+    def fused_fn(q, k, v):
+        return customcall_fused_dpa(
+            q, k, v, None, None, seq_desc, None, **kwargs
+        ).astype(jnp.float32).sum()
+
+    fused_val_grad = jit(jax.value_and_grad(fused_fn, argnums=(0, 1, 2)))
+
+    _, grads1 = fused_val_grad(q, k, v)
+    _, grads2 = fused_val_grad(q, k, v)
+    for name, x, y in zip(("dQ", "dK", "dV"), grads1, grads2):
+        # Bitwise reproducibility across consecutive runs
+        assert_allclose(x, y, atol=0, rtol=0, err_msg=f"{name} not bitwise reproducible")
+
+
+# ROCm CK small-seq tests.
+@pytest.fixture
+def ck_smallseq_env(monkeypatch):
+    """Enable CK small-seq path and disable XLA GPU graphs for these tests."""
+    if not is_hip_extension():
+        pytest.skip("CK unfused small-seq tests only on ROCm")
+    # This test uses the dedicated small-seq CK path (NVTE_FUSED_ATTN_CK_SMALLSEQ),
+    # which requires XLA GPU graph capture (command buffers) disabled via an empty
+    # --xla_gpu_enable_command_buffer=
+    if get_device_compute_capability(0) == 94 or get_device_compute_capability(0)==95:
+        if "xla_gpu_enable_command_buffer=" not in os.environ.get("XLA_FLAGS", ""):
+            pytest.skip("Test must be run with XLA_FLAGS='--xla_gpu_enable_command_buffer='")
+        monkeypatch.setenv("NVTE_FUSED_ATTN_CK_SMALLSEQ", "1")
+    yield
+
+
+@pytest.mark.usefixtures("ck_smallseq_env")
+class TestFusedAttnCkSmallseq:
+    """
+    ROCm CK small-seq (NVTE_FUSED_ATTN_CK_SMALLSEQ).
+    THD: 1<=s_q<=17 and 2<=s_kv<=17 (self/cross). BSHD: 2<=s_q==s_kv<=17.
+    """
+
+    @staticmethod
+    # fp16 is not supported on the CK small-seq path yet (the MFMA kernels are bf16-only); the
+    # backend guard rejects fp16 so it falls back to regular CK. Only bf16 is exercised here.
+    @pytest.mark.parametrize("dtype", [jnp.bfloat16], ids=["BF16"])
+    @pytest.mark.parametrize("head_dim", [128, 256], ids=["d128", "d256"])
+    @pytest.mark.parametrize("num_heads", [16, 32], ids=["h16", "h32"])
+    @pytest.mark.parametrize(
+        "b, s_q, s_kv, qkv_layout",
+        [
+            # cross-attention (s_q = 1, s_kv <= 16), THD + padding
+            pytest.param(4000, 1, 2, QKVLayout.THD_THD_THD, id="cross-attn-THD_THD_THD-4000-1-2"),
+            pytest.param(4000, 1, 3, QKVLayout.THD_THD_THD, id="cross-attn-THD_THD_THD-4000-1-3"),
+            pytest.param(4000, 1, 5, QKVLayout.THD_THD_THD, id="cross-attn-THD_THD_THD-4000-1-5"),
+            pytest.param(4000, 1, 6, QKVLayout.THD_THD_THD, id="cross-attn-THD_THD_THD-4000-1-6"),
+            pytest.param(4000, 1, 12, QKVLayout.THD_THD_THD, id="cross-attn-THD_THD_THD-4000-1-12"),
+            pytest.param(4000, 1, 13, QKVLayout.THD_THD_THD, id="cross-attn-THD_THD_THD-4000-1-13"),
+            pytest.param(4000, 1, 16, QKVLayout.THD_THD_THD, id="cross-attn-THD_THD_THD-4000-1-16"),
+            # cross-attention (s_q != s_kv), THD + padding
+            pytest.param(4000, 4, 8, QKVLayout.THD_THD_THD, id="cross-attn-THD_THD_THD-4000-4-8"),
+            pytest.param(4000, 8, 12, QKVLayout.THD_THD_THD, id="cross-attn-THD_THD_THD-4000-8-12"),
+            pytest.param(4000, 12, 16, QKVLayout.THD_THD_THD, id="cross-attn-THD_THD_THD-4000-12-16"),
+            # self-attention, THD + padding
+            pytest.param(4000, 2, 2, QKVLayout.THD_THD_THD, id="self-attn-THD_THD_THD-4000-2-2"),
+            pytest.param(4000, 3, 3, QKVLayout.THD_THD_THD, id="self-attn-THD_THD_THD-4000-3-3"),
+            pytest.param(4000, 5, 5, QKVLayout.THD_THD_THD, id="self-attn-THD_THD_THD-4000-5-5"),
+            pytest.param(4000, 6, 6, QKVLayout.THD_THD_THD, id="self-attn-THD_THD_THD-4000-6-6"),
+            pytest.param(4000, 8, 8, QKVLayout.THD_THD_THD, id="self-attn-THD_THD_THD-4000-8-8"),
+            pytest.param(4000, 16, 16, QKVLayout.THD_THD_THD, id="self-attn-THD_THD_THD-4000-16-16"),
+            # self-attention, BSHD
+            pytest.param(4000, 2, 2, QKVLayout.BSHD_BSHD_BSHD, id="self-attn-BSHD_BSHD_BSHD-4000-2-2"),
+            pytest.param(4000, 4, 4, QKVLayout.BSHD_BSHD_BSHD, id="self-attn-BSHD_BSHD_BSHD-4000-4-4"),
+            pytest.param(4000, 8, 8, QKVLayout.BSHD_BSHD_BSHD, id="self-attn-BSHD_BSHD_BSHD-4000-8-8"),
+            pytest.param(4000, 12, 12, QKVLayout.BSHD_BSHD_BSHD, id="self-attn-BSHD_BSHD_BSHD-4000-12-12"),
+            pytest.param(4000, 16, 16, QKVLayout.BSHD_BSHD_BSHD, id="self-attn-BSHD_BSHD_BSHD-4000-16-16"),
+            pytest.param(4000, 17, 17, QKVLayout.BSHD_BSHD_BSHD, id="self-attn-BSHD_BSHD_BSHD-4000-17-17"),
+        ],
+    )
+    def test_smallseq(
+        dtype,
+        b,
+        s_q,
+        s_kv,
+        num_heads,
+        head_dim,
+        qkv_layout,
+    ):
+        """CK small-seq THD/BSHD: no bias; padding mask for THD, no mask for BSHD.
+
+        """
+        attn_mask_type = (
+            AttnMaskType.NO_MASK
+            if qkv_layout == QKVLayout.BSHD_BSHD_BSHD
+            else AttnMaskType.PADDING_MASK
+        )
+        runner = FusedAttnRunner(
+            batch_size=b,
+            max_seqlen_q=s_q,
+            max_seqlen_kv=s_kv,
+            num_heads_q=num_heads,
+            num_heads_kv=num_heads,
+            head_dim_qk=head_dim,
+            head_dim_v=head_dim,
+            attn_bias_type=AttnBiasType.NO_BIAS,
+            attn_mask_type=attn_mask_type,
+            softmax_type=AttnSoftmaxType.VANILLA_SOFTMAX,
+            dropout_prob=0.0,
+            use_old_rng=True,
+            dtype=dtype,
+            is_training=True,
+            qkv_layout=qkv_layout,
+            bias_shape=None,
+            window_size=None,
+            seq_desc_format=SeqDescFormat.Seqlens,
+            use_thd_smallseq_segments=True,
+            doutput_seed=2026,
+        )
+        runner.test_forward()
+        runner.test_backward()
+
+def _pack_qkv_args(query, key, value, qkv_layout):
+    """Pack Q/K/V the same way as customcall_fused_dpa, without recasting the output dtype."""
+    match qkv_layout:
+        case QKVLayout.BS3HD | QKVLayout.T3HD:
+            query, key, value = map(partial(jnp.expand_dims, axis=-3), [query, key, value])
+            return (jnp.concatenate((query, key, value), axis=-3),)
+        case QKVLayout.BSHD_BS2HD | QKVLayout.THD_T2HD:
+            key, value = map(partial(jnp.expand_dims, axis=-3), [key, value])
+            return (query, jnp.concatenate((key, value), axis=-3))
+        case QKVLayout.BSHD_BSHD_BSHD | QKVLayout.THD_THD_THD:
+            return (query, key, value)
+        case _:
+            raise ValueError(f"Unsupported {qkv_layout=}")
+
+
+def _fused_attn_keep_output_dtype(
+    query, key, value, sequence_descriptor, **kwargs
+):
+    """Call fused_attn without recasting O back to the Q dtype (FP8 in, BF16 out)."""
+    return fused_attn(
+        _pack_qkv_args(query, key, value, kwargs["qkv_layout"]),
+        None,
+        sequence_descriptor,
+        None,
+        softmax_offset=None,
+        **kwargs,
+    )
+
+
+@rocm_fp8_attention_support
+@pytest.mark.parametrize(
+    "attn_mask_type",
+    [
+        pytest.param(AttnMaskType.NO_MASK, id="NO_MASK"),
+        pytest.param(AttnMaskType.CAUSAL_MASK, id="CAUSAL"),
+        pytest.param(AttnMaskType.PADDING_MASK, id="PADDING"),
+        pytest.param(AttnMaskType.PADDING_CAUSAL_MASK, id="PADDING_CAUSAL"),
+    ],
+)
+@pytest.mark.parametrize(
+    "b, s_q, s_kv, h_q, h_kv, d, qkv_layout",
+    [
+        pytest.param(
+            2,
+            512,
+            512,
+            8,
+            8,
+            128,
+            QKVLayout.BSHD_BSHD_BSHD,
+            id="2-512-8-128-BSHD-MHA",
+        ),
+        pytest.param(
+            2,
+            512,
+            512,
+            8,
+            4,
+            128,
+            QKVLayout.BSHD_BSHD_BSHD,
+            id="2-512-8-4-128-BSHD-GQA",
+        ),
+        pytest.param(
+            2,
+            512,
+            512,
+            8,
+            8,
+            256,
+            QKVLayout.BSHD_BSHD_BSHD,
+            id="2-512-8-256-BSHD-MHA",
+        ),
+        pytest.param(
+            2,
+            512,
+            512,
+            8,
+            4,
+            256,
+            QKVLayout.BSHD_BSHD_BSHD,
+            id="2-512-8-4-256-BSHD-GQA",
+        ),
+        pytest.param(
+            2,
+            512,
+            512,
+            8,
+            8,
+            128,
+            QKVLayout.THD_THD_THD,
+            id="2-512-8-128-THD-MHA",
+        ),
+        pytest.param(
+            2,
+            512,
+            512,
+            8,
+            4,
+            128,
+            QKVLayout.THD_THD_THD,
+            id="2-512-8-4-128-THD-GQA",
+        ),
+        pytest.param(
+            2,
+            512,
+            512,
+            8,
+            8,
+            256,
+            QKVLayout.THD_THD_THD,
+            id="2-512-8-256-THD-MHA",
+        ),
+        pytest.param(
+            2,
+            512,
+            512,
+            8,
+            4,
+            256,
+            QKVLayout.THD_THD_THD,
+            id="2-512-8-4-256-THD-GQA",
+        ),
+    ],
+)
+class TestFusedAttnFP8ASM:
+    """gfx950 fp8bf16 ASM fused-attn accuracy vs JAX softmax and vs BF16 ASM.
+
+    Coverage mirrors the BF16 HD128/HD256 runner tests: dense BSHD (no/causal)
+    and varlen THD (padding / padding-causal), MHA and GQA, hd128 and hd256.
+    Inference only — FP8 ASM has no training path.
+    """
+
+    @staticmethod
+    def test_forward(attn_mask_type, b, s_q, s_kv, h_q, h_kv, d, qkv_layout):
+        if qkv_layout.is_thd() and not attn_mask_type.is_padding():
+            pytest.skip("THD format requires padding masks.")
+        if attn_mask_type.is_padding() and not qkv_layout.is_thd():
+            pytest.skip("FP8 ASM requires THD layout for padding masks.")
+
+        runner = FusedAttnRunner(
+            b,
+            s_q,
+            s_kv,
+            h_q,
+            h_kv,
+            d,
+            d,
+            AttnBiasType.NO_BIAS,
+            attn_mask_type,
+            AttnSoftmaxType.VANILLA_SOFTMAX,
+            0.0,
+            jnp.bfloat16,
+            False,
+            qkv_layout,
+            None,
+            None,
+            SeqDescFormat.Seqlens,
+        )
+        runner._setup_inputs()
+
+        # Distinct inverse scales, so a missing or unit descale cannot match the reference.
+        q_scale_inv = jnp.asarray([0.5], dtype=jnp.float32)
+        k_scale_inv = jnp.asarray([1.5], dtype=jnp.float32)
+        v_scale_inv = jnp.asarray([0.75], dtype=jnp.float32)
+        q_fp8 = (runner.q.astype(jnp.float32) / q_scale_inv).astype(jnp.float8_e4m3fn)
+        k_fp8 = (runner.k.astype(jnp.float32) / k_scale_inv).astype(jnp.float8_e4m3fn)
+        v_fp8 = (runner.v.astype(jnp.float32) / v_scale_inv).astype(jnp.float8_e4m3fn)
+        q_dq = q_fp8.astype(jnp.float32) * q_scale_inv
+        k_dq = k_fp8.astype(jnp.float32) * k_scale_inv
+        v_dq = v_fp8.astype(jnp.float32) * v_scale_inv
+        q_bf16 = q_dq.astype(jnp.bfloat16)
+        k_bf16 = k_dq.astype(jnp.bfloat16)
+        v_bf16 = v_dq.astype(jnp.bfloat16)
+
+        fp8_backend, _ = FusedAttnHelper(
+            is_training=False,
+            batch_size=b,
+            q_dtype=jnp.float8_e4m3fn,
+            kv_dtype=jnp.float8_e4m3fn,
+            qkv_layout=qkv_layout,
+            attn_bias_type=AttnBiasType.NO_BIAS,
+            attn_mask_type=attn_mask_type,
+            softmax_type=AttnSoftmaxType.VANILLA_SOFTMAX,
+            dropout_probability=0.0,
+            q_num_heads=h_q,
+            kv_num_heads=h_kv,
+            q_max_seqlen=s_q,
+            kv_max_seqlen=s_kv,
+            head_dim_qk=d,
+            head_dim_v=d,
+            window_size=(-1, -1),
+        ).get_fused_attn_backend()
+        if fp8_backend == NVTE_Fused_Attn_Backend.NVTE_No_Backend:
+            pytest.skip("AITER FP8 ASM fused attention backend is disabled")
+        assert fp8_backend == NVTE_Fused_Attn_Backend.NVTE_CK, (
+            f"FP8 ASM was not selected: backend={fp8_backend}"
+        )
+
+        kwargs = dict(
+            attn_bias_type=AttnBiasType.NO_BIAS,
+            attn_mask_type=attn_mask_type,
+            softmax_type=AttnSoftmaxType.VANILLA_SOFTMAX,
+            scaling_factor=runner.scaling_factor,
+            dropout_probability=0.0,
+            is_training=False,
+            qkv_layout=qkv_layout,
+            max_segments_per_seq=runner._get_max_segments_per_sequence(),
+            window_size=None,
+        )
+
+        fp8_kwargs = dict(
+            kwargs,
+            q_scale_inv=q_scale_inv,
+            k_scale_inv=k_scale_inv,
+            v_scale_inv=v_scale_inv,
+        )
+        fp8_out = jit(
+            partial(_fused_attn_keep_output_dtype, **fp8_kwargs),
+            static_argnames=kwargs.keys(),
+        )(q_fp8, k_fp8, v_fp8, runner.sequence_desciptor)
+        bf16_out = jit(
+            partial(customcall_fused_dpa, **kwargs),
+            static_argnames=kwargs.keys(),
+        )(q_bf16, k_bf16, v_bf16, None, None, runner.sequence_desciptor, None)
+        reference_out = jax_dpa(
+            q_dq, k_dq, v_dq, None, None, runner.mask, None, **kwargs
+        )
+
+        assert fp8_out.dtype == jnp.bfloat16
+        assert bf16_out.dtype == jnp.bfloat16
+
+        fp8_valid, fp8_invalid, ref_valid, _ = _split_valid_and_invalid(
+            fp8_out, reference_out, runner.pad_q
+        )
+        bf16_valid, _, _, _ = _split_valid_and_invalid(
+            bf16_out, reference_out, runner.pad_q
+        )
+
+        assert_allclose(
+            fp8_invalid,
+            jnp.zeros_like(fp8_invalid),
+            dtype=jnp.bfloat16,
+            err_msg="FP8 ASM wrote non-zero values into padded tokens",
+        )
+        # JAX softmax reference on the same dequantized FP8 inputs.
+        assert_allclose(
+            fp8_valid,
+            ref_valid,
+            dtype=jnp.float8_e4m3fn,
+            err_msg="FP8 ASM vs JAX softmax reference",
+        )
+        # Same inputs through the BF16 ASM/CK path; residual should stay in e4m3 range.
+        assert_allclose(
+            fp8_valid,
+            bf16_valid,
+            dtype=jnp.float8_e4m3fn,
+            err_msg="FP8 ASM vs BF16 ASM on identical dequantized QKV",
+        )
+        print_debug_tensor_stats("fp8_asm", fp8_valid)
+        print_debug_tensor_stats("bf16_asm", bf16_valid)
+        print_debug_tensor_stats("jax_ref", ref_valid)

@@ -1,4 +1,6 @@
 /*************************************************************************
+ * This file was modified for portability to AMDGPU
+ * Copyright (c) 2026, Advanced Micro Devices, Inc. All rights reserved.
  * Copyright (c) 2022-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  *
  * See LICENSE for license information.
@@ -8,8 +10,68 @@
 #include <xla/ffi/api/ffi.h>
 
 #include <numeric>
+#include <string>
 
 #include "common/util/logging.h"
+
+#ifdef USE_ROCM
+namespace transformer_engine {
+namespace jax {
+namespace detail {
+
+// Tag type selecting the CtxDecoding specialization below. Carries no state; `T` is the stream
+// type the handler receives, exactly as with xla::ffi::PlatformStream<T>.
+template <typename T>
+struct PlatformStreamWithStaleErrorReset {};
+
+}  // namespace detail
+}  // namespace jax
+}  // namespace transformer_engine
+
+namespace xla {
+namespace ffi {
+
+// Clears the thread-local last-error slot before each handler body runs.
+//
+// Why this exists
+// ---------------
+// hipGetLastError() returns the last non-success status from *any* HIP call on the calling
+// thread. Successful calls do not clear it; only a read does. So TE's error checks -- both
+// ffi_with_cuda_error_check() at handler exit and the NVTE_CHECK_CUDA sites the handler reaches
+// in the common library -- only report this handler's own work if the slot was empty on entry.
+// It frequently is not: XLA sizes its device memory pool by letting hipMalloc fail and retrying
+// 10% smaller until one succeeds, handles those failures by return value, and never drains the
+// slot.
+//
+// CtxDecoding runs once per handler invocation, before the handler body, for every handler that
+// binds .Ctx<FFI_Stream_Type>(), so one specialization covers the whole TE-JAX surface, current
+// and future handlers alike. CUDA does not need it: XLA allocates through the driver API
+// (cuMemAlloc), which has no last-error slot, while TE reads the runtime API slot. HIP unifies
+// the two into a single channel.
+//
+// When this can be removed
+// ------------------------
+// Delete it and point FFI_Stream_Type back at xla::ffi::PlatformStream<T> once ROCm's XLA fork
+// stops leaving handled failures in the slot -- concretely, when RocmExecutor::Allocate
+// (xla/stream_executor/rocm/rocm_executor.cc) clears the last error after a hipMalloc it has
+// already reported through its return value.
+//
+// Caveat: a handler that reaches an error check without binding .Ctx<FFI_Stream_Type>() is not
+// covered and needs `(void)cudaGetLastError();` at its entry.
+template <typename T>
+struct CtxDecoding<transformer_engine::jax::detail::PlatformStreamWithStaleErrorReset<T>> {
+  using Type = T;
+
+  static std::optional<Type> Decode(const XLA_FFI_Api* api, XLA_FFI_InvokeContext* ctx,
+                                    DiagnosticEngine& diagnostic) {
+    (void)cudaGetLastError();
+    return CtxDecoding<PlatformStream<T>>::Decode(api, ctx, diagnostic);
+  }
+};
+
+}  // namespace ffi
+}  // namespace xla
+#endif  // USE_ROCM
 
 namespace transformer_engine {
 namespace jax {
@@ -19,8 +81,16 @@ using Result_Type = xla::ffi::Result<xla::ffi::AnyBuffer>;
 using Variadic_Buffer_Type = xla::ffi::RemainingArgs;
 using Variadic_Result_Type = xla::ffi::RemainingRets;
 using Error_Type = xla::ffi::Error;
+template <typename T>
+using Span_Type = xla::ffi::Span<const T>;
 using FFI = xla::ffi::Ffi;
+#ifdef USE_ROCM
+// Drains stale last-error state before each handler body; see the CtxDecoding specialization
+// above. Handlers are unaffected: they still receive a plain cudaStream_t.
+using FFI_Stream_Type = detail::PlatformStreamWithStaleErrorReset<cudaStream_t>;
+#else
 using FFI_Stream_Type = xla::ffi::PlatformStream<cudaStream_t>;
+#endif
 using Dictionary = xla::ffi::Dictionary;
 
 constexpr auto FFI_Prepare = xla::ffi::ExecutionStage::kPrepare;
@@ -30,6 +100,9 @@ constexpr auto FFI_CudaGraph_Traits = {xla::ffi::Traits::kCmdBufferCompatible};
 DType convert_ffi_datatype_to_te_dtype(const xla::ffi::DataType& type);
 
 Error_Type ffi_with_cuda_error_check();
+
+// Wraps a caught std::exception as an Error_Type, prefixed with `context`.
+Error_Type ffi_internal_error(const std::string& context, const std::exception& e);
 
 // source_location is not available in C++17, so we implement it ourselves
 #if defined(__GNUC__) || defined(__clang__)

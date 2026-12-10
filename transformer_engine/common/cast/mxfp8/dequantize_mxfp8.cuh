@@ -24,8 +24,14 @@
 #include "../../util/math.h"
 #include "../../util/ptx.cuh"
 #include "../../utils.cuh"
+#include "swizzle.cuh"
 
 #ifdef __HIP_PLATFORM_AMD__
+#include "../../util/cuda_runtime.h"
+#include "../../util/ptx_arch_spec.cuh"
+#include "../../util/system.h"
+#include "../core/rocm_quantize_common.cuh"
+#include "./rocm_quantize_mxfp8_tdm.cuh"
 #include "./rocm_vectorized_2d.cuh"
 #endif
 
@@ -35,6 +41,7 @@ namespace mxfp8 {
 namespace dequantize_kernel {
 #ifdef __HIP_PLATFORM_AMD__
 #include "rocm_dequantize_mxfp8.cuh"
+#include "rocm_dequantize_mxfp8_tdm.cuh"
 #else
 constexpr size_t CHUNK_DIM_Y = 128;
 constexpr size_t CHUNK_DIM_X = 128;
@@ -52,12 +59,13 @@ constexpr size_t THREADS_PER_CHUNK_X_COLWISE = CHUNK_DIM_X;                     
 constexpr size_t ITERATIONS = CHUNK_DIM_Y / BUFFER_DIM_Y;                       //    8 = 128 / 16
 static_assert(ITERATIONS >= 1);
 
-template <typename IType, typename OType, size_t SCALE_DIM_Y, size_t SCALE_DIM_X>
+template <typename IType, typename OType, size_t SCALE_DIM_Y, size_t SCALE_DIM_X,
+          bool WITH_GEMM_SWIZZLED_SCALES>
 __global__ void __launch_bounds__(THREADS_PER_CHUNK)
     dequantize_mxfp8_kernel(const __grid_constant__ CUtensorMap tensor_map_input,
                             const __grid_constant__ CUtensorMap tensor_map_output,
                             const e8m0_t *const scales_ptr, const size_t rows, const size_t cols,
-                            const size_t scales_stride) {
+                            const size_t scales_stride, const size_t num_scale_tiles_X) {
 #if (defined __CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000)
   constexpr bool USE_ROWWISE_SCALING = SCALE_DIM_X > 1;
 
@@ -168,7 +176,18 @@ __global__ void __launch_bounds__(THREADS_PER_CHUNK)
             ? (scales_rowwise_chunk_offset_X + tid_rowwise_X / THREADS_PER_SCALE_X_ROWWISE)
             : (scales_colwise_chunk_offset_X + tid_colwise_X);
 
-    const int scale_idx = scale_offset_Y * scales_stride + scale_offset_X;
+    size_t scale_idx;
+    if constexpr (WITH_GEMM_SWIZZLED_SCALES) {
+      if constexpr (USE_ROWWISE_SCALING) {
+        scale_idx =
+            swizzle::gemm_swizzled_scale_idx(scale_offset_Y, scale_offset_X, num_scale_tiles_X);
+      } else {
+        scale_idx =
+            swizzle::gemm_swizzled_scale_idx(scale_offset_X, scale_offset_Y, num_scale_tiles_X);
+      }
+    } else {
+      scale_idx = scale_offset_Y * scales_stride + scale_offset_X;
+    }
     const e8m0_t biased_exponent = scales_ptr[scale_idx];
     const float block_scale = ptx::exp2f(biased_exponent);
 
@@ -210,10 +229,17 @@ __global__ void __launch_bounds__(THREADS_PER_CHUNK)
       ptx::cp_async_bulk_commit_group();
 
       // Wait for TMA transfer to have finished reading shared memory.
-      ptx::cp_async_bulk_wait_group_read<1>();
+      ptx::cp_async_bulk_wait_group_read<BUFFERS_NUM - 1>();
+    }
+    // The bulk async-group is owned by the issuing thread. Hand its completion
+    // off to all cooperative writers before the output ring can be reused.
+    if (next_iter < ITERATIONS && next_iter >= BUFFERS_NUM) {
+      __syncthreads();
     }
   }
-  ptx::cp_async_bulk_wait_group_read<0>();
+  if (is_master_thread) {
+    ptx::cp_async_bulk_wait_group();
+  }
   __syncthreads();
 
   parity ^= 1;
@@ -252,16 +278,22 @@ inline void dequantize(const Tensor &input, Tensor *output, cudaStream_t stream)
     NVTE_CHECK(is_fp8_dtype(input.columnwise_data.dtype), "Input must have FP8 type.");
   }
 
-  NVTE_CHECK(!input.with_gemm_swizzled_scales, "Input must have scales in compact format.");
   NVTE_CHECK(!is_fp8_dtype(output->data.dtype), "Output must be in higher precision.");
   NVTE_CHECK(output->shape() == input.shape(), "Input and output shapes need to match.");
+
+  const bool with_gemm_swizzled_scales = input.with_gemm_swizzled_scales;
+
+#ifdef __HIP_PLATFORM_AMD__
+  // This kernel only decodes the gfx1250 MX pre-swizzle layout; reject swizzled scales elsewhere.
+  NVTE_CHECK(!with_gemm_swizzled_scales || cuda::sm_arch() == 125,
+             "Dequantizing GEMM-swizzled MXFP8 scales is only supported on gfx1250.");
+#endif
 
   // TODO: Make more general
   const size_t scale_dim_X_rowwise = use_rowwise_scaling ? 32 : 1;
   const size_t scale_dim_Y_colwise = use_colwise_scaling ? 32 : 1;
 
-  const size_t rows = input.flat_first_dim();
-  const size_t cols = input.flat_last_dim();
+  const auto [rows, cols] = input.flat_2d_dims();
   const size_t chunks_Y = DIVUP(rows, CHUNK_DIM_Y);
   const size_t chunks_X = DIVUP(cols, CHUNK_DIM_X);
 
@@ -287,12 +319,33 @@ inline void dequantize(const Tensor &input, Tensor *output, cudaStream_t stream)
       use_rowwise_scaling ? reinterpret_cast<e8m0_t *>(input.scale_inv.dptr)
                           : reinterpret_cast<e8m0_t *>(input.columnwise_scale_inv.dptr);
 
+#ifdef __HIP_PLATFORM_AMD__
+  // gfx1250 pads the scale dims to multiples of 4, so take the stride from the checked shape.
+  const size_t scales_stride = use_rowwise_scaling ? input.scale_inv.shape[1]
+                                                   : input.columnwise_scale_inv.shape[1];
+#else
   const size_t scales_stride = use_rowwise_scaling ? scales_X_rowwise : scales_X_colwise;
+#endif
+
+  const size_t num_scale_tiles_X = use_rowwise_scaling ? DIVUP(cols, static_cast<size_t>(128))
+                                                       : DIVUP(rows, static_cast<size_t>(128));
 
   const SimpleTensor &input_data = use_rowwise_scaling ? input.data : input.columnwise_data;
 
   const dim3 block(THREADS_PER_CHUNK);
   const dim3 grid(chunks_X, chunks_Y);
+
+#ifdef __HIP_PLATFORM_AMD__
+  // The MX pre-swizzle producer (swizzle_scaling_factors_mx) lays scales out using the actual
+  // padded scale-tensor dimension, so read it back with the same value: rowwise uses the scale
+  // rows, colwise uses the columnwise-scale cols.
+  const size_t mx_swizzle_padded_dim =
+      use_rowwise_scaling ? input.scale_inv.shape[0] : input.columnwise_scale_inv.shape[1];
+  if (dequantize_tdm(input, input_data, output, scales_ptr, scales_stride, mx_swizzle_padded_dim,
+                     stream)) {
+    return;
+  }
+#endif
 
   TRANSFORMER_ENGINE_MX_SCALE_DIM_SWITCH(
       scale_dim_Y_colwise, SCALE_DIM_Y,
@@ -304,29 +357,35 @@ inline void dequantize(const Tensor &input, Tensor *output, cudaStream_t stream)
                   output->dtype(), OType,
 #ifdef __HIP_PLATFORM_AMD__
               TRANSFORMER_ENGINE_SWITCH_CONDITION(
+                  with_gemm_swizzled_scales, WITH_GEMM_SWIZZLED_SCALES,
+              TRANSFORMER_ENGINE_SWITCH_CONDITION(
                   !(cols % (32 * sizeof(OType))), IS_ALIGNED,
-                  dequantize_mxfp8_kernel<IType, OType, SCALE_DIM_Y, SCALE_DIM_X, IS_ALIGNED>
+                  dequantize_mxfp8_kernel<IType, OType, SCALE_DIM_Y, SCALE_DIM_X, IS_ALIGNED,
+                                          WITH_GEMM_SWIZZLED_SCALES>
                   <<<grid, block, 0, stream>>>(reinterpret_cast<const IType *>(input_data.dptr), reinterpret_cast<OType *>(output->data.dptr), scales_ptr,
-                                               rows, cols, scales_stride););  // NOLINT(*)
+                                               rows, cols, scales_stride, mx_swizzle_padded_dim);););  // NOLINT(*)
 #else // #ifdef __HIP_PLATFORM_AMD__
-                  alignas(64) CUtensorMap tensor_map_input{};
-                  alignas(64) CUtensorMap tensor_map_output{};
+                  TRANSFORMER_ENGINE_SWITCH_CONDITION(
+                      with_gemm_swizzled_scales, WITH_GEMM_SWIZZLED_SCALES,
 
-                  create_2D_tensor_map(tensor_map_input, input_data, rows, cols, SHMEM_DIM_Y,
-                                       SHMEM_DIM_X, cols, 0, typeToNumBits(input.dtype()));
-                  create_2D_tensor_map(tensor_map_output, output->data, rows, cols, SHMEM_DIM_Y,
-                                       SHMEM_DIM_X, cols, 0, typeToNumBits(output->dtype()));
+                      alignas(64) CUtensorMap tensor_map_input{};
+                      alignas(64) CUtensorMap tensor_map_output{};
 
-                  dequantize_mxfp8_kernel<IType, OType, SCALE_DIM_Y, SCALE_DIM_X>
-                  <<<grid, block, 0, stream>>>(tensor_map_input, tensor_map_output, scales_ptr,
-                                               rows, cols, scales_stride););  // NOLINT(*)
+                      create_2D_tensor_map(tensor_map_input, input_data, rows, cols, SHMEM_DIM_Y,
+                                           SHMEM_DIM_X, cols, 0, typeToNumBits(input.dtype()));
+                      create_2D_tensor_map(tensor_map_output, output->data, rows, cols, SHMEM_DIM_Y,
+                                           SHMEM_DIM_X, cols, 0, typeToNumBits(output->dtype()));
+
+                      dequantize_mxfp8_kernel<IType, OType, SCALE_DIM_Y, SCALE_DIM_X,
+                                              WITH_GEMM_SWIZZLED_SCALES>
+                      <<<grid, block, 0, stream>>>(tensor_map_input, tensor_map_output, scales_ptr,
+                                                   rows, cols, scales_stride,
+                                                   num_scale_tiles_X););  // NOLINT(*)
 #endif // #ifdef __HIP_PLATFORM_AMD__
-          );                                                                  // NOLINT(*)
-      );                                                                      // NOLINT(*)
-  );                                                                          // NOLINT(*)
-#ifdef __HIP_PLATFORM_AMD__
-  );                                                                          // NOLINT(*)
-#endif
+              );                                                          // NOLINT(*)
+          );                                                              // NOLINT(*)
+      );                                                                  // NOLINT(*)
+  );                                                                      // NOLINT(*)
   NVTE_CHECK_CUDA(cudaGetLastError());
 }
 

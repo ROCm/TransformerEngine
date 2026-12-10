@@ -1,5 +1,3 @@
-# This file was modified for portability to AMDGPU
-# Copyright (c) 2025-2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2022-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 #
 # See LICENSE for license information.
@@ -8,14 +6,12 @@
 import os
 import warnings
 from contextlib import nullcontext
-from typing import Callable, List, Optional, Tuple, Union
+from typing import Any, Callable, Dict, List, Optional, Tuple, Union
 
 import torch
-from torch.utils.cpp_extension import IS_HIP_EXTENSION
 
 from transformer_engine.pytorch.torch_version import torch_version
 from transformer_engine.pytorch.module import LayerNormMLP, LayerNorm, RMSNorm
-from transformer_engine.debug.pytorch.debug_state import TEDebugState
 from transformer_engine.pytorch.attention.multi_head_attention import MultiheadAttention
 from transformer_engine.pytorch.attention.inference import InferenceParams
 from transformer_engine.pytorch.jit import (
@@ -32,13 +28,14 @@ from transformer_engine.pytorch.utils import (
 )
 from transformer_engine.pytorch.constants import (
     AttnMaskTypes,
+    CPLoadBalancingStrategy,
     LayerTypes,
     dist_group_type,
 )
 from transformer_engine.pytorch.distributed import get_distributed_world_size
 from transformer_engine.pytorch.export import is_in_onnx_export_mode
 from transformer_engine.pytorch.module.base import TransformerEngineBaseModule
-
+import transformer_engine.pytorch.attention.dot_product_attention.utils as dpa_utils
 
 warnings.filterwarnings("module", category=DeprecationWarning, module="transformer")
 
@@ -152,11 +149,27 @@ class TransformerLayer(torch.nn.Module):
                 distinguishes them based on :attr:`self_attn_mask_type` or :attr:`enc_dec_attn_mask_type`.
                 Similar to :attr:`self_attn_mask_type`, :attr:`window_size` can be overridden by
                 :attr:`window_size` in :meth:`forward` as well.
+    bottom_right_diagonal: Optional[bool], default = `None`
+                        Align sliding window and ALiBi diagonal to the top left (`False`)
+                        or bottom right (`True`) corner of the softmax matrix in the encoder.
+                        If `None`, it will be set to `False` for `self_attn_mask_type` =
+                        {`causal`, `padding_causal`} and `True` for other mask types.
+    softcap : float, default = 0.0
+            tanh logit softcapping value applied to the attention scores as
+            ``softcap * tanh(scores / softcap)``. A value of ``0.0`` disables softcapping.
+            Applied to both self-attention and, in decoder layers, cross-attention.
+            Similar to :attr:`window_size`, ``softcap`` can be overridden by
+            :attr:`softcap` in :meth:`forward` as well.
     enc_dec_attn_mask_type : {'no_mask', 'causal', 'padding', 'padding_causal', 'arbitrary'},
                            default = "no_mask"
                            type of attention mask passed into softmax operation for decoder.
     enc_dec_window_size : Optional[Tuple[int, int]], default = None
                         sliding window size for local attention in decoder.
+    enc_dec_bottom_right_diagonal: Optional[bool], default = `None`
+                        Align sliding window and ALiBi diagonal to the top left (`False`)
+                        or bottom right (`True`) corner of the softmax matrix in the decoder.
+                        If `None`, it will be set to `False` for `enc_dec_attn_mask_type` =
+                        {`causal`, `padding_causal`} and `True` for other mask types.
     zero_centered_gamma : bool, default = False
                          if set to ``True``, gamma parameter in LayerNorm is initialized to 0 and
                          the LayerNorm formula changes to
@@ -178,13 +191,14 @@ class TransformerLayer(torch.nn.Module):
           if set to ``False``, the transformer layer will not learn any additive biases.
     activation : str, default = 'gelu'
           Type of activation used in MLP block.
-          Options are: ``'gelu'``, ``'geglu'``, ``'qgelu'``, ``'qgeglu'``, ``'relu'``, ``'reglu'``, ``'srelu'``, ``'sreglu'``,
+          Options are: ``'gelu'``, ``'geglu'``, ``'glu'``, ``'qgelu'``, ``'qgeglu'``, ``'relu'``, ``'reglu'``, ``'srelu'``, ``'sreglu'``,
           ``'silu'``, ``'swiglu'``, and ``'clamped_swiglu'``.
     activation_params : Optional[dict], default = None
                         Additional parameters for the activation function.
                         At the moment, only used for ``'clamped_swiglu'`` activation which
-                        supports ``'limit'`` and ``'alpha'`` parameters. You can set these as
-                        ``activation_params={'limit': 7.0, 'alpha': 1.702}``.
+                        supports ``'limit'``, ``'alpha'``, and ``'glu_linear_offset'`` parameters.
+                        You can set these as
+                        ``activation_params={'limit': 7.0, 'alpha': 1.702, 'glu_linear_offset': 1.0}``.
     device : Union[torch.device, str], default = "cuda"
           The device on which the parameters of the model will be allocated. It is the user's
           responsibility to ensure all parameters are moved to the GPU before running the
@@ -305,7 +319,10 @@ class TransformerLayer(torch.nn.Module):
         kv_channels: Optional[int] = None,
         self_attn_mask_type: str = "causal",
         window_size: Optional[Tuple[int, int]] = None,
+        bottom_right_diagonal: Optional[bool] = None,
+        softcap: float = 0.0,
         enc_dec_attn_mask_type: str = "no_mask",
+        enc_dec_bottom_right_diagonal: Optional[bool] = None,
         enc_dec_window_size: Optional[Tuple[int, int]] = None,
         tp_group: Optional[dist_group_type] = None,
         tp_size: int = 1,
@@ -329,8 +346,8 @@ class TransformerLayer(torch.nn.Module):
         ub_overlap_ag: bool = True,
         ub_overlap_rs: bool = True,
         ub_overlap_rs_dgrad: bool = False,
-        ub_bulk_dgrad: bool = not IS_HIP_EXTENSION,
-        ub_bulk_wgrad: bool = not IS_HIP_EXTENSION,
+        ub_bulk_dgrad: bool = True,
+        ub_bulk_wgrad: bool = True,
         bias: bool = True,
         activation: str = "gelu",
         activation_params: Optional[dict] = None,
@@ -347,8 +364,11 @@ class TransformerLayer(torch.nn.Module):
 
         self.self_attn_mask_type = self_attn_mask_type
         self.window_size = window_size
+        self.bottom_right_diagonal = bottom_right_diagonal
+        self.softcap = softcap
         self.enc_dec_attn_mask_type = enc_dec_attn_mask_type
         self.enc_dec_window_size = enc_dec_window_size
+        self.enc_dec_bottom_right_diagonal = enc_dec_bottom_right_diagonal
         params_dtype = torch.get_default_dtype() if params_dtype is None else params_dtype
         ub_bulk_wgrad = ub_tp_comm_overlap and ub_bulk_wgrad
         ub_bulk_dgrad = ub_tp_comm_overlap and ub_bulk_dgrad
@@ -363,23 +383,35 @@ class TransformerLayer(torch.nn.Module):
         self.apply_residual_connection_post_layernorm = apply_residual_connection_post_layernorm
 
         if parallel_attention_mlp:
-            assert self.layer_type == "encoder", "parallel_attention requires layer_type='encoder'"
-            assert not self.apply_residual_connection_post_layernorm, (
-                "parallel_attention and apply_residual_connection_post_layernorm "
-                "not supported simultaneously."
-            )
-            assert (
-                not self.output_layernorm
-            ), "parallel_attention and output_layernorm not supported simultaneously"
+            if self.layer_type != "encoder":
+                raise ValueError(
+                    "parallel_attention requires layer_type='encoder', "
+                    f"but got layer_type={self.layer_type!r}"
+                )
+            if self.apply_residual_connection_post_layernorm:
+                raise ValueError(
+                    "parallel_attention and apply_residual_connection_post_layernorm "
+                    "are not supported simultaneously."
+                )
+            if self.output_layernorm:
+                raise ValueError(
+                    "parallel_attention and output_layernorm are not supported simultaneously."
+                )
 
         self.parallel_attention_mlp = parallel_attention_mlp
 
-        assert layer_type in LayerTypes, f"layer_type {layer_type} not supported"
+        if layer_type not in LayerTypes:
+            raise ValueError(
+                f"layer_type {layer_type!r} is not supported. "
+                f"Supported types are: {', '.join(repr(t) for t in LayerTypes)}"
+            )
 
         if not fuse_qkv_params:
-            assert (
-                not fuse_wgrad_accumulation
-            ), "Gradient accumulation fusion requires single QKV parameter."
+            if fuse_wgrad_accumulation:
+                raise ValueError(
+                    "Gradient accumulation fusion (fuse_wgrad_accumulation=True) "
+                    "requires fuse_qkv_params=True, but fuse_qkv_params is False."
+                )
 
         if not fuse_qkv_params:
             qkv_weight_interleaved = False
@@ -401,6 +433,7 @@ class TransformerLayer(torch.nn.Module):
         self.softmax_type = softmax_type
 
         self.name = name
+        TransformerEngineBaseModule._validate_name(self)
 
         attention_args = (
             hidden_size,
@@ -449,7 +482,7 @@ class TransformerLayer(torch.nn.Module):
             qk_norm_type=qk_norm_type,
             qk_norm_eps=qk_norm_eps,
             qk_norm_before_rope=qk_norm_before_rope,
-            name=name + ".self_attention" if name is not None else None,
+            name=self.name + ".self_attention" if self.name is not None else None,
         )
 
         if layer_type == "decoder":
@@ -466,7 +499,7 @@ class TransformerLayer(torch.nn.Module):
                 qk_norm_type=qk_norm_type,
                 qk_norm_eps=qk_norm_eps,
                 qk_norm_before_rope=qk_norm_before_rope,
-                name=name + ".inter_attention" if name is not None else None,
+                name=self.name + ".inter_attention" if self.name is not None else None,
             )
 
         # LayerNorm -> activation(Linear + Bias) -> Linear
@@ -502,7 +535,7 @@ class TransformerLayer(torch.nn.Module):
             activation_params=activation_params,
             normalization=normalization,
             device=device,
-            name=name + ".layernorm_mlp" if name is not None else None,
+            name=self.name + ".layernorm_mlp" if self.name is not None else None,
         )
 
         self.hidden_dropout = hidden_dropout
@@ -533,6 +566,10 @@ class TransformerLayer(torch.nn.Module):
                 zero_centered_gamma=zero_centered_gamma,
                 device=device,
             )
+
+    def fast_setattr(self, name: str, value: Any) -> None:
+        """Fast attribute set for non-parameter fields."""
+        self.__dict__[name] = value
 
     def set_tensor_parallel_group(self, tp_group: Union[dist_group_type, None]) -> None:
         """
@@ -566,6 +603,7 @@ class TransformerLayer(torch.nn.Module):
         cp_global_ranks: List[int],
         cp_stream: torch.cuda.Stream,
         cp_comm_type: str = "p2p",
+        load_balancing_strategy=CPLoadBalancingStrategy.DUAL_CHUNK_SWAP,
     ) -> None:
         r"""
         Set the context parallel attributes for the given
@@ -595,13 +633,28 @@ class TransformerLayer(torch.nn.Module):
                       - ``"a2a+p2p"``: hierarchical CP implementation. First applying a2a to QKV
                         across each CP sub-group (e.g., via NVLink), then exchanging KV with
                         p2p between sub-groups (e.g., via IBLink).
+        load_balancing_strategy : CPLoadBalancingStrategy
+                                  token partition strategy for context-parallel attention.
+                                  ``NO_LOAD_BALANCE`` is experimental.
         """
+        # Preserve the legacy child-setter call unless an experimental strategy is requested.
+        load_balancing_kwargs = (
+            {}
+            if load_balancing_strategy is CPLoadBalancingStrategy.DUAL_CHUNK_SWAP
+            else {"load_balancing_strategy": load_balancing_strategy}
+        )
         # Deep iterate but skip self to avoid infinite recursion.
         for index, child in enumerate(self.modules()):
             if index == 0:
                 continue
             if hasattr(child, "set_context_parallel_group"):
-                child.set_context_parallel_group(cp_group, cp_global_ranks, cp_stream, cp_comm_type)
+                child.set_context_parallel_group(
+                    cp_group,
+                    cp_global_ranks,
+                    cp_stream,
+                    cp_comm_type,
+                    **load_balancing_kwargs,
+                )
 
     def forward(
         self,
@@ -609,10 +662,12 @@ class TransformerLayer(torch.nn.Module):
         attention_mask: Optional[torch.Tensor] = None,
         self_attn_mask_type: Optional[str] = None,
         window_size: Optional[Tuple[int, int]] = None,
+        bottom_right_diagonal: Optional[bool] = None,
         encoder_output: Optional[torch.Tensor] = None,
         enc_dec_attn_mask: Optional[Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]] = None,
         enc_dec_attn_mask_type: Optional[str] = None,
         enc_dec_window_size: Optional[Tuple[int, int]] = None,
+        enc_dec_bottom_right_diagonal: Optional[bool] = None,
         is_first_microbatch: Optional[bool] = None,
         checkpoint_core_attention: bool = False,
         inference_params: Optional[InferenceParams] = None,
@@ -628,6 +683,9 @@ class TransformerLayer(torch.nn.Module):
         max_seqlen_kv: Optional[int] = None,
         fast_zero_fill: bool = True,
         pad_between_seqs: Optional[bool] = None,
+        thd_attention_policies: Optional[List[Dict[str, Any]]] = None,
+        thd_attention_policy_dispatch: str = "auto",
+        softcap: Optional[float] = None,
     ) -> torch.Tensor:
         r"""
         Transformer Layer: attention block and a feedforward network (MLP)
@@ -657,6 +715,22 @@ class TransformerLayer(torch.nn.Module):
             causal masks are aligned to the bottom right corner.
         window_size: Optional[Tuple[int, int]], default = None
             Sliding window size for local attention in encoder.
+        bottom_right_diagonal: Optional[bool] = `None`
+            Align sliding window and ALiBi diagonal to the top left (`False`)
+            or bottom right (`True`) corner of the softmax matrix in the encoder.
+            If `None`, it will be set to `False` for `self_attn_mask_type` =
+            {`causal`, `padding_causal`} and `True` for other mask types.
+        softcap: Optional[float], default = None
+            tanh logit softcapping value applied to the attention scores as
+            ``softcap * tanh(scores / softcap)``. A value of ``0.0`` disables softcapping.
+            When `None`, the value passed to the constructor is used.
+        thd_attention_policies: Optional[List[Dict[str, Any]]], default = None
+            Per-sequence policies for packed THD self-attention. Passed through to
+            :class:`MultiheadAttention`; do not also pass :attr:`self_attn_mask_type`
+            or :attr:`window_size`.
+        thd_attention_policy_dispatch: {``"auto"``, ``"grouped"``}, default = ``"auto"``
+            Dispatch strategy for :attr:`thd_attention_policies`. Passed through to
+            :class:`MultiheadAttention`.
         encoder_output : Optional[torch.Tensor], default = None
             Output of the encoder block to be fed into the decoder block if using
             :attr:`layer_type` = ``"decoder"``.
@@ -673,6 +747,11 @@ class TransformerLayer(torch.nn.Module):
             Type of attention mask passed into softmax operation for decoder.
         enc_dec_window_size: Optional[Tuple[int, int]], default = None
             Sliding window size for local attention in decoder.
+        enc_dec_bottom_right_diagonal: Optional[bool] = `None`
+            Align sliding window and ALiBi diagonal to the top left (`False`)
+            or bottom right (`True`) corner of the softmax matrix in the decoder.
+            If `None`, it will be set to `False` for `enc_dec_attn_mask_type` =
+            {`causal`, `padding_causal`} and `True` for other mask types.
         is_first_microbatch : {True, False, None}, default = None
             During training using either gradient accumulation or
             pipeline parallelism a minibatch of data is further split
@@ -735,44 +814,97 @@ class TransformerLayer(torch.nn.Module):
             i.e. :attr:`qkv_format` = ``'thd'``.
         """
 
-        if self_attn_mask_type is None:
-            self_attn_mask_type = self.self_attn_mask_type
-        if window_size is None:
-            window_size = self.window_size
+        if thd_attention_policies is None:
+            if self_attn_mask_type is None:
+                self_attn_mask_type = self.self_attn_mask_type
+            if window_size is None:
+                window_size = self.window_size
+            window_size = dpa_utils.check_set_window_size(self_attn_mask_type, window_size)
+
+            if bottom_right_diagonal is None:
+                bottom_right_diagonal = self.bottom_right_diagonal
+            if self_attn_mask_type in {"causal", "padding_causal"}:
+                bottom_right_diagonal = False
+            if bottom_right_diagonal is None or self_attn_mask_type in {
+                "causal_bottom_right",
+                "padding_causal_bottom_right",
+            }:
+                bottom_right_diagonal = True
+
+        # softcap is not mask-specific, so resolve it outside the policy branch above.
+        if softcap is None:
+            softcap = self.softcap
+
         if enc_dec_attn_mask_type is None:
             enc_dec_attn_mask_type = self.enc_dec_attn_mask_type
         if enc_dec_window_size is None:
             enc_dec_window_size = self.enc_dec_window_size
+        enc_dec_window_size = dpa_utils.check_set_window_size(
+            enc_dec_attn_mask_type, enc_dec_window_size
+        )
 
-        assert (
-            self_attn_mask_type in AttnMaskTypes
-        ), f"self_attn_mask_type {self_attn_mask_type} not supported"
-        assert (
-            enc_dec_attn_mask_type in AttnMaskTypes
-        ), f"enc_dec_attn_mask_type {enc_dec_attn_mask_type} not supported"
+        if enc_dec_bottom_right_diagonal is None:
+            enc_dec_bottom_right_diagonal = self.enc_dec_bottom_right_diagonal
+        if enc_dec_attn_mask_type in {"causal", "padding_causal"}:
+            enc_dec_bottom_right_diagonal = False
+        if enc_dec_bottom_right_diagonal is None or enc_dec_attn_mask_type in {
+            "causal_bottom_right",
+            "padding_causal_bottom_right",
+        }:
+            enc_dec_bottom_right_diagonal = True
+
+        if thd_attention_policies is None and self_attn_mask_type not in AttnMaskTypes:
+            raise ValueError(
+                f"self_attn_mask_type {self_attn_mask_type!r} is not supported. "
+                f"Supported types are: {', '.join(repr(t) for t in AttnMaskTypes)}"
+            )
+        if enc_dec_attn_mask_type not in AttnMaskTypes:
+            raise ValueError(
+                f"enc_dec_attn_mask_type {enc_dec_attn_mask_type!r} is not supported. "
+                f"Supported types are: {', '.join(repr(t) for t in AttnMaskTypes)}"
+            )
 
         hidden_states = hidden_states.contiguous()
 
         if self.sequence_parallel and self.seq_length is not None:
-            assert (
-                hidden_states.shape[0] == self.seq_length // self.tp_size
-            ), "Sequence dimension must be split across TP group when using sequence parallel."
+            if hidden_states.shape[0] != self.seq_length // self.tp_size:
+                raise ValueError(
+                    "Sequence dimension must be split across TP group when using "
+                    "sequence parallel. Expected hidden_states.shape[0] to be "
+                    f"{self.seq_length // self.tp_size} "
+                    f"(seq_length={self.seq_length} // tp_size={self.tp_size}), "
+                    f"but got {hidden_states.shape[0]}."
+                )
 
         if (
-            "padding" in self_attn_mask_type or self_attn_mask_type == "arbitrary"
+            thd_attention_policies is None
+            and ("padding" in self_attn_mask_type or self_attn_mask_type == "arbitrary")
         ) and attention_mask is not None:
-            assert all(
-                attention_mask[i].dtype == torch.bool for i in range(len(attention_mask))
-            ), "Attention mask must be a boolean tensor or a list/tuple of two boolean tensors"
+            if not all(attention_mask[i].dtype == torch.bool for i in range(len(attention_mask))):
+                non_bool_dtypes = [
+                    (i, attention_mask[i].dtype)
+                    for i in range(len(attention_mask))
+                    if attention_mask[i].dtype != torch.bool
+                ]
+                raise TypeError(
+                    "Attention mask must be a boolean tensor or a list/tuple of boolean "
+                    f"tensors, but found non-bool dtypes at indices: {non_bool_dtypes}"
+                )
         if (
             "padding" in enc_dec_attn_mask_type or enc_dec_attn_mask_type == "arbitrary"
         ) and enc_dec_attn_mask is not None:
-            assert all(
+            if not all(
                 enc_dec_attn_mask[i].dtype == torch.bool for i in range(len(enc_dec_attn_mask))
-            ), "Encoder-decoder attention mask must be boolean tensor(s)"
-
-        if TEDebugState.debug_enabled:
-            TransformerEngineBaseModule._validate_name(self)
+            ):
+                non_bool_dtypes = [
+                    (i, enc_dec_attn_mask[i].dtype)
+                    for i in range(len(enc_dec_attn_mask))
+                    if enc_dec_attn_mask[i].dtype != torch.bool
+                ]
+                raise TypeError(
+                    "Encoder-decoder attention mask must be boolean tensor(s), "
+                    f"but found non-bool dtypes at indices: {non_bool_dtypes}"
+                )
 
         # For AMP
         if torch.is_autocast_enabled():
@@ -784,6 +916,10 @@ class TransformerLayer(torch.nn.Module):
             attention_mask=attention_mask,
             attn_mask_type=self_attn_mask_type,
             window_size=window_size,
+            bottom_right_diagonal=bottom_right_diagonal,
+            softcap=softcap,
+            thd_attention_policies=thd_attention_policies,
+            thd_attention_policy_dispatch=thd_attention_policy_dispatch,
             inference_params=inference_params,
             is_first_microbatch=is_first_microbatch,
             checkpoint_core_attention=checkpoint_core_attention,
@@ -819,6 +955,8 @@ class TransformerLayer(torch.nn.Module):
                 attention_mask=enc_dec_attn_mask,
                 attn_mask_type=enc_dec_attn_mask_type,
                 window_size=enc_dec_window_size,
+                bottom_right_diagonal=enc_dec_bottom_right_diagonal,
+                softcap=softcap,
                 encoder_output=encoder_output,
                 inference_params=inference_params,
                 is_first_microbatch=is_first_microbatch,

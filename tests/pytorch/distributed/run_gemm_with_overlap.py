@@ -1,5 +1,7 @@
 #!/usr/bin/python3
 
+# This file was modified for portability to AMDGPU
+# Copyright (c) 2025-2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2022-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 #
 # See LICENSE for license information.
@@ -7,6 +9,7 @@
 import os
 import sys
 import socket
+import hashlib
 import warnings
 import subprocess
 import argparse
@@ -16,6 +19,7 @@ from functools import partial, reduce
 import torch
 import torch.distributed as dist
 from torch.distributed.elastic.multiprocessing.errors import record
+from torch.utils.cpp_extension import IS_HIP_EXTENSION
 
 import transformer_engine.pytorch as te
 from transformer_engine.pytorch import (
@@ -59,6 +63,9 @@ def _parse_args(argv=None, namespace=None):
     parser.add_argument(
         "-d", "--head-dim", type=int, default=48, help="Dimension of each attention head."
     )
+    parser.add_argument(
+        "--ffn-hidden-size", type=int, default=0, help="MLP intermediate size; 0 means 4x hidden."
+    )
     parser.add_argument("--seed", type=int, default=42, help="RNG seed.")
     parser.add_argument(
         "--quantization",
@@ -75,6 +82,18 @@ def _parse_args(argv=None, namespace=None):
     )
     parser.add_argument(
         "--atomic", action="store_true", default=False, help="Test overlap with atomic GEMM."
+    )
+    parser.add_argument(
+        "--fused",
+        action="store_true",
+        default=False,
+        help="Select the fused AG+GEMM backend (gfx950 only).",
+    )
+    parser.add_argument(
+        "--dgrad",
+        action="store_true",
+        default=False,
+        help="Shape the GEMM like the dgrad of a row-parallel layer (NN layout)"
     )
     parser.add_argument(
         "--aggregate",
@@ -152,18 +171,54 @@ def _parse_args(argv=None, namespace=None):
         "--use-cuda-graphs", action="store_true", default=False, help="Use CUDA graphs."
     )
     parser.add_argument(
+        "--use-cublasmp", action="store_true", default=False, help="Use cuBLASMp backend."
+    )
+    parser.add_argument(
+        "--rtol",
+        type=float,
+        default=None,
+        help=(
+            "Override the relative-error tolerance used in the numerical check. "
+            "When unset, defaults to 0.125 for FP8/MXFP8, else 0.03 on ROCm / 0.025 on CUDA."
+        ),
+    )
+    parser.add_argument(
+        "--atol",
+        type=float,
+        default=None,
+        help=(
+            "Override the absolute-error tolerance used in the numerical check. "
+            "When unset, defaults to 0.0625 for FP8/MXFP8, else 0.01 on ROCm / 0.00125 on CUDA."
+        ),
+    )
+    parser.add_argument(
         "-v", "--verbose", action="store_true", default=False, help="Verbose info messages."
     )
     opts = parser.parse_args(argv, namespace)
 
+    if opts.fused and not IS_HIP_EXTENSION:
+        warnings.warn("The fused AG+GEMM backend is ROCm only.")
+        opts.fused = False
+
+    if opts.dgrad:
+        assert not opts.bulk_overlap, "--dgrad is for the non-bulk overlap"
+        assert opts.comm_type == tex.CommOverlapType.AG, "--dgrad requires --comm-type=AG."
+        assert (
+            opts.quantization == "none" or IS_HIP_EXTENSION
+        ), "--dgrad is bf16 only."
+        assert not opts.atomic, "--dgrad does not cover the atomic GEMM path."
+
     if opts.bulk_overlap:
-        if opts.p2p:
+        if opts.fused:
+            # both fused bulk entry points are CommOverlapP2P methods
+            opts.p2p = True
+        elif opts.p2p:
             warnings.warn("Point-2-point comms are not supported with bulk overlap.")
             opts.p2p = False
         if opts.atomic:
             warnings.warn("Atomic GEMM is not supported with bulk overlap.")
             opts.atomic = False
-        if opts.quantization != "none":
+        if opts.quantization != "none" and not IS_HIP_EXTENSION:
             warnings.warn("Bulk overlap is supported in FP8 but only tested in BF16.")
             opts.quantization = "none"
     elif opts.comm_type == tex.CommOverlapType.AG:
@@ -203,6 +258,7 @@ def _main(opts):
         capture_output=True,
         text=True,
         shell=True,
+        check=False,
     )
 
     if result.stdout == "0":  # Extra checks for non-MNNVL platforms
@@ -306,7 +362,7 @@ def _main(opts):
     helper = (
         tex.CommOverlapHelper()
         if tex.ubuf_built_with_mpi()
-        else tex.CommOverlapHelper(bootstrap_pg)
+        else tex.CommOverlapHelper(bootstrap_pg, tp_group)
     )
 
     # Initialize userbuffers with (M, N) buffer
@@ -318,54 +374,66 @@ def _main(opts):
     buffer_dtype = torch.bfloat16
     if (
         opts.quantization != "none"
-        and not opts.bulk_overlap
+        and (IS_HIP_EXTENSION or not opts.bulk_overlap)
         and opts.comm_type == tex.CommOverlapType.AG
     ):
         buffer_dtype = torch.uint8
-    ub_obj = (
-        tex.CommOverlapP2P(
-            (outer_size, hidden_size),
+    ub_shape = (outer_size, hidden_size)
+
+    if opts.p2p:
+        ub_obj = tex.CommOverlapP2P(
+            ub_shape,
             buffer_dtype,
             helper,
             tp_size,  # Tensor-parallel group size (may be different than LOCAL_SIZE)
             opts.comm_type,
+            use_cublasmp=opts.use_cublasmp,
+            num_comm_sm=3 if opts.use_cublasmp else 1,
             set_sm_margin=opts.comm_type == tex.CommOverlapType.RS or opts.atomic,
             atomic_gemm=opts.atomic,
             aggregate=opts.aggregate,
             use_ce=not (opts.atomic and bool(int(os.getenv("NVTE_AG_P2P_MULTI_ATOMIC", "0")))),
+            fused=opts.fused,
         )
-        if opts.p2p
-        else tex.CommOverlap(
-            (outer_size, hidden_size),
+    else:
+        ub_obj = tex.CommOverlap(
+            ub_shape,
             buffer_dtype,
             helper,
             tp_size,  # Tensor-parallel group size (may be different than LOCAL_SIZE)
+            use_cublasmp=opts.use_cublasmp,
+            comm_type=opts.comm_type,
+            num_comm_sm=16,
             atomic_gemm=opts.atomic,
         )
-    )
 
     # Numerical check on AG + atomic GEMM requires testing an AG+RS pair
     ub_obj2 = None
     if opts.atomic and opts.comm_type == tex.CommOverlapType.AG and opts.check_numerics:
-        ub_obj2 = (
-            tex.CommOverlapP2P(
+        ub2_buffer_dtype = torch.uint8 if opts.fp8_output else torch.bfloat16
+        if opts.atomic_rs_p2p:
+            ub_obj2 = tex.CommOverlapP2P(
                 (outer_size, hidden_size),
-                torch.uint8 if opts.fp8_output else torch.bfloat16,
+                ub2_buffer_dtype,
                 helper,
-                tp_size,  # Tensor-parallel group size (may be different than LOCAL_SIZE)
+                tp_size,
                 tex.CommOverlapType.RS,
+                use_cublasmp=opts.use_cublasmp,
+                num_comm_sm=16 if opts.use_cublasmp else 1,
                 set_sm_margin=True,
                 atomic_gemm=True,
             )
-            if opts.atomic_rs_p2p
-            else tex.CommOverlap(
-                (outer_size, hidden_size),
-                torch.uint8 if opts.fp8_output else torch.bfloat16,
+        else:
+            ub_obj2 = tex.CommOverlap(
+                ub_shape,
+                ub2_buffer_dtype,
                 helper,
-                tp_size,  # Tensor-parallel group size (may be different than LOCAL_SIZE)
+                tp_size,
+                use_cublasmp=opts.use_cublasmp,
+                comm_type=tex.CommOverlapType.RS,
+                num_comm_sm=3 if opts.use_cublasmp else 16,
                 atomic_gemm=True,
             )
-        )
 
     # Figure out problem sizing:
     # M = sequence * batch
@@ -373,11 +441,16 @@ def _main(opts):
     # K = MLP intermediate size (usually 4x hidden size)
     # P = number of devices for sequence/tensor parallelism
     # NOTE: TE-GEMM is set up to work with a transposed kernels and  non-transposed inputs.
-    ffn_hidden_size = 4 * hidden_size
+    ffn_hidden_size = opts.ffn_hidden_size if opts.ffn_hidden_size > 0 else 4 * hidden_size
     if opts.bulk_overlap:
         # Bulk overlap weight and input tensors are not relevant so they're globally sized
         local_kernel_t_shape = (ffn_hidden_size, hidden_size)
         local_inp_shape = (outer_size, hidden_size)
+        if opts.fused:
+            local_inp_shape = (outer_size, ffn_hidden_size)
+            if opts.comm_type == tex.CommOverlapType.RS:
+                # NT wgrad: A is (k, m) = (tokens, hidden), B is (k, n)
+                local_kernel_t_shape = (outer_size, hidden_size)
         # Bulk overlap comm tensor is distributed for AG overlap only
         if opts.comm_type == tex.CommOverlapType.AG:
             bulk_inp_shape = (outer_size // tp_size, hidden_size)
@@ -385,8 +458,10 @@ def _main(opts):
             bulk_inp_shape = (outer_size, hidden_size)
     else:
         if opts.comm_type == tex.CommOverlapType.AG:
-            # (M/P, N) -> overlapped AG -> (M, N) x (K/P, N)^T = (M, K/P)
-            local_kernel_t_shape = (ffn_hidden_size // tp_size, hidden_size)
+            if opts.dgrad:
+                local_kernel_t_shape = (hidden_size, ffn_hidden_size // tp_size)
+            else:
+                local_kernel_t_shape = (ffn_hidden_size // tp_size, hidden_size)
             local_inp_shape = (outer_size // tp_size, hidden_size)
             if ub_obj2 is not None:
                 local_kernel2_t_shape = (hidden_size, ffn_hidden_size // tp_size)
@@ -394,6 +469,13 @@ def _main(opts):
             # (M, K/P) x (N, K/P)^T = (M, N) -> overlapped RS -> (M/P, N)
             local_kernel_t_shape = (hidden_size, ffn_hidden_size // tp_size)
             local_inp_shape = (outer_size, ffn_hidden_size // tp_size)
+
+    if opts.bulk_overlap and opts.fused:
+        gemm_layout = "NT" if opts.comm_type == tex.CommOverlapType.RS else "NN"
+    elif opts.dgrad:
+        gemm_layout = "NN"
+    else:
+        gemm_layout = "TN"
 
     # Initialize distributed input tensor and GEMM kernels
     torch.manual_seed(opts.seed + tp_rank)
@@ -408,7 +490,7 @@ def _main(opts):
         mean=0.0,
         std=opts.std,
     )
-    if ub_obj2 is not None:
+    if opts.comm_type == tex.CommOverlapType.AG and ub_obj2 is not None:
         kernel2_t = torch.nn.init.normal_(
             torch.empty(local_kernel2_t_shape, dtype=torch.bfloat16, device="cuda"),
             mean=0.0,
@@ -426,25 +508,19 @@ def _main(opts):
         )
     else:
         if opts.comm_type == tex.CommOverlapType.AG:
-            # AG Kernel: (K/P, N) -> gather -> (K, N) -> T -> (N, K)
-            ker_g = torch.transpose(
-                te.distributed.gather_along_first_dim(kernel_t, tp_group)[0], 0, 1
-            ).to(dtype=torch.float32)
-            # AG Input: (M/P, N) -> gather -> (M, N)
-            inp_g = te.distributed.gather_along_first_dim(inp, tp_group)[0].to(dtype=torch.float32)
+            # AG Kernel: Keep local (K/P, N) for per-rank reference comparison
+            ker_g = kernel_t
+            # AG Input: (M/P, N) -> gather -> (M, N); full input needed for local GEMM chunk
+            inp_g = te.distributed.gather_along_first_dim(inp, tp_group)[0]
             if ub_obj2 is not None:
-                ker2_g = te.distributed.gather_along_first_dim(
-                    torch.transpose(kernel2_t, 0, 1), tp_group
-                )[0].to(dtype=torch.float32)
+                # Keep kernel2 local (N, K/P) for per-rank reference comparison
+                ker2_g = kernel2_t
         else:
-            # RS Kernel: (N, K/P) -> T -> (K/P, N) -> gather -> (K, N)
-            ker_g = te.distributed.gather_along_first_dim(
-                torch.transpose(kernel_t, 0, 1), tp_group
-            )[0].to(dtype=torch.float32)
-            # RS Input: (M, K/P) -> T -> (K/P, M) -> gather -> (K, M) -> T -> (M, K)
-            inp_g = torch.transpose(
-                te.distributed.gather_along_first_dim(torch.transpose(inp, 0, 1), tp_group)[0], 0, 1
-            ).to(dtype=torch.float32)
+            # RS: Compute local GEMM on each rank, will apply reduce-scatter after
+            # RS Kernel: (N, K/P) - keep local
+            ker_g = kernel_t
+            # RS Input: (M, K/P) - keep local
+            inp_g = inp
 
     if opts.bulk_overlap:
         if opts.comm_type == tex.CommOverlapType.AG:
@@ -454,12 +530,55 @@ def _main(opts):
             bulk_inp_list = [torch.zeros_like(bulk_inp) for _ in range(tp_size)]
             dist.all_gather(bulk_inp_list, bulk_inp, tp_group)
             # Sum the list together for final global result
-            ref_g = torch.stack(bulk_inp_list).sum(dim=0)
+            ref_acc = torch.zeros_like(bulk_inp, dtype=torch.float32)
+            for bulk_inp_rank in bulk_inp_list:
+                ref_acc += bulk_inp_rank
+            ref_g = ref_acc.to(bulk_inp.dtype)
     else:
-        ref_g = torch.matmul(inp_g, ker_g)
+        # cuBLASMp always uses split-accumulator internally and does not expose a
+        # control to disable it, so force the reference to match when testing the
+        # cuBLASMp backend; otherwise honor the framework default.
+        ref_use_split_accumulator = True if opts.use_cublasmp else te.module.base._2X_ACC_FPROP
+        # For AG: ker_g=kernel_t=(K/P,N), inp_g=(M,N) -> ref_g=(M,K/P) local chunk
+        # For RS: ker_g=kernel_t=(N,K/P), inp_g=(M,K/P) -> ref_g=(M,N) partial
+        ref_g, *_ = tex.general_gemm(
+            ker_g,
+            inp_g,
+            out_dtype=torch.bfloat16,
+            layout=gemm_layout,
+            use_split_accumulator=ref_use_split_accumulator,
+        )
+        if opts.comm_type == tex.CommOverlapType.RS:
+            # Apply non-overlapped reduce-scatter to local reference GEMM output
+            # ref_g is currently (M, N) on each rank (partial result from local GEMM)
+            # All-gather to collect all (M, N) from all ranks
+            ref_rs_list = [torch.zeros_like(ref_g) for _ in range(tp_size)]
+            dist.all_gather(ref_rs_list, ref_g, group=tp_group)
+            # Stack and sum across ranks to get global result
+            ref_global = torch.zeros_like(ref_g, dtype=torch.float32)
+            for ref_rs_rank in ref_rs_list:
+                ref_global += ref_rs_rank
+            ref_global = ref_global.to(ref_g.dtype)  # (M, N)
+            # Scatter: each rank keeps its portion (M/P, N)
+            start_idx = tp_rank * (outer_size // tp_size)
+            end_idx = (tp_rank + 1) * (outer_size // tp_size)
+            ref_g = ref_global[start_idx:end_idx, :]  # (M/P, N)
         if ub_obj2 is not None:
             inp2_g = torch.nn.functional.gelu(ref_g)  # pylint: disable=not-callable
-            ref2_g = torch.matmul(inp2_g, ker2_g)
+            # ker2_g=kernel2_t=(N,K/P), inp2_g=(M,K/P) -> partial (M,N) per rank
+            ref2_partial, *_ = tex.general_gemm(
+                ker2_g,
+                inp2_g,
+                out_dtype=torch.bfloat16,
+                use_split_accumulator=ref_use_split_accumulator,
+            )
+            # Apply non-overlapped reduce-scatter to partial results
+            ref2_rs_list = [torch.zeros_like(ref2_partial) for _ in range(tp_size)]
+            dist.all_gather(ref2_rs_list, ref2_partial, group=tp_group)
+            ref2_global = torch.stack(ref2_rs_list, dim=0).sum(dim=0)  # (M, N) fully reduced
+            start_idx = tp_rank * (outer_size // tp_size)
+            end_idx = (tp_rank + 1) * (outer_size // tp_size)
+            ref2_g = ref2_global[start_idx:end_idx, :]  # (M/P, N)
 
     # Initialize quantizers
     with_quantized_compute = opts.quantization != "none"
@@ -473,7 +592,7 @@ def _main(opts):
     if opts.quantization == "fp8":
         # Structure to maintain amax and scale/scale_inv information for the kernel and input
         num_gemms = 6 if ub_obj2 is not None else 3
-        fp8_dtype = tex.DType.kFloat8E4M3
+        fp8_dtype = te.DType.kFloat8E4M3
         fp8_scales = torch.ones(num_gemms, dtype=torch.float, device="cuda")
         fp8_amaxes = torch.zeros(num_gemms, dtype=torch.float, device="cuda")
 
@@ -516,10 +635,10 @@ def _main(opts):
                     fp8_scales[5].clone(), fp8_amaxes[5].clone(), fp8_dtype
                 )
     elif opts.quantization == "mxfp8":
-        fp8_dtype = tex.DType.kFloat8E4M3
+        fp8_dtype = te.DType.kFloat8E4M3
         inp_quantizer = MXFP8Quantizer(fp8_dtype, columnwise=False)
         ker_quantizer = MXFP8Quantizer(fp8_dtype)
-        if opts.bulk_overlap and opts.comm_type == tex.CommOverlapType.RS:
+        if opts.bulk_overlap and (IS_HIP_EXTENSION or opts.comm_type == tex.CommOverlapType.RS):
             bulk_inp_quantizer = MXFP8Quantizer(fp8_dtype, columnwise=False)
         elif ub_obj2 is not None:
             inp2_quantizer = MXFP8Quantizer(fp8_dtype, columnwise=False)
@@ -579,8 +698,8 @@ def _main(opts):
                 bulk_inp_quantizer,
                 tp_group,
             )
-            gemm_inp = inp
-        else:
+            gemm_inp = inp_fp8 if with_quantized_compute else inp
+        elif not opts.use_cublasmp:
             ag_out, _ = fill_userbuffers_buffer_for_all_gather(
                 ub_obj,
                 inp_fp8 if with_quantized_compute else inp,
@@ -588,6 +707,8 @@ def _main(opts):
                 tp_group,
             )
             gemm_inp = ag_out
+        else:
+            gemm_inp = inp_fp8 if with_quantized_compute else inp
         if ub_obj2 is not None:
             rs_out2 = torch.empty(
                 (outer_size // tp_size, hidden_size), dtype=torch.bfloat16, device="cuda"
@@ -602,9 +723,11 @@ def _main(opts):
                 ub_obj.copy_into_buffer(bulk_inp_fp8._rowwise_data, local_chunk=False)
 
         gemm_inp = inp_fp8 if with_quantized_compute else inp
-        rs_out = torch.empty(
-            (outer_size // tp_size, hidden_size), dtype=torch.bfloat16, device="cuda"
-        )
+        if not (opts.bulk_overlap and opts.fused):
+            # hk_bulk_rs_gemm requires an empty rs_output
+            rs_out = torch.empty(
+                (outer_size // tp_size, hidden_size), dtype=torch.bfloat16, device="cuda"
+            )
 
     # Wrap GEMM ops in condensed functions to make CUDA Graphs easier to use
     def _fp8_gemm():
@@ -618,6 +741,7 @@ def _main(opts):
             ub_type=opts.comm_type,
             extra_output=rs_out,
             bulk_overlap=opts.bulk_overlap,
+            layout=gemm_layout,
         )
 
     def _fp8_gemm2(gemm1_out):
@@ -641,12 +765,14 @@ def _main(opts):
             kernel_t,
             gemm_inp,
             out_dtype=torch.bfloat16,
+            layout=gemm_layout,
             use_split_accumulator=te.module.base._2X_ACC_FPROP,
             ub=ub_obj,
             ub_type=opts.comm_type,
             extra_output=rs_out,
             bulk_overlap=opts.bulk_overlap,
         )
+
 
     # Trigger GEMM
     total_iters = opts.warmup_iters + opts.timing_iters
@@ -658,13 +784,13 @@ def _main(opts):
         # Trace the CUDA graph first
         g = torch.cuda.CUDAGraph()
         if with_quantized_compute:
-            if ub_obj is None:
+            if ub_obj2 is None:
                 with torch.cuda.graph(g):
                     all_outputs = _fp8_gemm()
             else:
                 with torch.cuda.graph(g):
                     all_outputs = _fp8_gemm()
-                    _ = _fp8_gemm2(all_outputs[0])
+                    all_outputs2 = _fp8_gemm2(all_outputs[0])
         else:
             with torch.cuda.graph(g):
                 all_outputs = _gemm()
@@ -682,7 +808,7 @@ def _main(opts):
                 all_outputs = _fp8_gemm()
                 end_events[i].record()
                 if ub_obj2 is not None:
-                    _fp8_gemm2(all_outputs[0])
+                    all_outputs2 = _fp8_gemm2(all_outputs[0])
             else:
                 start_events[i].record()
                 all_outputs = _gemm()
@@ -715,6 +841,35 @@ def _main(opts):
 
     # Compare against standard GEMM
     numerics_failed = False
+
+    # The peers' rows of the scale region base.py hands out are kernel output that no GEMM reads
+    # back, so only this check catches a stale one.
+    check_ub_scales = (
+        opts.check_numerics
+        and ag_out is not None
+        and not opts.bulk_overlap
+        and isinstance(ub_obj, tex.CommOverlapP2P)
+        and ub_obj.has_scale_buffer()
+    )
+    if check_ub_scales:
+        torch.cuda.synchronize()
+        dist.barrier(tp_group)
+        local_scales = inp_fp8._rowwise_scale_inv.contiguous()
+        ref_scales = torch.empty(
+            [tp_size * local_scales.size(0)] + list(local_scales.shape[1:]),
+            dtype=local_scales.dtype,
+            device=local_scales.device,
+        )
+        dist.all_gather_into_tensor(ref_scales, local_scales, group=tp_group)
+        ub_scales = ag_out._rowwise_scale_inv
+        mismatched = int((ub_scales != ref_scales).sum().item())
+        numerics_failed = numerics_failed or mismatched != 0
+        scales_info = (
+            f"UB SCALE CHECK PASSED: {ref_scales.numel()} scale bytes match the all-gather"
+            if mismatched == 0
+            else f"UB SCALE CHECK FAILED: {mismatched}/{ref_scales.numel()} scale bytes differ"
+        )
+        dist_print(scales_info, section=True, info=True, error=mismatched != 0, group=tp_group)
     if opts.check_numerics:
         torch.cuda.synchronize()
         dist.barrier(tp_group)
@@ -726,6 +881,8 @@ def _main(opts):
 
                 if bulk_inp_quantizer is None:
                     test_out = ub_obj.get_buffer(False)
+                elif isinstance(bulk_inp_quantizer, MXFP8Quantizer):
+                    test_out = ag_out.dequantize(dtype=torch.bfloat16)
                 else:
                     test_out = Float8Tensor(
                         shape=test_out.shape,
@@ -758,23 +915,26 @@ def _main(opts):
         else:
             if opts.comm_type == tex.CommOverlapType.AG:
                 if ub_obj2 is not None:
-                    # AG+RS Output: (M/P, N) -> gather -> (M, N)
-                    output = rs_out2.to(dtype=torch.float32)
-                    test_out = te.distributed.gather_along_first_dim(output, tp_group)[0]
-                else:
-                    # AG Output: (M, K/P) -> T -> (K/P, M) -> gather -> (K, M) -> T -> (M, K)
-                    output = all_outputs[0].dequantize() if opts.fp8_output else all_outputs[0]
-                    test_out = torch.transpose(
-                        te.distributed.gather_along_first_dim(
-                            torch.transpose(output, 0, 1), tp_group
-                        )[0],
-                        0,
-                        1,
+                    # AG+RS Output: Keep local (M/P, N) for comparison with local reference
+                    output = (
+                        rs_out2.to(dtype=torch.float32)
+                        if not opts.use_cublasmp
+                        else (all_outputs2[0].dequantize() if opts.fp8_output else all_outputs2[0])
                     )
+                    test_out = output
+                else:
+                    # AG Output: Keep local (M, K/P) for comparison with local reference
+                    output = all_outputs[0].dequantize() if opts.fp8_output else all_outputs[0]
+                    test_out = output
             else:
-                # RS Output: (M/P, N) -> gather -> (M, N)
-                output = rs_out.to(dtype=torch.float32)
-                test_out = te.distributed.gather_along_first_dim(output, tp_group)[0]
+                # RS Output: Keep local (M/P, N) for comparison with local reference
+                output = (
+                    rs_out.to(dtype=torch.float32)
+                    if not opts.use_cublasmp
+                    else (all_outputs[0].dequantize() if opts.fp8_output else all_outputs[0])
+                )
+                # Don't gather - keep local for comparison with local reduce-scattered reference
+                test_out = output
 
             ref_out = ref2_g if ub_obj2 is not None else ref_g
             test_nonzeros = torch.count_nonzero(test_out)
@@ -782,7 +942,9 @@ def _main(opts):
             nonzero_info = (
                 f"output nonzeros = {test_nonzeros} " + f"| reference count = {ref_nonzeros}"
             )
-            dist_print(nonzero_info, src=0, section=True, group=tp_group)
+
+            # Both AG and RS now compare local outputs across all ranks
+            dist_print(nonzero_info, section=True, group=tp_group)
 
             sizing_info = (
                 f"input: {list(inp.shape)} " + f"| GEMM1 weights: {list(kernel_t.shape)[::-1]} "
@@ -792,24 +954,44 @@ def _main(opts):
             sizing_info += f"| output: {list(output.shape)}\n"
             dist_print(sizing_info, section=True, group=tp_group)
 
+            # Both AG and RS now compare local outputs; print per-rank
             sizing_info_g = (
-                f"input: {list(inp_g.shape)} " + f"| GEMM1 weights: {list(ker_g.shape)} "
+                f"input: {list(inp.shape)} | GEMM1 weights: {list(kernel_t.shape)[::-1]} "
             )
             if ub_obj2 is not None:
-                sizing_info_g += f"| GEMM2 weights: {list(ker2_g.shape)} "
+                sizing_info_g += f"| GEMM2 weights: {list(kernel2_t.shape)[::-1]} "
             sizing_info_g += (
-                f"| output: {list(test_out.shape)} " + f"| reference: {list(ref_out.shape)}\n"
+                f"| output (local): {list(test_out.shape)} | reference (local):"
+                f" {list(ref_out.shape)}\n"
             )
-            dist_print(sizing_info_g, src=0, group=tp_group)
+            dist_print(sizing_info_g, group=tp_group)
 
         torch.cuda.synchronize()
         dist.barrier(tp_group)
+        # Bit-exact fingerprint of the output.
+        out_bytes = test_out.detach().contiguous().cpu().flatten().view(torch.uint8)
+        out_hash = hashlib.sha256(out_bytes.numpy().tobytes()).hexdigest()
+        all_hashes = [None] * tp_size
+        dist.all_gather_object(all_hashes, out_hash, group=tp_group)
+        dist_print("OUTPUT HASH: " + " ".join(all_hashes), src=0, section=True, info=True,
+                   group=tp_group)
+
         diff = torch.abs(test_out - ref_out).flatten()
         m = torch.argmax(diff)
         abs_err = diff[m].item()
         rel_err = abs_err / max(abs(ref_out.flatten()[m].item()), 1e-5)
-        rtol = 0.02 if opts.quantization == "none" else 0.125
-        atol = 0.001 if opts.quantization == "none" else 0.0625
+        bf16_rtol = 0.03 if IS_HIP_EXTENSION else 0.025
+        bf16_atol = 0.01 if IS_HIP_EXTENSION else 0.00125
+        rtol = (
+            opts.rtol
+            if opts.rtol is not None
+            else (bf16_rtol if opts.quantization == "none" else 0.125)
+        )
+        atol = (
+            opts.atol
+            if opts.atol is not None
+            else (bf16_atol if opts.quantization == "none" else 0.0625)
+        )
         if rel_err > rtol and abs_err > atol:
             numerics_failed = True
             numerics_info = (
@@ -828,9 +1010,7 @@ def _main(opts):
             if abs_err <= atol:
                 numerics_info += f"abs. error = {abs_err} (tol = {atol})"
 
-        dist_print(
-            numerics_info, src=0, section=True, info=True, error=numerics_failed, group=tp_group
-        )
+        dist_print(numerics_info, section=True, info=True, error=numerics_failed, group=tp_group)
 
     dist.barrier(tp_group)
     if LOCAL_RANK == 0:

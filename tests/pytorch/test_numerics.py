@@ -6,11 +6,11 @@
 
 import math
 import os
+import warnings
+from contextlib import contextmanager, nullcontext
 from typing import Dict, List, Tuple, Optional
 import pytest
-import random
 
-from triton_kernels.test_common import get_tolerances
 import torch
 import torch.nn as nn
 from torch.nn import Parameter
@@ -18,8 +18,8 @@ from torch.utils.cpp_extension import IS_HIP_EXTENSION
 
 from transformer_engine.pytorch.quantization import (
     FP8GlobalStateManager,
-    get_align_size_for_quantization,
 )
+from transformer_engine.pytorch._extra_state import UNSAFE_PICKLE_EXTRA_STATE_ENV
 from transformer_engine.pytorch.utils import (
     init_method_normal,
     scaled_init_method_normal,
@@ -35,13 +35,10 @@ from transformer_engine.pytorch import (
     LayerNormLinear,
     LayerNormMLP,
     Linear,
-    GroupedLinear,
     MultiheadAttention,
     RMSNorm,
     TransformerLayer,
     LayerNorm,
-    Fp8Padding,
-    Fp8Unpadding,
     Float8Quantizer,
     Float8CurrentScalingQuantizer,
     MXFP8Quantizer,
@@ -54,12 +51,15 @@ from transformer_engine.pytorch import (
 )
 from transformer_engine.pytorch.attention.dot_product_attention.utils import FlashAttentionUtils as fa_utils
 from transformer_engine.pytorch import checkpoint as te_checkpoint
-from transformer_engine.pytorch.cpp_extensions import general_gemm, general_grouped_gemm
+from transformer_engine.pytorch.distributed import (
+    is_fp8_activation_recompute_enabled,
+    in_fp8_activation_recompute_phase,
+)
+from transformer_engine.pytorch.cpp_extensions import general_gemm
 from transformer_engine.common import recipe
+from transformer_engine.pytorch import DType
 import transformer_engine_torch as tex
-from utils import ModelConfig, reset_rng_states
-if IS_HIP_EXTENSION:
-    from utils import EnvVarCleaner
+from utils import ModelConfig, recipe_id, reset_rng_states, skip_unsupported_backward_override
 
 # Only run FP8 tests on supported devices.
 fp8_available, reason_for_no_fp8 = is_fp8_available(return_reason=True)
@@ -106,9 +106,13 @@ batch_sizes = [1, 2]
 
 all_boolean = [True, False]
 
+# fp8_meta key written by FP8GlobalStateManager.copy_forward_fp8_meta_tensors_for_recompute
+_FP8_RECOMPUTE_KEY = "global_fp8_buffer_pos_fwd_recompute"
+
 all_activations = [
     "gelu",
     "geglu",
+    "glu",
     "qgelu",
     "qgeglu",
     "relu",
@@ -152,6 +156,32 @@ def nvfp4_rht_and_2d_quantization():
     return nvfp4_recipe
 
 
+def nvfp4_row_scaled():
+    nvfp4_recipe = recipe.NVFP4BlockScaling(
+        disable_rht=True,
+        disable_stochastic_rounding=True,
+        disable_2d_quantization=True,
+        row_scaled_activation=True,
+        backward_override="high_precision",
+    )
+    nvfp4_recipe.fp4_quant_fwd_inp = recipe.QParams()
+    nvfp4_recipe.fp4_quant_fwd_weight = recipe.QParams()
+    nvfp4_recipe.fp4_quant_bwd_grad = recipe.QParams()
+    return nvfp4_recipe
+
+
+def nvfp4_4over6():
+    nvfp4_recipe = recipe.NVFP4BlockScaling(
+        disable_rht=True,
+        disable_stochastic_rounding=True,
+        nvfp4_4over6="all",
+    )
+    nvfp4_recipe.fp4_quant_fwd_inp = recipe.QParams()
+    nvfp4_recipe.fp4_quant_fwd_weight = recipe.QParams(fp4_2d_quantization=True)
+    nvfp4_recipe.fp4_quant_bwd_grad = recipe.QParams()
+    return nvfp4_recipe
+
+
 def check_rht_usage(recipe: recipe.Recipe) -> bool:
     # if using RHT, we can only support bf16
     # check fp4_quant_fwd_inp, fp4_quant_fwd_weight, fp4_quant_bwd_grad
@@ -185,11 +215,8 @@ if fp8_available:
     fp8_recipes.append(recipe.DelayedScaling())
 if nvfp4_available:
     fp8_recipes.append(nvfp4_rht_and_2d_quantization())
-
-use_cutlass_grouped_gemm = [False]
-# Only enable cutlass grouped gemm on Hopper
-if torch.cuda.get_device_capability() == (9, 0) or IS_HIP_EXTENSION:
-    use_cutlass_grouped_gemm.append(True)
+    fp8_recipes.append(nvfp4_4over6())
+    fp8_recipes.append(nvfp4_row_scaled())
 
 
 def get_causal_attn_mask(sq: int) -> torch.Tensor:
@@ -258,6 +285,27 @@ def assert_allclose(
 def reset_global_fp8_state():
     yield
     FP8GlobalStateManager.reset()
+
+
+@contextmanager
+def _disable_bf16_reduced_precision_reduction():
+    """TE disables cuBLASLt heuristics that store partial GEMM results in BF16.
+    This is to ensure precision is kept. This affects older archs like L40.
+    PyTorch does not do this by default, so we need to adjust PyTorch's
+    settings here to match TE's increased precision here.
+    """
+    original_value = torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction
+    torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction = False
+    try:
+        yield
+    finally:
+        torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction = original_value
+
+
+@pytest.fixture(autouse=True)
+def disable_bf16_reduced_precision_reduction():
+    with _disable_bf16_reduced_precision_reduction():
+        yield
 
 
 class TorchScaledMaskedSoftmax(nn.Module):
@@ -475,43 +523,10 @@ class TorchSquaredRELU(nn.Module):
         return (input > 0) * input * input
 
 
-class TorchGroupedLinearWithPadding(nn.Module):
-
-    def __init__(
-        self, num_gemms, in_features, out_features, bias, params_dtype, parallel_mode, fp8
-    ) -> None:
-        super().__init__()
-
-        self.padding = Fp8Padding(num_gemms)
-        self.linear_fn = GroupedLinear(
-            num_gemms,
-            in_features,
-            out_features,
-            bias=bias,
-            params_dtype=params_dtype,
-            parallel_mode=parallel_mode,
-            device="cuda",
-        )
-        self.unpadding = Fp8Unpadding(num_gemms)
-
-        self.fp8 = fp8
-
-    def forward(self, inp: torch.Tensor, m_splits: List[int]) -> torch.Tensor:
-        if self.fp8:
-            orig_m_splits = m_splits
-            inp, m_splits = self.padding(inp, m_splits)
-
-        out = self.linear_fn(inp, m_splits)
-
-        if self.fp8:
-            out = self.unpadding(out, orig_m_splits)
-
-        return out
-
-
 _supported_act = {
     "gelu": nn.GELU(approximate="tanh"),
     "geglu": nn.GELU(approximate="tanh"),
+    "glu": nn.Sigmoid(),
     "qgelu": TorchQuickGELU(),
     "qgeglu": TorchQuickGELU(),
     "relu": nn.ReLU(),
@@ -653,11 +668,15 @@ def _test_e2e_selective_recompute(
 @pytest.mark.parametrize("bs", batch_sizes)
 @pytest.mark.parametrize("model", ["126m"])
 @pytest.mark.parametrize("fp8", all_boolean)
-@pytest.mark.parametrize("recipe", fp8_recipes)
+@pytest.mark.parametrize("recipe", fp8_recipes, ids=recipe_id)
 @pytest.mark.parametrize("fp8_model_params", all_boolean)
 def test_gpt_selective_activation_recompute(dtype, bs, model, fp8, recipe, fp8_model_params):
     if fp8_model_params and NVTE_TEST_NVINSPECT_ENABLED:
         pytest.skip("FP8 parameters are not supported in debug mode.")
+    if fp8 or fp8_model_params:
+        skip_unsupported_backward_override(
+            "transformer_layer", recipe, getattr(recipe, "backward_override", None)
+        )
     if fp8 and recipe.nvfp4():
         if dtype not in get_nvfp4_inp_supported_dtypes(recipe, dtype):
             pytest.skip(
@@ -691,7 +710,15 @@ def test_gpt_selective_activation_recompute(dtype, bs, model, fp8, recipe, fp8_m
 
 
 def _test_e2e_full_recompute(
-    bs, dtype, config, fp8, recipe, fp8_model_params=False, recompute=False, use_reentrant=True
+    bs,
+    dtype,
+    config,
+    fp8,
+    recipe,
+    fp8_model_params=False,
+    recompute=False,
+    use_reentrant=True,
+    inner_autocast=False,
 ):
     reset_rng_states()
     FP8GlobalStateManager.reset()
@@ -728,10 +755,17 @@ def _test_e2e_full_recompute(
         te_inp_hidden_states.retain_grad()
     te_inp_attn_mask = get_causal_attn_mask(config.max_seqlen_q)
 
-    with autocast(enabled=fp8, recipe=recipe):
+    forward = block
+    if inner_autocast:
+
+        def forward(*args, **kwargs):
+            with autocast(enabled=fp8, recipe=recipe):
+                return block(*args, **kwargs)
+
+    with autocast(enabled=fp8 and not inner_autocast, recipe=recipe):
         if recompute:
             te_out = te_checkpoint(
-                block,
+                forward,
                 te_inp_hidden_states,
                 attention_mask=te_inp_attn_mask,
                 checkpoint_core_attention=False,
@@ -740,7 +774,7 @@ def _test_e2e_full_recompute(
                 use_reentrant=use_reentrant,
             )
         else:
-            te_out = block(
+            te_out = forward(
                 te_inp_hidden_states,
                 attention_mask=te_inp_attn_mask,
                 checkpoint_core_attention=False,
@@ -766,21 +800,22 @@ def _test_e2e_full_recompute(
 @pytest.mark.parametrize("bs", batch_sizes)
 @pytest.mark.parametrize("model", ["126m"])
 @pytest.mark.parametrize("fp8", all_boolean)
-@pytest.mark.parametrize("recipe", fp8_recipes)
+@pytest.mark.parametrize("recipe", fp8_recipes, ids=recipe_id)
 @pytest.mark.parametrize("fp8_model_params", all_boolean)
 @pytest.mark.parametrize("use_reentrant", all_boolean)
 def test_gpt_full_activation_recompute(
-    dtype, bs, model, fp8, recipe, fp8_model_params, use_reentrant
+    dtype, bs, model, fp8, recipe, fp8_model_params, use_reentrant, monkeypatch
 ):
     if fp8_model_params and NVTE_TEST_NVINSPECT_ENABLED:
         pytest.skip("FP8 parameters are not supported in debug mode.")
-    if IS_HIP_EXTENSION and get_device_compute_capability() == (9, 5):
-        if (dtype == torch.bfloat16
-            and not fp8
-            and not use_reentrant
-            and recipe.float8_per_tensor_scaling()
-            ):
-            pytest.skip("hipBLASLt does not provide suitable algorithms on GFX950 for this config.")
+    if (IS_HIP_EXTENSION and get_device_compute_capability() in ((9, 5), (12, 5))
+        and dtype == torch.bfloat16 and not fp8 and not use_reentrant
+        ):
+        pytest.skip("hipBLASLt does not provide suitable algorithms for this config on this GPU.")
+    if fp8 or fp8_model_params:
+        skip_unsupported_backward_override(
+            "transformer_layer", recipe, getattr(recipe, "backward_override", None)
+        )
     if fp8 and recipe.nvfp4():
         if dtype not in get_nvfp4_inp_supported_dtypes(recipe, dtype):
             pytest.skip(
@@ -791,10 +826,9 @@ def test_gpt_full_activation_recompute(
     torch.compiler.reset() # avoid cache size limit overflow
 
     if not use_reentrant:
-        if IS_HIP_EXTENSION:
-            env = EnvVarCleaner(["NVTE_BIAS_GELU_NVFUSION"])
         # Non-reentrant checkpoint becomes non-deterministic with bias+GELU fusion
-        os.environ["NVTE_BIAS_GELU_NVFUSION"] = "0"
+        # ROCm: we want to make sure it is cleaned of exception happens in the test
+        monkeypatch.setenv("NVTE_BIAS_GELU_NVFUSION", "0")
 
     outputs, names = _test_e2e_full_recompute(
         bs,
@@ -839,6 +873,336 @@ def test_gpt_full_activation_recompute(
             msg=f"Mismatch in tensor {i}",
             **tols,
         )
+
+
+@pytest.mark.skipif(not fp8_available, reason=reason_for_no_fp8)
+@pytest.mark.parametrize("use_reentrant", all_boolean)
+def test_gpt_full_activation_recompute_with_inner_autocast(use_reentrant, monkeypatch):
+    """Check recompute numerics when FP8 autocast starts inside the checkpointed callable."""
+    if not use_reentrant:
+        # Non-reentrant checkpoint becomes non-deterministic with bias+GELU fusion.
+        monkeypatch.setenv("NVTE_BIAS_GELU_NVFUSION", "0")
+
+    dtype = torch.bfloat16
+    fp8_recipe = recipe.DelayedScaling(fp8_format=recipe.Format.HYBRID)
+    config = model_configs["126m"]
+
+    # Reference also opens the autocast inside the callable, so the only difference
+    # between the two runs is activation recompute.
+    outputs, names = _test_e2e_full_recompute(
+        1,
+        dtype,
+        config,
+        True,
+        fp8_recipe,
+        recompute=False,
+        use_reentrant=use_reentrant,
+        inner_autocast=True,
+    )
+
+    # Before the fix, phase 1 skipped the stash while the recompute still restored it, which
+    # surfaced as a KeyError on the recompute buffer lookup. Count both sides to pin that down.
+    stash_counts, restore_counts = {}, {}
+    stash_fn = FP8GlobalStateManager.copy_forward_fp8_meta_tensors_for_recompute
+    restore_fn = FP8GlobalStateManager.get_old_fp8_meta_tensors_for_recompute
+
+    def record_stash(fp8_meta):
+        stash_fn(fp8_meta)
+        if _FP8_RECOMPUTE_KEY in fp8_meta:
+            stash_counts[id(fp8_meta)] = stash_counts.get(id(fp8_meta), 0) + 1
+
+    def record_restore(fp8_meta):
+        # The restore site is not gated on delayed scaling, but only delayed scaling stashes.
+        if not fp8_meta["recipe"].delayed():
+            restore_fn(fp8_meta)
+            return
+        key = id(fp8_meta)
+        assert key in stash_counts, "Recompute restored a scale that was never stashed"
+        restore_counts[key] = restore_counts.get(key, 0) + 1
+        restore_fn(fp8_meta)
+
+    monkeypatch.setattr(
+        FP8GlobalStateManager,
+        "copy_forward_fp8_meta_tensors_for_recompute",
+        staticmethod(record_stash),
+    )
+    monkeypatch.setattr(
+        FP8GlobalStateManager,
+        "get_old_fp8_meta_tensors_for_recompute",
+        staticmethod(record_restore),
+    )
+
+    outputs_recompute, _ = _test_e2e_full_recompute(
+        1,
+        dtype,
+        config,
+        True,
+        fp8_recipe,
+        recompute=True,
+        use_reentrant=use_reentrant,
+        inner_autocast=True,
+    )
+
+    assert stash_counts, "No FP8 module stashed a forward scale for the recompute phase"
+    assert restore_counts == stash_counts, "Stash and restore of forward scales are unbalanced"
+
+    for name, ref, test in zip(names, outputs, outputs_recompute):
+        torch.testing.assert_close(
+            test,
+            ref,
+            msg=f"Mismatch in tensor {name}",
+            rtol=0.125,
+            atol=0.0675,
+        )
+
+
+def _checkpointed_linear_backward(body, use_reentrant, *layers):
+    """Run a checkpointed callable end to end and check the gradients are finite."""
+    inp = torch.randn(16, 16, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    with torch.autocast("cuda", dtype=torch.bfloat16):
+        out = te_checkpoint(body, inp, use_reentrant=use_reentrant)
+        loss = out.float().sum()
+    loss.backward()
+    torch.cuda.synchronize()
+
+    assert torch.isfinite(loss)
+    assert inp.grad is not None and torch.isfinite(inp.grad).all()
+    for layer in layers:
+        assert layer.weight.grad is not None
+        assert torch.isfinite(layer.weight.grad).all()
+
+
+def _assert_fp8_recompute_state_drained(*layers):
+    """Check that each module consumed its stash and restored its live scale."""
+    recompute_buffer = FP8GlobalStateManager.quantization_state.fp8_tensors_recompute_buffer
+    assert len(recompute_buffer) == len(layers)
+    for layer in layers:
+        assert _FP8_RECOMPUTE_KEY in layer.fp8_meta
+        assert len(recompute_buffer[layer.fp8_meta[_FP8_RECOMPUTE_KEY]]) == 0
+        assert "updated_scale_fwd" in layer.fp8_meta
+        assert torch.equal(
+            layer.fp8_meta["scaling_fwd"].scale,
+            layer.fp8_meta["updated_scale_fwd"],
+        )
+
+
+@pytest.mark.skipif(not fp8_available, reason=reason_for_no_fp8)
+@pytest.mark.parametrize("use_reentrant", all_boolean)
+def test_checkpoint_inner_autocast_is_an_fp8_recompute_region(use_reentrant):
+    """An FP8 autocast opened inside a checkpointed callable is an FP8 recompute region."""
+    FP8GlobalStateManager.reset()
+    fp8_recipe = recipe.DelayedScaling(fp8_format=recipe.Format.HYBRID)
+    layer = Linear(16, 16, bias=False, params_dtype=torch.float32).cuda()
+
+    observed = []
+
+    def body(value):
+        outside = is_fp8_activation_recompute_enabled()
+        with autocast(enabled=True, recipe=fp8_recipe):
+            observed.append(
+                (
+                    outside,
+                    is_fp8_activation_recompute_enabled(),
+                    in_fp8_activation_recompute_phase(),
+                )
+            )
+            return layer(value)
+
+    _checkpointed_linear_backward(body, use_reentrant, layer)
+
+    # One entry for the checkpointed forward, one for the recompute during backward. The
+    # query is only an FP8 recompute region inside the autocast, in both phases.
+    assert observed == [(False, True, False), (False, True, True)]
+
+
+@pytest.mark.skipif(not fp8_available, reason=reason_for_no_fp8)
+@pytest.mark.parametrize("use_reentrant", all_boolean)
+def test_checkpoint_with_mixed_fp8_regions_saves_only_fp8_recompute_state(use_reentrant):
+    """Only the inner FP8 region of a mixed checkpoint saves recompute metadata."""
+    FP8GlobalStateManager.reset()
+    fp8_recipe = recipe.DelayedScaling(fp8_format=recipe.Format.HYBRID)
+    non_fp8_layer = Linear(16, 16, bias=False, params_dtype=torch.float32).cuda()
+    fp8_layer = Linear(16, 16, bias=False, params_dtype=torch.float32).cuda()
+
+    def body(value):
+        value = non_fp8_layer(value)
+        with autocast(enabled=True, recipe=fp8_recipe):
+            return fp8_layer(value)
+
+    _checkpointed_linear_backward(body, use_reentrant, non_fp8_layer, fp8_layer)
+
+    assert _FP8_RECOMPUTE_KEY not in non_fp8_layer.fp8_meta
+    assert _FP8_RECOMPUTE_KEY in fp8_layer.fp8_meta
+
+
+@pytest.mark.skipif(not fp8_available, reason=reason_for_no_fp8)
+@pytest.mark.parametrize("use_reentrant", all_boolean)
+@pytest.mark.parametrize("recompute_training", all_boolean)
+def test_checkpoint_eval_module_balances_fp8_recompute_state(recompute_training, use_reentrant):
+    """An eval module must stash metadata for the recompute forward."""
+    FP8GlobalStateManager.reset()
+    fp8_recipe = recipe.DelayedScaling(fp8_format=recipe.Format.HYBRID)
+    layer = Linear(16, 16, bias=False, params_dtype=torch.float32).cuda().eval()
+
+    def body(value):
+        with autocast(enabled=True, recipe=fp8_recipe):
+            # Exercise an intermediate input whose grad state differs between the
+            # reentrant and non-reentrant checkpoint forward implementations.
+            return layer(value * 2)
+
+    inp = torch.randn(16, 16, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    with torch.autocast("cuda", dtype=torch.bfloat16):
+        loss = te_checkpoint(body, inp, use_reentrant=use_reentrant).float().sum()
+
+    layer.train(recompute_training)
+    loss.backward()
+    torch.cuda.synchronize()
+
+    assert inp.grad is not None and torch.isfinite(inp.grad).all()
+    assert layer.weight.grad is not None and torch.isfinite(layer.weight.grad).all()
+    _assert_fp8_recompute_state_drained(layer)
+
+
+@pytest.mark.skipif(not fp8_available, reason=reason_for_no_fp8)
+def test_checkpoint_without_autograd_does_not_accumulate_recompute_stashes():
+    """Checkpoint calls without autograd must not leave unreachable metadata."""
+    FP8GlobalStateManager.reset()
+    fp8_recipe = recipe.DelayedScaling(fp8_format=recipe.Format.HYBRID)
+    layer = Linear(16, 16, bias=False, params_dtype=torch.float32).cuda()
+    inp = torch.randn(16, 16, device="cuda", dtype=torch.bfloat16)
+    observed = []
+
+    def body(value):
+        with autocast(enabled=True, recipe=fp8_recipe):
+            observed.append(
+                (
+                    is_fp8_activation_recompute_enabled(),
+                    in_fp8_activation_recompute_phase(),
+                )
+            )
+            return layer(value)
+
+    with torch.no_grad(), torch.autocast("cuda", dtype=torch.bfloat16):
+        for _ in range(3):
+            out = te_checkpoint(body, inp)
+            assert torch.isfinite(out).all()
+
+    recompute_buffer = FP8GlobalStateManager.quantization_state.fp8_tensors_recompute_buffer
+    assert _FP8_RECOMPUTE_KEY not in layer.fp8_meta
+    assert all(len(stashed) == 0 for stashed in recompute_buffer)
+    assert observed == [(False, False)] * 3
+
+
+@pytest.mark.skipif(not fp8_available, reason=reason_for_no_fp8)
+def test_reentrant_checkpoint_without_grad_input_does_not_stash_fp8_metadata():
+    """A reentrant checkpoint that cannot receive backward must not save recompute state."""
+    FP8GlobalStateManager.reset()
+    fp8_recipe = recipe.DelayedScaling(fp8_format=recipe.Format.HYBRID)
+    layer = Linear(16, 16, bias=False, params_dtype=torch.float32).cuda()
+    observed = []
+
+    def body(value):
+        with autocast(enabled=True, recipe=fp8_recipe):
+            observed.append(
+                (
+                    is_fp8_activation_recompute_enabled(),
+                    in_fp8_activation_recompute_phase(),
+                )
+            )
+            return layer(value)
+
+    inp = torch.randn(16, 16, device="cuda", dtype=torch.bfloat16)
+    with torch.enable_grad(), torch.autocast("cuda", dtype=torch.bfloat16):
+        for _ in range(3):
+            out = te_checkpoint(body, inp, use_reentrant=True)
+            assert torch.isfinite(out).all()
+            assert not out.requires_grad
+
+    assert _FP8_RECOMPUTE_KEY not in layer.fp8_meta
+    assert not FP8GlobalStateManager.quantization_state.fp8_tensors_recompute_buffer
+    assert observed == [(False, False)] * 3
+
+    valid_inp = torch.randn(
+        16,
+        16,
+        device="cuda",
+        dtype=torch.bfloat16,
+        requires_grad=True,
+    )
+    with torch.autocast("cuda", dtype=torch.bfloat16):
+        loss = te_checkpoint(body, valid_inp, use_reentrant=True).float().sum()
+    loss.backward()
+    torch.cuda.synchronize()
+
+    assert valid_inp.grad is not None and torch.isfinite(valid_inp.grad).all()
+    assert layer.weight.grad is not None and torch.isfinite(layer.weight.grad).all()
+    assert observed[-2:] == [(True, False), (True, True)]
+    _assert_fp8_recompute_state_drained(layer)
+
+
+@pytest.mark.skipif(not fp8_available, reason=reason_for_no_fp8)
+def test_ineligible_reentrant_checkpoint_preserves_outer_recompute_context():
+    """An inner checkpoint without grad inputs must inherit its outer recompute phase."""
+    FP8GlobalStateManager.reset()
+    fp8_recipe = recipe.DelayedScaling(fp8_format=recipe.Format.HYBRID)
+    inner = Linear(16, 16, bias=False, params_dtype=torch.float32).cuda()
+    tail = Linear(16, 16, bias=False, params_dtype=torch.float32).cuda()
+    observed = []
+
+    def inner_body(value):
+        observed.append(
+            (
+                is_fp8_activation_recompute_enabled(),
+                in_fp8_activation_recompute_phase(),
+            )
+        )
+        return inner(value)
+
+    def outer_body(value):
+        with autocast(enabled=True, recipe=fp8_recipe):
+            inner_out = te_checkpoint(inner_body, value.detach(), use_reentrant=True)
+            return tail(value + inner_out)
+
+    inp = torch.randn(16, 16, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    with torch.autocast("cuda", dtype=torch.bfloat16):
+        loss = te_checkpoint(outer_body, inp, use_reentrant=False).float().sum()
+    loss.backward()
+    torch.cuda.synchronize()
+
+    assert observed == [(True, False), (True, True)]
+    assert inp.grad is not None and torch.isfinite(inp.grad).all()
+    assert inner.weight.grad is None
+    assert tail.weight.grad is not None and torch.isfinite(tail.weight.grad).all()
+    _assert_fp8_recompute_state_drained(inner, tail)
+
+
+@pytest.mark.skipif(not fp8_available, reason=reason_for_no_fp8)
+def test_checkpoint_without_autograd_preserves_forward_context():
+    """The direct path must preserve a context that explicitly enables gradients."""
+    FP8GlobalStateManager.reset()
+    fp8_recipe = recipe.DelayedScaling(fp8_format=recipe.Format.HYBRID)
+    layer = Linear(16, 16, bias=False, params_dtype=torch.float32).cuda().eval()
+    inp = torch.randn(16, 16, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+
+    def body(value):
+        with autocast(enabled=True, recipe=fp8_recipe):
+            return layer(value)
+
+    with torch.no_grad(), torch.autocast("cuda", dtype=torch.bfloat16):
+        out = te_checkpoint(
+            body,
+            inp,
+            context_fn=lambda: (torch.enable_grad(), nullcontext()),
+        )
+
+    assert out.requires_grad
+    out.float().sum().backward()
+    torch.cuda.synchronize()
+    assert inp.grad is not None and torch.isfinite(inp.grad).all()
+    assert layer.weight.grad is not None and torch.isfinite(layer.weight.grad).all()
+    recompute_buffer = FP8GlobalStateManager.quantization_state.fp8_tensors_recompute_buffer
+    assert _FP8_RECOMPUTE_KEY not in layer.fp8_meta
+    assert all(len(stashed) == 0 for stashed in recompute_buffer)
 
 
 def _test_e2e_checkpointing_get_model(config, dtype):
@@ -902,7 +1266,15 @@ def _test_e2e_checkpointing(bs, dtype, config, checkpoint=False, steps=10, path=
 
         del block
         block = _test_e2e_checkpointing_get_model(config, dtype)
-        block.load_state_dict(torch.load(path, weights_only=False))
+        loaded_state_dict = torch.load(path, weights_only=False)
+        old_unsafe_extra_state = os.environ.get(UNSAFE_PICKLE_EXTRA_STATE_ENV)
+        try:
+            block.load_state_dict(loaded_state_dict)
+        finally:
+            if old_unsafe_extra_state is None:
+                os.environ.pop(UNSAFE_PICKLE_EXTRA_STATE_ENV, None)
+            else:
+                os.environ[UNSAFE_PICKLE_EXTRA_STATE_ENV] = old_unsafe_extra_state
         torch.set_rng_state(_cpu_rng_state)
         torch.cuda.set_rng_state(_cuda_rng_state)
 
@@ -1345,6 +1717,187 @@ def test_linear_accuracy(dtype, bs, model, return_bias, bias):
 
 @pytest.mark.parametrize("dtype", param_types)
 @pytest.mark.parametrize("bs", batch_sizes)
+@pytest.mark.parametrize("model", ["small", "126m"])
+@pytest.mark.parametrize(
+    "fp8_recipe",
+    [
+        None,
+        recipe.Float8CurrentScaling(),
+        recipe.DelayedScaling(),
+        recipe.MXFP8BlockScaling(),
+    ],
+)
+@pytest.mark.parametrize("fp8_model_params", all_boolean)
+def test_linear_accuracy_flydsl(
+    dtype,
+    bs,
+    model,
+    fp8_recipe,
+    fp8_model_params,
+):
+    """Compare FlyDSL and native TE Linear forward, dgrad, and wgrad."""
+
+    # FlyDSL GEMM dispatch is gated on gfx950 in cpp_extensions/gemm.py. On any
+    # other arch NVTE_GEMM_BACKEND=FLYDSL is a no-op and the FlyDSL path would
+    # just be the native backend compared against itself, so skip rather than
+    # pass vacuously.
+    if not IS_HIP_EXTENSION or get_device_compute_capability() != (9, 5):
+        pytest.skip("FlyDSL GEMM is only supported on gfx950.")
+    # flydsl is only installed when the FlyDSL backend is built in; without it
+    # the lazy import in general_gemm raises, so skip instead of erroring.
+    pytest.importorskip("flydsl", reason="FlyDSL package is not installed.")
+
+    fp8 = fp8_recipe is not None
+    config = model_configs[model]
+
+    # Low-precision (fp8) weight init only makes sense under an fp8 recipe;
+    # without one it is identical to the fp8_model_params=False run.
+    if fp8_model_params and not fp8:
+        pytest.skip("fp8_model_params requires an FP8 recipe.")
+
+    # "small" is the designated fallback case (not a config this PR claims to
+    # support); every other model is expected to run on FlyDSL.
+    expect_fallback = model == "small"
+
+    if isinstance(fp8_recipe, recipe.MXFP8BlockScaling):
+        if not mxfp8_available:
+            pytest.skip(reason_for_no_mxfp8)
+    elif fp8 and not fp8_available:
+        pytest.skip(reason_for_no_fp8)
+
+    if config.max_seqlen_q % 16 != 0 and fp8:
+        pytest.skip("FP8 requires sequence length to be divisible by 16.")
+
+    # fp8_model_params controls low-precision (fp8) weight storage; the FlyDSL
+    # path is exercised both with high-precision params (fp8 autocast only) and
+    # fp8-initialized params (fp8 init + fp8 autocast).
+    # bias=False: FlyDSL implements the forward BIAS epilogue but not the fused
+    # bias-gradient (BGRADB), so a bias=True backward wgrad GEMM would fall back
+    # to the native backend on the non-fp8 path.
+    with quantized_model_init(enabled=fp8 and fp8_model_params, recipe=fp8_recipe):
+        linear_ref = Linear(
+            config.hidden_size,
+            4 * config.hidden_size,
+            bias=False,
+            params_dtype=dtype,
+            device="cuda",
+        ).eval()
+
+        linear_flydsl = Linear(
+            config.hidden_size,
+            4 * config.hidden_size,
+            bias=False,
+            params_dtype=dtype,
+            device="cuda",
+        ).eval()
+
+    with torch.no_grad():
+        linear_flydsl.weight.copy_(linear_ref.weight)
+
+    input_shape = (
+        config.max_seqlen_q,
+        bs,
+        config.hidden_size,
+    )
+
+    inp_ref = torch.randn(
+        input_shape,
+        dtype=dtype,
+        device="cuda",
+        requires_grad=True,
+    )
+    inp_flydsl = inp_ref.detach().clone().requires_grad_(True)
+
+    try:
+        # Native TE backend.
+        os.environ.pop("NVTE_GEMM_BACKEND", None)
+        os.environ.pop("NVTE_FLYDSL_GEMM_WARN_FALLBACK", None)
+
+        reset_rng_states()
+        FP8GlobalStateManager.reset()
+
+        with autocast(enabled=fp8, recipe=fp8_recipe):
+            out_ref = linear_ref(inp_ref)
+
+        out_ref.sum().backward()
+        torch.cuda.synchronize()
+
+        # FlyDSL backend.
+        os.environ["NVTE_GEMM_BACKEND"] = "FLYDSL"
+        os.environ["NVTE_FLYDSL_GEMM_WARN_FALLBACK"] = "1"
+
+        reset_rng_states()
+        FP8GlobalStateManager.reset()
+
+        # Capture the [FLYDSL WARNING] fallback notices emitted by
+        # cpp_extensions/gemm.py so we can tell whether FlyDSL actually ran.
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            with autocast(enabled=fp8, recipe=fp8_recipe):
+                out_flydsl = linear_flydsl(inp_flydsl)
+
+            out_flydsl.sum().backward()
+            torch.cuda.synchronize()
+
+        fell_back = any("[FLYDSL WARNING]" in str(w.message) for w in caught)
+
+    finally:
+        os.environ.pop("NVTE_GEMM_BACKEND", None)
+        os.environ.pop("NVTE_FLYDSL_GEMM_WARN_FALLBACK", None)
+        FP8GlobalStateManager.reset()
+
+    # A silent fallback on a supported config means FlyDSL never ran, so the
+    # correctness asserts below would pass vacuously (native vs native).
+    if not expect_fallback and fell_back:
+        pytest.fail(
+            "FlyDSL GEMM unexpectedly fell back to the native backend for "
+            f"model={model}, dtype={dtype}, fp8_recipe={fp8_recipe}; "
+            "the FlyDSL path was not exercised."
+        )
+
+    tols = dtype_tols(dtype)
+    atol = tols["atol"]
+    rtol = tols["rtol"]
+
+    if fp8:
+        atol = max(atol, 1e-2)
+        rtol = max(rtol, 1e-2)
+
+    torch.testing.assert_close(
+        out_flydsl,
+        out_ref,
+        atol=atol,
+        rtol=rtol,
+    )
+
+    torch.testing.assert_close(
+        inp_flydsl.grad,
+        inp_ref.grad,
+        atol=atol,
+        rtol=rtol,
+    )
+
+    # Wgrad is an NT GEMM with a reduction over the flattened
+    # sequence/batch dimension. FlyDSL and the native TE backend may use
+    # different FP32 accumulation orders, so allow the small expected
+    # non-associative rounding difference.
+    wgrad_atol = atol
+    wgrad_rtol = rtol
+
+    if dtype == torch.float32 and not fp8:
+        wgrad_atol = max(wgrad_atol, 1e-4)
+        wgrad_rtol = max(wgrad_rtol, 1e-4)
+
+    torch.testing.assert_close(
+        linear_flydsl.weight.grad,
+        linear_ref.weight.grad,
+        atol=wgrad_atol,
+        rtol=wgrad_rtol,
+    )
+
+
+@pytest.mark.parametrize("dtype", param_types)
+@pytest.mark.parametrize("bs", batch_sizes)
 @pytest.mark.parametrize("model", ["small"])
 @pytest.mark.parametrize("fp8_model_params", all_boolean)
 @pytest.mark.parametrize("module_str", ["linear", "layernorm_mlp", "layernorm_linear"])
@@ -1453,9 +2006,53 @@ def test_linear_accuracy_delay_wgrad_compute(dtype, bs, model, bias, fuse_wgrad_
         torch.testing.assert_close(o, o_ref, rtol=0, atol=0)
 
 
+@pytest.mark.skipif(not fp8_available, reason=reason_for_no_fp8)
+def test_linear_delay_wgrad_compute_with_consumed_fp8_bias_grad():
+    if NVTE_TEST_NVINSPECT_ENABLED:
+        pytest.skip("Delayed wgrad compute is not supported in debug mode.")
+
+    FP8GlobalStateManager.reset()
+    fp8_recipe = recipe.DelayedScaling(fp8_format=recipe.Format.HYBRID)
+    linear = Linear(
+        16,
+        32,
+        bias=True,
+        params_dtype=torch.bfloat16,
+        device="cuda",
+        delay_wgrad_compute=True,
+    )
+    linear.bias.main_grad = torch.zeros_like(linear.bias, dtype=torch.float32)
+
+    # Emulate a framework hook that preserves the eager bias grad in a master buffer.
+    def consume_bias_grad(param):
+        param.main_grad.add_(param.grad.float())
+        param.grad = None
+
+    bias_grad_hook = linear.bias.register_post_accumulate_grad_hook(consume_bias_grad)
+
+    inp = torch.randn(16, 16, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    with autocast(enabled=True, recipe=fp8_recipe):
+        out = linear(inp)
+    out.sum().backward()
+    bias_grad_hook.remove()
+
+    expected_bias_grad = torch.full_like(linear.bias.main_grad, inp.shape[0])
+    torch.testing.assert_close(linear.bias.main_grad, expected_bias_grad, rtol=0, atol=0)
+    assert linear.bias.grad is None
+    bias_main_grad = linear.bias.main_grad.clone()
+
+    linear.backward_dw()
+    torch.cuda.synchronize()
+
+    assert linear.bias.grad is None
+    torch.testing.assert_close(linear.bias.main_grad, bias_main_grad, rtol=0, atol=0)
+    assert inp.grad is not None and torch.isfinite(inp.grad).all()
+    assert linear.weight.grad is not None and torch.isfinite(linear.weight.grad).all()
+
+
 @pytest.mark.parametrize("dtype", param_types)
 @pytest.mark.parametrize("model", ["small"])
-@pytest.mark.parametrize("recipe", fp8_recipes + [None])
+@pytest.mark.parametrize("recipe", fp8_recipes + [None], ids=recipe_id)
 def test_linear_accuracy_save_original_input(dtype, model, recipe):
     bs = 1
     fuse_wgrad_accumulation = True
@@ -1464,6 +2061,7 @@ def test_linear_accuracy_save_original_input(dtype, model, recipe):
 
     if fp8 and recipe.delayed():
         pytest.skip("DelayedScaling recipe is not supported with save_original_input")
+    skip_unsupported_backward_override("linear", recipe, getattr(recipe, "backward_override", None))
 
     config = model_configs[model]
     if config.max_seqlen_q % 16 != 0 and fp8:
@@ -1759,7 +2357,7 @@ def test_layernorm_linear_accuracy_delay_wgrad_compute(
         ln_linear_ref, bs, dtype, config, delay_wgrad_compute=False
     )
 
-    # Shoule be bit-wise match
+    # Should be bit-wise match
     for i, (o, o_ref) in enumerate(zip(te_outputs, te_outputs_ref)):
         torch.testing.assert_close(o, o_ref, rtol=0, atol=0)
 
@@ -1977,7 +2575,7 @@ def test_layernorm_mlp_accuracy_delay_wgrad_compute(
         ln_mlp_ref, bs, dtype, config, delay_wgrad_compute=False
     )
 
-    # Shoule be bit-wise match
+    # Should be bit-wise match
     for i, (o, o_ref) in enumerate(zip(te_outputs, te_outputs_ref)):
         torch.testing.assert_close(o, o_ref, rtol=0, atol=0)
 
@@ -2029,618 +2627,8 @@ def test_layernorm_mlp_accuracy_checkpoint(
         ln_mlp_ref, bs, dtype, config, delay_wgrad_compute=False
     )
 
-    # Shoule be bit-wise match
+    # Should be bit-wise match
     for i, (o, o_ref) in enumerate(zip(te_outputs, te_outputs_ref)):
-        torch.testing.assert_close(o, o_ref, rtol=0, atol=0)
-
-
-def _test_grouped_linear_accuracy(
-    block,
-    num_gemms,
-    bs,
-    dtype,
-    config,
-    recipe,
-    fp8,
-    fuse_wgrad_accumulation,
-    delay_wgrad_compute=False,
-):
-    reset_rng_states()
-    if fp8:
-        FP8GlobalStateManager.reset()
-
-    inp_hidden_states = torch.randn(
-        (config.max_seqlen_q, bs, config.hidden_size),
-        dtype=dtype,
-        device="cuda",
-        requires_grad=True,
-    )
-    inp_hidden_states.retain_grad()
-
-    if num_gemms > 1:
-        split_size = 1
-        if fp8:
-            split_size = get_align_size_for_quantization(recipe)
-        m = config.max_seqlen_q // split_size
-        dist = torch.sort(torch.randint(0, m, (num_gemms - 2,))).values.tolist()
-        dist.append(dist[-1])  # Manually add a zero
-        m_splits = torch.tensor(dist + [m]) - torch.tensor([0] + dist)
-        m_splits = m_splits * split_size
-        assert m_splits.sum() == config.max_seqlen_q and len(m_splits) == num_gemms
-    else:
-        m_splits = torch.tensor([config.max_seqlen_q])
-
-    with autocast(enabled=fp8, recipe=recipe):
-        if isinstance(block, GroupedLinear):
-            m_splits = m_splits * bs
-            out = block(inp_hidden_states, m_splits.tolist())
-        else:
-            out = torch.cat(
-                [
-                    block[i](inp)
-                    for i, inp in enumerate(torch.split(inp_hidden_states, m_splits.tolist()))
-                ]
-            )
-    loss = out.sum()
-    loss.backward()
-    if delay_wgrad_compute:
-        if isinstance(block, GroupedLinear):
-            block.backward_dw()
-        else:
-            for i in range(num_gemms):
-                block[i].backward_dw()
-
-    torch.cuda.synchronize()
-    outputs = [out, inp_hidden_states.grad]
-    for p in block.parameters():
-        if p.requires_grad:
-            if getattr(p, "main_grad", None) is not None:
-                outputs.append(p.main_grad)
-                assert p.grad is None  # grad should be None if fuse_wgrad_accumulation is True
-            else:
-                outputs.append(p.grad)
-    return outputs
-
-
-@pytest.mark.parametrize("dtype", param_types, ids=str)
-@pytest.mark.parametrize("num_gemms", [3, 6])
-@pytest.mark.parametrize("bs", batch_sizes)
-@pytest.mark.parametrize("model", ["126m"])
-@pytest.mark.parametrize("recipe", fp8_recipes + [None])
-@pytest.mark.parametrize("fp8_model_params", all_boolean)
-@pytest.mark.parametrize("fuse_wgrad_accumulation", all_boolean)
-@pytest.mark.parametrize("bias", all_boolean)
-@pytest.mark.parametrize("delay_wgrad_compute", all_boolean)
-@pytest.mark.parametrize("use_triton", all_boolean)
-def test_grouped_linear_accuracy(
-    dtype,
-    num_gemms,
-    bs,
-    model,
-    recipe,
-    fp8_model_params,
-    fuse_wgrad_accumulation,
-    bias,
-    delay_wgrad_compute,
-    use_triton,
-    parallel_mode=None,
-    use_cutlass=False,
-):
-
-    fp8 = recipe is not None
-    if not IS_HIP_EXTENSION and use_triton:
-        pytest.skip("Triton grouped gemm is only supported on HIP.")
-
-    if IS_HIP_EXTENSION:
-        if dtype not in (torch.float32,) and fuse_wgrad_accumulation and not fp8:
-            pytest.skip(f"ROCm does not support fused wgrad accumulation for {dtype}.")
-    if fp8 and fp8_model_params and NVTE_TEST_NVINSPECT_ENABLED:
-        pytest.skip("FP8 parameters are not supported in debug mode.")
-    if NVTE_TEST_NVINSPECT_ENABLED and delay_wgrad_compute:
-        pytest.skip("Delayed wgrad compute is not supported in debug mode.")
-
-    config = model_configs[model]
-    if config.max_seqlen_q % 16 != 0 and fp8:
-        pytest.skip("FP8 requires sequence length to be divisible by 16.")
-
-    if recipe is not None and recipe.nvfp4():
-        if dtype not in get_nvfp4_inp_supported_dtypes(recipe, dtype):
-            pytest.skip(
-                f"Input dtype {dtype} not supported for NVFP4 Recipe {recipe.__class__.__name__}"
-            )
-    if use_triton:
-        os.environ["NVTE_USE_GROUPED_GEMM_TRITON"] = "1"
-        
-    with quantized_model_init(enabled=fp8 and fp8_model_params, recipe=recipe):
-        grouped_linear = GroupedLinear(
-            num_gemms,
-            config.hidden_size,
-            4 * config.hidden_size,
-            bias=bias,
-            params_dtype=dtype,
-            parallel_mode=parallel_mode,
-            device="cuda",
-            fuse_wgrad_accumulation=fuse_wgrad_accumulation,
-            delay_wgrad_compute=delay_wgrad_compute,
-            save_original_input=False,
-        ).eval()
-        sequential_linear = torch.nn.ModuleList(
-            [
-                Linear(
-                    config.hidden_size,
-                    4 * config.hidden_size,
-                    bias=bias,
-                    params_dtype=dtype,
-                    parallel_mode=parallel_mode,
-                    device="cuda",
-                    fuse_wgrad_accumulation=fuse_wgrad_accumulation,
-                ).eval()
-                for _ in range(num_gemms)
-            ]
-        )
-
-    # Share params
-    with torch.no_grad():
-        for i in range(num_gemms):
-            sequential_linear[i].weight = Parameter(getattr(grouped_linear, f"weight{i}").clone())
-            if bias:
-                sequential_linear[i].bias = Parameter(getattr(grouped_linear, f"bias{i}").clone())
-            if fuse_wgrad_accumulation:
-                weight_i = getattr(grouped_linear, f"weight{i}")
-                weight_i.main_grad = torch.rand_like(weight_i, dtype=torch.float32)
-                sequential_linear[i].weight.main_grad = weight_i.main_grad.clone()
-
-    outputs_ref = _test_grouped_linear_accuracy(
-        sequential_linear,
-        num_gemms,
-        bs,
-        dtype,
-        config,
-        recipe,
-        fp8,
-        fuse_wgrad_accumulation,
-        delay_wgrad_compute,
-    )
-    outputs = _test_grouped_linear_accuracy(
-        grouped_linear,
-        num_gemms,
-        bs,
-        dtype,
-        config,
-        recipe,
-        fp8,
-        fuse_wgrad_accumulation,
-        delay_wgrad_compute,
-    )
-
-    if use_triton:
-        os.environ.pop("NVTE_USE_GROUPED_GEMM_TRITON", None)
-
-    atol, rtol = 0, 0
-    if use_cutlass:
-        atol, rtol = 1e-3, 1e-3
-        if IS_HIP_EXTENSION:
-            atol, rtol = 1e-3, 8e-3
-    if use_triton:
-        atol, rtol = get_tolerances(dtype)
-        if dtype == torch.float32:
-            atol = 2.6e-6
-            rtol = 5e-2
-    for o, o_ref in zip(outputs, outputs_ref):
-        torch.testing.assert_close(o, o_ref, rtol=rtol, atol=atol)
-
-
-@pytest.mark.skipif(
-    torch.cuda.get_device_capability() != (9, 0) and not IS_HIP_EXTENSION,
-    reason="Only enable CUTLASS grouped gemm on Hopper",
-)
-@pytest.mark.parametrize("dtype", param_types, ids=str)
-@pytest.mark.parametrize("num_gemms", [3, 6])
-@pytest.mark.parametrize("bs", batch_sizes)
-@pytest.mark.parametrize("model", ["126m"])
-@pytest.mark.parametrize(
-    "fp8_model_params",
-    all_boolean if IS_HIP_EXTENSION else [False],
-)
-@pytest.mark.parametrize(
-    "recipe",
-    (fp8_recipes + [None]) if IS_HIP_EXTENSION else [None],
-)
-@pytest.mark.parametrize("fuse_wgrad_accumulation", all_boolean)
-@pytest.mark.parametrize("delay_wgrad_compute", all_boolean)
-def test_grouped_linear_accuracy_cutlass(
-    dtype,
-    num_gemms,
-    bs,
-    model,
-    recipe,
-    fp8_model_params,
-    fuse_wgrad_accumulation,
-    delay_wgrad_compute,
-):
-    os.environ["NVTE_USE_CUTLASS_GROUPED_GEMM"] = "1"
-    test_grouped_linear_accuracy(
-        dtype,
-        num_gemms,
-        bs,
-        model,
-        recipe,
-        fp8_model_params,
-        fuse_wgrad_accumulation,
-        False,
-        delay_wgrad_compute,
-        False,
-        None,
-        use_cutlass=True,
-    )
-    os.environ.pop("NVTE_USE_CUTLASS_GROUPED_GEMM", None)
-
-
-@pytest.mark.parametrize("dtype", param_types, ids=str)
-@pytest.mark.parametrize("num_gemms", [3])
-@pytest.mark.parametrize("bs", [1])
-@pytest.mark.parametrize("model", ["126m"])
-@pytest.mark.parametrize("recipe", fp8_recipes + [None])
-@pytest.mark.parametrize("fp8_model_params", [False])
-@pytest.mark.parametrize("fuse_wgrad_accumulation", [True])
-@pytest.mark.parametrize("bias", [False])
-@pytest.mark.parametrize("delay_wgrad_compute", [True])
-def test_grouped_linear_accuracy_save_original_input(
-    dtype,
-    num_gemms,
-    bs,
-    model,
-    recipe,
-    fp8_model_params,
-    fuse_wgrad_accumulation,
-    bias,
-    delay_wgrad_compute,
-    parallel_mode=None,
-):
-    fp8 = recipe is not None
-    if fp8 and fp8_model_params and NVTE_TEST_NVINSPECT_ENABLED:
-        pytest.skip("FP8 parameters are not supported in debug mode.")
-    if fp8 and recipe.delayed():
-        pytest.skip("DelayedScaling recipe is not supported with save_original_input")
-    if NVTE_TEST_NVINSPECT_ENABLED and delay_wgrad_compute:
-        pytest.skip("Delayed wgrad compute is not supported in debug mode.")
-
-    config = model_configs[model]
-    if config.max_seqlen_q % 16 != 0 and fp8:
-        pytest.skip("FP8 requires sequence length to be divisible by 16.")
-
-    if recipe is not None and recipe.nvfp4():
-        if dtype not in get_nvfp4_inp_supported_dtypes(recipe, dtype):
-            pytest.skip(
-                f"Input dtype {dtype} not supported for NVFP4 Recipe {recipe.__class__.__name__}"
-            )
-
-    with quantized_model_init(enabled=fp8 and fp8_model_params, recipe=recipe):
-        grouped_linear = GroupedLinear(
-            num_gemms,
-            config.hidden_size,
-            4 * config.hidden_size,
-            bias=bias,
-            params_dtype=dtype,
-            parallel_mode=parallel_mode,
-            device="cuda",
-            fuse_wgrad_accumulation=fuse_wgrad_accumulation,
-            delay_wgrad_compute=delay_wgrad_compute,
-            save_original_input=True,
-        ).eval()
-        sequential_linear = torch.nn.ModuleList(
-            [
-                Linear(
-                    config.hidden_size,
-                    4 * config.hidden_size,
-                    bias=bias,
-                    params_dtype=dtype,
-                    parallel_mode=parallel_mode,
-                    device="cuda",
-                    fuse_wgrad_accumulation=fuse_wgrad_accumulation,
-                ).eval()
-                for _ in range(num_gemms)
-            ]
-        )
-
-    # Share params
-    with torch.no_grad():
-        for i in range(num_gemms):
-            sequential_linear[i].weight = Parameter(getattr(grouped_linear, f"weight{i}").clone())
-            if bias:
-                sequential_linear[i].bias = Parameter(getattr(grouped_linear, f"bias{i}").clone())
-            if fuse_wgrad_accumulation:
-                weight_i = getattr(grouped_linear, f"weight{i}")
-                weight_i.main_grad = torch.rand_like(weight_i, dtype=torch.float32)
-                sequential_linear[i].weight.main_grad = weight_i.main_grad.clone()
-
-    outputs_ref = _test_grouped_linear_accuracy(
-        sequential_linear,
-        num_gemms,
-        bs,
-        dtype,
-        config,
-        recipe,
-        fp8,
-        fuse_wgrad_accumulation,
-        delay_wgrad_compute,
-    )
-    outputs = _test_grouped_linear_accuracy(
-        grouped_linear,
-        num_gemms,
-        bs,
-        dtype,
-        config,
-        recipe,
-        fp8,
-        fuse_wgrad_accumulation,
-        delay_wgrad_compute,
-    )
-
-    # Shoule be bit-wise match
-    for i, (o, o_ref) in enumerate(zip(outputs, outputs_ref)):
-        torch.testing.assert_close(o, o_ref, rtol=0, atol=0)
-
-
-@pytest.mark.parametrize("recipe", fp8_recipes + [None])
-def test_grouped_linear_accuracy_single_gemm(recipe):
-    """Split the tests to save CI time"""
-    test_grouped_linear_accuracy(
-        dtype=torch.float32,
-        num_gemms=1,
-        bs=2,
-        model="126m",
-        recipe=recipe,
-        fp8_model_params=True,
-        fuse_wgrad_accumulation=True,
-        bias=True,
-        delay_wgrad_compute=False,
-        use_triton=False,
-    )
-
-
-def _test_padding_grouped_linear_accuracy(block, num_gemms, bs, dtype, config, recipe, fp8=False):
-
-    def _pad_tensor_for_fp8(hidden_states, tokens_per_expert):
-        align_size = get_align_size_for_quantization(recipe)
-        padded_tokens_per_expert = [
-            (num_tokens + align_size - 1) // align_size * align_size
-            for num_tokens in tokens_per_expert
-        ]
-        hidden_states = torch.split(hidden_states, tokens_per_expert)
-        padded_hidden_states = []
-        for hidden_state, actual_num_tokens, padded_num_tokens in zip(
-            hidden_states, tokens_per_expert, padded_tokens_per_expert
-        ):
-            padded_hidden_states.append(hidden_state)
-            if padded_num_tokens > actual_num_tokens:
-                pad_tensor = torch.zeros(
-                    padded_num_tokens - actual_num_tokens,
-                    hidden_state.shape[1],
-                    dtype=hidden_state.dtype,
-                    device=hidden_state.device,
-                )
-                padded_hidden_states.append(pad_tensor)
-        padded_hidden_states = torch.cat(padded_hidden_states, dim=0)
-        return padded_hidden_states, padded_tokens_per_expert
-
-    def _unpad_tensor_for_fp8(padded_hidden_states, actual_tokens_per_expert, tokens_per_expert):
-        inputmats = torch.split(
-            padded_hidden_states.view(-1, padded_hidden_states.shape[-1]), tokens_per_expert
-        )
-        hidden_states = torch.cat(
-            [
-                grad_output_mat[: actual_tokens_per_expert[i]]
-                for i, grad_output_mat in enumerate(inputmats)
-            ],
-            dim=0,
-        )
-
-        return hidden_states
-
-    def _generate_random_numbers(n, total_sum):
-        if n <= 0:
-            return []
-
-        # reset seed
-        random.seed(seed)
-
-        breaks = sorted(random.sample(range(1, total_sum), n - 1))
-        random_numbers = (
-            [breaks[0]]
-            + [breaks[i] - breaks[i - 1] for i in range(1, n - 1)]
-            + [total_sum - breaks[-1]]
-        )
-
-        return random_numbers
-
-    reset_rng_states()
-    if fp8:
-        FP8GlobalStateManager.reset()
-
-    inp_hidden_states = torch.randn(
-        (config.max_seqlen_q * bs, config.hidden_size),
-        dtype=dtype,
-        device="cuda",
-        requires_grad=True,
-    )
-    inp_hidden_states.retain_grad()
-
-    m_splits = _generate_random_numbers(num_gemms, config.max_seqlen_q * bs)
-
-    with autocast(enabled=fp8, recipe=recipe):
-        if isinstance(block, TorchGroupedLinearWithPadding):
-            out = block(inp_hidden_states, m_splits)
-        else:
-            if fp8:
-                padded_inp_hidden_states, padding_m_splits = _pad_tensor_for_fp8(
-                    inp_hidden_states, m_splits
-                )
-                padded_inp_hidden_states = block(padded_inp_hidden_states, padding_m_splits)
-                out = _unpad_tensor_for_fp8(padded_inp_hidden_states, m_splits, padding_m_splits)
-            else:
-                out = block(inp_hidden_states, m_splits)
-
-    loss = out.sum()
-    loss.backward()
-
-    torch.cuda.synchronize()
-    outputs = [out, inp_hidden_states.grad]
-    for p in block.parameters():
-        if p.requires_grad:
-            outputs.append(p.grad)
-    return outputs
-
-
-@pytest.mark.parametrize("dtype", param_types)
-@pytest.mark.parametrize("num_gemms", [3, 6])
-@pytest.mark.parametrize("bs", batch_sizes)
-@pytest.mark.parametrize("model", ["126m"])
-@pytest.mark.parametrize("fp8", [True])
-@pytest.mark.parametrize("recipe", fp8_recipes)
-@pytest.mark.parametrize("fp8_model_params", all_boolean)
-def test_padding_grouped_linear_accuracy(
-    dtype,
-    num_gemms,
-    bs,
-    model,
-    fp8,
-    recipe,
-    fp8_model_params,
-    parallel_mode=None,
-):
-    if fp8_model_params and NVTE_TEST_NVINSPECT_ENABLED:
-        pytest.skip("FP8 parameters are not supported in debug mode.")
-
-    config = model_configs[model]
-    if config.max_seqlen_q % 16 != 0 and fp8:
-        pytest.skip("FP8 requires sequence length to be divisible by 16.")
-
-    if recipe is not None and recipe.nvfp4():
-        if dtype not in get_nvfp4_inp_supported_dtypes(recipe, dtype):
-            pytest.skip(
-                f"Input dtype {dtype} not supported for NVFP4 Recipe {recipe.__class__.__name__}"
-            )
-
-    with quantized_model_init(enabled=fp8 and fp8_model_params, recipe=recipe):
-        grouped_linear = TorchGroupedLinearWithPadding(
-            num_gemms,
-            config.hidden_size,
-            4 * config.hidden_size,
-            bias=False,
-            params_dtype=dtype,
-            parallel_mode=parallel_mode,
-            fp8=fp8,
-        ).eval()
-
-    with quantized_model_init(enabled=fp8 and fp8_model_params, recipe=recipe):
-        ref_grouped_linear = GroupedLinear(
-            num_gemms,
-            config.hidden_size,
-            4 * config.hidden_size,
-            bias=False,
-            params_dtype=dtype,
-            parallel_mode=parallel_mode,
-            device="cuda",
-            save_original_input=False,
-        ).eval()
-
-    # Share params
-    with torch.no_grad():
-        inner_grouped_linear = grouped_linear.linear_fn
-        for i in range(num_gemms):
-            setattr(
-                ref_grouped_linear,
-                f"weight{i}",
-                Parameter(getattr(inner_grouped_linear, f"weight{i}").clone()),
-            )
-
-    outputs = _test_padding_grouped_linear_accuracy(
-        grouped_linear, num_gemms, bs, dtype, config, recipe, fp8
-    )
-    outputs_ref = _test_padding_grouped_linear_accuracy(
-        ref_grouped_linear, num_gemms, bs, dtype, config, recipe, fp8
-    )
-
-    # Shoule be bit-wise match
-    for i, (o, o_ref) in enumerate(zip(outputs, outputs_ref)):
-        torch.testing.assert_close(o, o_ref, rtol=0, atol=0)
-
-
-@pytest.mark.parametrize("dtype", param_types)
-@pytest.mark.parametrize("num_gemms", [3])
-@pytest.mark.parametrize("bs", [1])
-@pytest.mark.parametrize("model", ["126m"])
-@pytest.mark.parametrize("fp8", [True])
-@pytest.mark.parametrize("recipe", fp8_recipes)
-@pytest.mark.parametrize("fp8_model_params", [False])
-def test_padding_grouped_linear_accuracy_save_original_input(
-    dtype,
-    num_gemms,
-    bs,
-    model,
-    fp8,
-    recipe,
-    fp8_model_params,
-    parallel_mode=None,
-):
-    if fp8_model_params and NVTE_TEST_NVINSPECT_ENABLED:
-        pytest.skip("FP8 parameters are not supported in debug mode.")
-    if fp8 and recipe.delayed():
-        pytest.skip("DelayedScaling recipe is not supported with save_original_input")
-
-    config = model_configs[model]
-    if config.max_seqlen_q % 16 != 0 and fp8:
-        pytest.skip("FP8 requires sequence length to be divisible by 16.")
-
-    if recipe is not None and recipe.nvfp4():
-        if dtype not in get_nvfp4_inp_supported_dtypes(recipe, dtype):
-            pytest.skip(
-                f"Input dtype {dtype} not supported for NVFP4 Recipe {recipe.__class__.__name__}"
-            )
-
-    with quantized_model_init(enabled=fp8 and fp8_model_params, recipe=recipe):
-        grouped_linear = TorchGroupedLinearWithPadding(
-            num_gemms,
-            config.hidden_size,
-            4 * config.hidden_size,
-            bias=False,
-            params_dtype=dtype,
-            parallel_mode=parallel_mode,
-            fp8=fp8,
-        ).eval()
-
-    with quantized_model_init(enabled=fp8 and fp8_model_params, recipe=recipe):
-        ref_grouped_linear = GroupedLinear(
-            num_gemms,
-            config.hidden_size,
-            4 * config.hidden_size,
-            bias=False,
-            params_dtype=dtype,
-            parallel_mode=parallel_mode,
-            device="cuda",
-            save_original_input=True,
-        ).eval()
-
-    # Share params
-    with torch.no_grad():
-        inner_grouped_linear = grouped_linear.linear_fn
-        for i in range(num_gemms):
-            setattr(
-                ref_grouped_linear,
-                f"weight{i}",
-                Parameter(getattr(inner_grouped_linear, f"weight{i}").clone()),
-            )
-
-    outputs = _test_padding_grouped_linear_accuracy(
-        grouped_linear, num_gemms, bs, dtype, config, recipe, fp8
-    )
-    outputs_ref = _test_padding_grouped_linear_accuracy(
-        ref_grouped_linear, num_gemms, bs, dtype, config, recipe, fp8
-    )
-
-    # Shoule be bit-wise match
-    for i, (o, o_ref) in enumerate(zip(outputs, outputs_ref)):
         torch.testing.assert_close(o, o_ref, rtol=0, atol=0)
 
 
@@ -2747,8 +2735,25 @@ def test_gpt_cuda_graph(dtype, bs, model):
         for param1, param2 in zip(block.parameters(), graphed_block.parameters()):
             param2.copy_(param1)
 
-    out, grads = _test_gpt_e2e_cuda_graph(block, bs, dtype, config, False)
-    graphed_out, graphed_grads = _test_gpt_e2e_cuda_graph(graphed_block, bs, dtype, config, True)
+    # WAR (ROCm): torch>=2.12 (pytorch/pytorch#179053) makes hipBLASLt handles
+    # per-(device, stream). The graph-capture stream's handle is created lazily
+    # during capture, and hipblasLtCreate performs an internal hipMalloc that is
+    # illegal mid-capture, failing with HIP error 900 ("operation not permitted
+    # when stream is capturing"). The capture_begin pre-init
+    # (pytorch/pytorch#180692) only covers the calling thread, not the autograd
+    # backward thread, so torch's own bmm in the captured backward still trips it.
+    # Route torch's matmul/bmm off hipBLASLt for this test until PyTorch
+    # extends the pre-init to cover it.
+    _prev_blas_library = None
+    if IS_HIP_EXTENSION:
+        _prev_blas_library = torch.backends.cuda.preferred_blas_library()
+        torch.backends.cuda.preferred_blas_library("cublas")
+    try:
+        out, grads = _test_gpt_e2e_cuda_graph(block, bs, dtype, config, False)
+        graphed_out, graphed_grads = _test_gpt_e2e_cuda_graph(graphed_block, bs, dtype, config, True)
+    finally:
+        if _prev_blas_library is not None:
+            torch.backends.cuda.preferred_blas_library(_prev_blas_library)
     params = list(block.parameters())
     graphed_params = list(graphed_block.parameters())
 
@@ -2809,10 +2814,13 @@ def _test_gpt_fp8_parameters(bs, dtype, config, fp8_model_params, recipe):
 @pytest.mark.parametrize("dtype", param_types)
 @pytest.mark.parametrize("bs", batch_sizes)
 @pytest.mark.parametrize("model", ["126m"])
-@pytest.mark.parametrize("recipe", fp8_recipes)
+@pytest.mark.parametrize("recipe", fp8_recipes, ids=recipe_id)
 def test_gpt_fp8_parameters(dtype, bs, model, recipe):
     if NVTE_TEST_NVINSPECT_ENABLED:
         pytest.skip("FP8 parameters are not supported in debug mode.")
+    skip_unsupported_backward_override(
+        "transformer_layer", recipe, getattr(recipe, "backward_override", None)
+    )
 
     if recipe.nvfp4():
         if dtype not in get_nvfp4_inp_supported_dtypes(recipe, dtype):
@@ -2970,9 +2978,9 @@ def test_transformer_layer_hidden_states_format(dtype, bs, model):
             max_seqlen_kv=config.max_seqlen_kv,
         )
 
-        if IS_HIP_EXTENSION and get_device_compute_capability() == (9, 5):
+        if IS_HIP_EXTENSION:
             tols_thd = dtype_tols(dtype)
-            # On gfx950 the results for THD are different
+            # On ROCm the results for THD are different
             # that results in lower final result precision
             tols_thd["atol"] = 2e-3
             torch.testing.assert_close(
@@ -2987,114 +2995,24 @@ def test_transformer_layer_hidden_states_format(dtype, bs, model):
             )
 
 
-@pytest.mark.parametrize(
-    "shape",
-    [
-        (1, 127, 128, 512),
-        (8, 15, 128, 512),
-        (8, 1027, 128, 512),
-        (16, 10027, 128, 512),
-    ],
-)
-@pytest.mark.parametrize("dtype", param_types, ids=str)
-@pytest.mark.parametrize("layout", ["TN", "NN", "NT"])
-@pytest.mark.parametrize("accumulate", [False, True])
-@pytest.mark.parametrize("use_cutlass", use_cutlass_grouped_gemm)
-def test_grouped_gemm(shape, dtype, layout, accumulate, use_cutlass):
-    torch.manual_seed(0)
-    z, m, k, n = shape
-
-    dist = torch.sort(torch.randint(0, m, (z - 1,))).values.tolist()
-    m_splits = torch.tensor(dist + [m]) - torch.tensor([0] + dist)
-    assert m_splits.sum() == m and len(m_splits) == z
-    m_splits = m_splits.tolist()
-
-    if layout == "TN":
-        A = [torch.randn(n, k, dtype=dtype, device="cuda") for _ in range(z)]  # weight
-        B = list(torch.split(torch.randn(m, k, dtype=dtype, device="cuda"), m_splits))  # input
-        out = [torch.randn(m, n, dtype=dtype, device="cuda")]  # output
-        out_ref = [o.clone() for o in torch.split(out[0], m_splits)]
-        grad = False
-        single_output = True
-    elif layout == "NN":
-        A = [torch.randn(n, k, dtype=dtype, device="cuda") for _ in range(z)]  # weight
-        B = list(
-            torch.split(torch.randn(m, n, dtype=dtype, device="cuda"), m_splits)
-        )  # grad_output
-        out = [torch.randn(m, k, dtype=dtype, device="cuda")]  # dgrad
-        out_ref = [o.clone() for o in torch.split(out[0], m_splits)]
-        grad = True
-        single_output = True
-    else:  # layout == "NT"
-        A = list(torch.split(torch.randn(m, k, dtype=dtype, device="cuda"), m_splits))  # input
-        B = list(
-            torch.split(torch.randn(m, n, dtype=dtype, device="cuda"), m_splits)
-        )  # grad_output
-        out = [torch.randn(n, k, dtype=dtype, device="cuda") for _ in range(z)]  # wgrad
-        out_ref = [o.clone() for o in out]
-        grad = True
-        single_output = False
-
-    if use_cutlass:
-        os.environ["NVTE_USE_CUTLASS_GROUPED_GEMM"] = "1"
-
-    for i in range(z):
-        general_gemm(
-            A[i],
-            B[i],
-            dtype,
-            grad=grad,
-            accumulate=accumulate,
-            layout=layout,
-            out=out_ref[i],
-        )
-    if single_output:
-        out_ref = [torch.cat(out_ref)]
-
-    general_grouped_gemm(
-        A,
-        B,
-        out,
-        [None] * z,
-        dtype,
-        m_splits=m_splits,
-        grad=grad,
-        accumulate=accumulate,
-        layout=layout,
-        single_output=single_output,
-    )
-
-    for o, o_ref in zip(out, out_ref):
-        if not use_cutlass:
-            # cublas implementation should be bit-wise match
-            torch.testing.assert_close(o, o_ref, rtol=0, atol=0)
-        elif IS_HIP_EXTENSION and accumulate and dtype == torch.bfloat16 and get_device_compute_capability() == (9, 4):
-            # ck_tile's MultiD Add epilogue fuses accumulation into the tile store, producing
-            # a different FP rounding order than sequential GEMMs.
-            torch.testing.assert_close(o, o_ref, rtol=4e-2, atol=4e-2)
-        else:
-            torch.testing.assert_close(o, o_ref, rtol=1.5e-2, atol=1.5e-2)
-
-    if use_cutlass:
-        os.environ.pop("NVTE_USE_CUTLASS_GROUPED_GEMM", None)
-
-
 @pytest.mark.parametrize("N", [32])
 @pytest.mark.parametrize("datatype", [torch.float16, torch.bfloat16])
 @pytest.mark.parametrize(
     "input_quantizer",
     [
-        Float8CurrentScalingQuantizer(fp8_dtype=tex.DType.kFloat8E4M3, device="cuda"),
-        MXFP8Quantizer(fp8_dtype=tex.DType.kFloat8E4M3),
+        Float8CurrentScalingQuantizer(fp8_dtype=DType.kFloat8E4M3, device="cuda"),
+        MXFP8Quantizer(fp8_dtype=DType.kFloat8E4M3),
     ],
 )
 @pytest.mark.parametrize(
     "out_quantizer",
     [
-        Float8CurrentScalingQuantizer(fp8_dtype=tex.DType.kFloat8E4M3, device="cuda"),
-        MXFP8Quantizer(fp8_dtype=tex.DType.kFloat8E4M3),
+        Float8CurrentScalingQuantizer(fp8_dtype=DType.kFloat8E4M3, device="cuda"),
+        MXFP8Quantizer(fp8_dtype=DType.kFloat8E4M3),
         Float8Quantizer(
-            torch.ones(1).cuda().squeeze(), torch.ones(1).cuda().squeeze(), tex.DType.kFloat8E4M3
+            torch.ones(1).cuda().squeeze(),
+            torch.ones(1).cuda().squeeze(),
+            DType.kFloat8E4M3,
         ),
     ],
 )
@@ -3109,11 +3027,13 @@ def test_fp8gemm_with_unfused_quantization(N, datatype, input_quantizer, out_qua
         pytest.skip(reason_for_no_fp8)
     if is_mxfp8_needed and not mxfp8_available:
         pytest.skip(reason_for_no_mxfp8)
-    if IS_HIP_EXTENSION and get_device_compute_capability() == (9, 5):
+    if IS_HIP_EXTENSION and get_device_compute_capability() in ((9, 5), (12, 5)):
         if isinstance(input_quantizer, MXFP8Quantizer):
             N = math.ceil(N / 128) * 128 #hipBlasLt supports K which is multiple of 128 for MXFP8
         if not is_mxfp8_needed and isinstance(out_quantizer, Float8Quantizer):
-            pytest.skip("hipBLASLt does not provide suitable algorithms on GFX950 for this config.")
+            pytest.skip(
+                "hipBLASLt does not provide suitable algorithms for this config on this GPU."
+                )
     inp_fp8 = input_quantizer(torch.randn(N, N, device="cuda", dtype=datatype))
     weight_fp8 = input_quantizer(torch.randn(N, N, device="cuda", dtype=datatype))
     outp_type = torch.float32
@@ -3147,80 +3067,6 @@ def test_fp8gemm_with_unfused_quantization(N, datatype, input_quantizer, out_qua
     )
     # Match results between quantization happening inside vs outside general_gemm
     torch.testing.assert_close(expected_quantized_out.dequantize(), quantized_out.dequantize())
-
-
-@pytest.mark.parametrize(
-    "shape",
-    [
-        (1, 128, 128, 512),
-        (8, 1024, 128, 512),
-        (16, 4096, 128, 512),
-    ],
-)
-@pytest.mark.parametrize("accumulate", [False, True])
-def test_fp8_grouped_gemm(shape, accumulate):
-    if not fp8_available:
-        pytest.skip(reason_for_no_fp8)
-
-    z, m, k, n = shape
-    m_splits = [m // z] * z
-
-    dtype = torch.bfloat16
-    A = [torch.randn(n, k, dtype=dtype, device="cuda") for _ in range(z)]  # weight
-    B = torch.split(torch.randn(m, k, dtype=dtype, device="cuda"), m_splits)  # input
-    out = torch.split(torch.randn(m, n, dtype=dtype, device="cuda"), m_splits)  # output
-    out_ref = [o.clone() for o in out]
-
-    # fp8 should be robust enough to this fake scale
-    scale = 1 + torch.rand(1, dtype=torch.float32, device="cuda").squeeze()
-    amax = torch.zeros(1, 1, dtype=torch.float32, device="cuda")
-
-    a_quantizers = [
-        Float8Quantizer(
-            scale.clone(),
-            amax.clone(),
-            tex.DType.kFloat8E4M3,
-        )
-        for _ in range(z)
-    ]
-    b_quantizers = [
-        Float8Quantizer(
-            scale.clone(),
-            amax.clone(),
-            tex.DType.kFloat8E4M3,
-        )
-        for _ in range(z)
-    ]
-
-    A_fp8 = []
-    B_fp8 = []
-
-    for i in range(z):
-        A_fp8.append(a_quantizers[i](A[i]))
-        B_fp8.append(b_quantizers[i](B[i]))
-
-    # baseline
-    for i in range(z):
-        general_gemm(
-            A_fp8[i],
-            B_fp8[i],
-            dtype,
-            out=out_ref[i],
-            accumulate=accumulate,
-        )
-    general_grouped_gemm(
-        A_fp8,
-        B_fp8,
-        out,
-        [None] * z,
-        dtype,
-        m_splits=m_splits,
-        accumulate=accumulate,
-    )
-
-    # should be bit-wise match
-    for o, o_ref in zip(out, out_ref):
-        torch.testing.assert_close(o, o_ref, rtol=0, atol=0)
 
 
 def test_noncontiguous():

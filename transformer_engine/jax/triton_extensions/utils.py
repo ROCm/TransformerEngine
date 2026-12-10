@@ -1,3 +1,5 @@
+# This file was modified for portability to AMDGPU
+# Copyright (c) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2022-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 #
 # See LICENSE for license information.
@@ -28,17 +30,41 @@ Environment Variables:
         pytorch-triton for JAX Triton kernels (suppresses warnings). This is
         useful when both JAX and PyTorch are installed in the same environment.
         Default is "0".
+    NVTE_JAX_ENFORCE_TRITON_AUTOTUNING: If set to "1", raise a RuntimeError when
+        the installed JAX is too old to safely run TritonAutotunedKernelCall
+        (jax-ml/jax#35218) instead of silently falling back to non-autotuned
+        dispatch. Useful for CI or debugging to ensure autotuning is active.
+        Default is "0" (silent compatibility fallback).
+    NVTE_JAX_TRITON_PREWARM: ROCm only. If set to "0", do not load each kernel from
+        a single device before returning from lowering. The load works around a race
+        in the ROCm plugin, which unlinks the HSACO it was handed before locking its
+        module cache. Default is "1" (runs when more than one local device is visible).
 """
 
 import hashlib
 import os
+import tempfile
+import threading
 import warnings
-from typing import Any, Callable, Mapping
+from typing import Any, Callable, Mapping, Optional
 import zlib
 
+from packaging import version
+
 from jax import core
+from jaxlib.mlir import ir
 import jax
 import jax.numpy as jnp
+
+from ..version_utils import (
+    TRITON_AUTOTUNED_INPUT_OUTPUT_ALIAS_MIN_JAX_VERSION,
+    TRITON_EXTENSION_CUDA_GRAPH_MIN_JAX_VERSION,
+    TRITON_EXTENSION_MIN_JAX_VERSION,
+    is_triton_autotuned_alias_safe,
+    is_triton_extension_supported,
+    jax_version_meet_requirement,
+)
+from ..util import is_hip_extension
 
 
 # Placeholder package version on PyPI that should never be used
@@ -122,7 +148,13 @@ def _check_triton_compatibility():
             "If you don't need Triton, use transformer_engine.jax.cpp_extensions instead."
         )
 
-    use_pytorch_triton_explicit = bool(int(os.environ.get("NVTE_USE_PYTORCH_TRITON", "0")))
+    val = os.environ.get("NVTE_USE_PYTORCH_TRITON", "0")
+    try:
+        use_pytorch_triton_explicit = bool(int(val))
+    except ValueError as e:
+        raise ValueError(
+            f"NVTE_USE_PYTORCH_TRITON must be an integer (0 or 1), got: {val!r}"
+        ) from e
 
     if is_pytorch_triton:
         if use_pytorch_triton_explicit:
@@ -148,11 +180,29 @@ def _check_triton_compatibility():
 # Perform compatibility check and get triton info
 _TRITON_VERSION, _IS_PYTORCH_TRITON = _check_triton_compatibility()
 
+# Enforce minimum JAX version before importing gpu_triton.  The segfault on old
+# jaxlib occurs at Triton kernel dispatch time, not at import time, so gpu_triton
+# itself is safe to import on older jaxlib.  The guard is placed here (before the
+# import) as a belt-and-suspenders measure so that if the import behaviour ever
+# changes, we still fail fast with a clear error rather than a cryptic crash.
+if not is_triton_extension_supported():
+    raise RuntimeError(
+        f"JAX >= {TRITON_EXTENSION_MIN_JAX_VERSION} required for "
+        "transformer_engine.jax.triton_extensions. "
+        "Triton kernel dispatch segfaults with older jaxlib. "
+        f"Current jax version: {jax.__version__}. "
+        "Please upgrade: pip install --upgrade jax jaxlib. "
+        "If you don't need Triton, use transformer_engine.jax.cpp_extensions instead."
+    )
+
 try:
     from jax._src.lib import gpu_triton
     from triton.compiler import compiler as tc
-    from triton.backends.nvidia import compiler as cb
     from triton.runtime import autotuner
+
+    if not is_hip_extension():
+        # A Triton built for AMD only ships no triton/backends/nvidia.
+        from triton.backends.nvidia import compiler as cb
 except ImportError as e:
     raise ImportError(
         "Triton is required for transformer_engine.jax.triton_extensions. "
@@ -165,6 +215,94 @@ __all__ = ["triton_call_lowering", "get_triton_info"]
 
 # Triton kernel cache (module-level, shared across all kernels)
 _TRITON_KERNEL_CACHE = {}
+
+# Process-scoped temp dir for ROCm HSACO blobs (removed at interpreter exit).
+_HSACO_TMPDIR = None
+_HSACO_TMPDIR_LOCK = threading.Lock()
+
+# Prewarm state (ROCm only; see _prewarm_kernel_call).
+_PREWARM_PRIM = None
+_PREWARM_PRIM_LOCK = threading.Lock()
+_PREWARMED = set()
+_PREWARM_KEY_LOCKS = {}
+_PREWARM_REGISTRY_LOCK = threading.Lock()
+
+
+def _reset_state_after_fork():
+    """Reset fork-unsafe module state in a child process."""
+    global _HSACO_TMPDIR, _HSACO_TMPDIR_LOCK, _PREWARM_PRIM_LOCK, _PREWARM_REGISTRY_LOCK
+    _HSACO_TMPDIR_LOCK = threading.Lock()
+    _PREWARM_PRIM_LOCK = threading.Lock()
+    _PREWARM_REGISTRY_LOCK = threading.Lock()
+    _PREWARM_KEY_LOCKS.clear()
+    # Detach first: dropping the last reference would delete the parent's directory.
+    if _HSACO_TMPDIR is not None:
+        _HSACO_TMPDIR._finalizer.detach()  # pylint: disable=protected-access
+        _HSACO_TMPDIR = None
+    # The plugin's module cache is not inherited, so nothing here is loaded yet.
+    _PREWARMED.clear()
+
+
+if is_hip_extension() and hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_reset_state_after_fork)
+
+
+def _hsaco_dir():
+    """Return a process-scoped temp directory for HSACO blobs (created lazily)."""
+    global _HSACO_TMPDIR
+    with _HSACO_TMPDIR_LOCK:
+        if _HSACO_TMPDIR is None:
+            _HSACO_TMPDIR = tempfile.TemporaryDirectory(  # pylint: disable=consider-using-with
+                prefix="te_jax_hsaco_"
+            )
+        return _HSACO_TMPDIR.name
+
+
+def _prewarm_primitive():
+    """Primitive that re-emits an already-built Triton custom call for prewarming."""
+    global _PREWARM_PRIM
+    from jax.extend.core import Primitive
+    from jax.interpreters import mlir
+
+    with _PREWARM_PRIM_LOCK:
+        if _PREWARM_PRIM is None:
+            prim = Primitive("te_triton_prewarm")
+            prim.multiple_results = True
+            prim.def_abstract_eval(lambda *_, out_avals, rule: out_avals)
+            mlir.register_lowering(prim, lambda ctx, *args, out_avals, rule: rule(ctx, *args))
+            _PREWARM_PRIM = prim
+        return _PREWARM_PRIM
+
+
+def _prewarm_kernel_call(ctx, rule, key):
+    """Load a kernel into the ROCm plugin from a single device."""
+    with _PREWARM_REGISTRY_LOCK:
+        key_lock = _PREWARM_KEY_LOCKS.setdefault(key, threading.Lock())
+    with key_lock:
+        if key in _PREWARMED:
+            return
+        try:
+            _prewarm_launch(ctx, rule)
+        finally:
+            # On failure too: a persistent cause would never succeed and would re-warn.
+            _PREWARMED.add(key)
+
+
+def _prewarm_launch(ctx, rule):
+    """Launch the kernel once and swallow any failure."""
+    try:
+        prim = _prewarm_primitive()
+        device = jax.local_devices()[0]
+        operands = [
+            jax.device_put(jnp.zeros(aval.shape, aval.dtype), device) for aval in ctx.avals_in
+        ]
+        out_avals = tuple(core.ShapedArray(a.shape, a.dtype) for a in ctx.avals_out)
+        # pylint: disable-next=unexpected-keyword-arg,missing-kwoa
+        launch = jax.jit(lambda *xs: prim.bind(*xs, out_avals=out_avals, rule=rule))
+        jax.block_until_ready(launch(*operands))
+    except Exception as e:  # pylint: disable=broad-except
+        # Prewarming is an optimization; a failure here must not break the real compile.
+        warnings.warn(f"Triton kernel prewarm failed ({type(e).__name__}: {e})", RuntimeWarning)
 
 
 def get_triton_info():
@@ -185,7 +323,13 @@ def get_triton_info():
         if info['is_pytorch_triton']:
              print("Using pytorch-triton - compatible with both PyTorch and JAX")
     """
-    env_acknowledged = bool(int(os.environ.get("NVTE_USE_PYTORCH_TRITON", "0")))
+    val = os.environ.get("NVTE_USE_PYTORCH_TRITON", "0")
+    try:
+        env_acknowledged = bool(int(val))
+    except ValueError as e:
+        raise ValueError(
+            f"NVTE_USE_PYTORCH_TRITON must be an integer (0 or 1), got: {val!r}"
+        ) from e
 
     return {
         "version": _TRITON_VERSION,
@@ -237,23 +381,29 @@ def compile_triton(
     compute_capability: int,
     enable_fp_fusion: bool = False,
 ):
-    """Compile a Triton kernel to PTX.
+    """Compile a Triton or Gluon kernel to a GPU binary (PTX on CUDA, HSACO on ROCm).
 
     Kernels are cached to avoid recompilation.
 
     Args:
-        kernel_fn: Triton kernel function (decorated with @triton.jit)
+        kernel_fn: Triton (@triton.jit) or Gluon (@gluon.jit) kernel function
         signature: Dict mapping arg names to types (e.g., {"x_ptr": "*fp32", "n": "i32"})
         constants: Dict of compile-time constants
         num_warps: Number of warps per block
         num_stages: Number of pipeline stages
         num_ctas: Number of CTAs (cooperative thread arrays)
-        compute_capability: CUDA compute capability
+        compute_capability: CUDA compute capability (CUDA only; ignored on ROCm, whose
+            target is auto-detected from the active GPU)
         enable_fp_fusion: Enable FP fusion optimizations (default False for accuracy)
 
     Returns:
         TritonKernel object for JAX
     """
+    # Backend (CUDA/ROCm) and kernel flavor (Triton/Gluon); only the source and
+    # compile options differ, the resulting binary is handled the same way.
+    is_hip = is_hip_extension()
+    is_gluon = hasattr(kernel_fn, "is_gluon") and kernel_fn.is_gluon()
+
     # Create cache key
     cache_key = hashlib.md5(
         str(
@@ -266,6 +416,8 @@ def compile_triton(
                 num_ctas,
                 enable_fp_fusion,
                 compute_capability,
+                is_hip,
+                is_gluon,
             )
         ).encode()
     ).hexdigest()
@@ -273,45 +425,94 @@ def compile_triton(
     if cache_key in _TRITON_KERNEL_CACHE:
         return _TRITON_KERNEL_CACHE[cache_key]
 
-    # Compile kernel
-    options = cb.CUDAOptions(
-        num_warps=num_warps,
-        num_stages=num_stages,
-        num_ctas=num_ctas,
-        cluster_dims=(1, 1, 1),
-        debug=False,
-        enable_fp_fusion=enable_fp_fusion,
-    )
-
     # Mark constants as constexpr in signature
     signature_with_constexpr = dict(signature)
     for const_name in constants.keys():
         if const_name in signature_with_constexpr:
             signature_with_constexpr[const_name] = "constexpr"
 
-    src = tc.ASTSource(
-        fn=kernel_fn,
-        constexprs=constants,
-        signature=signature_with_constexpr,
-    )
+    if is_hip:
+        # ROCm: active GPU target (gfx arch + its native warp size); HSACO binary.
+        import triton
+        from triton.compiler import make_backend
 
-    compiled = tc.compile(
-        src,
-        target=tc.GPUTarget("cuda", compute_capability, 32),
-        options=options.__dict__,
-    )
+        target = triton.runtime.driver.active.get_current_target()
+        backend = make_backend(target)
+        options = backend.parse_options(
+            {
+                "num_warps": num_warps,
+                "num_ctas": num_ctas,
+                "num_stages": num_stages,
+                "warp_size": target.warp_size,
+                "enable_fp_fusion": enable_fp_fusion,
+            }
+        )
+        binary_key = backend.binary_ext
+    else:
+        cuda_option_kwargs = {}
+        if version.parse(_TRITON_VERSION) < version.parse("3.6.0"):
+            cuda_option_kwargs["cluster_dims"] = (1, 1, 1)
+        # cb is bound whenever this branch runs; see the guarded import above.
+        options = cb.CUDAOptions(  # pylint: disable=possibly-used-before-assignment
+            num_warps=num_warps,
+            num_stages=num_stages,
+            num_ctas=num_ctas,
+            debug=False,
+            enable_fp_fusion=enable_fp_fusion,
+            **cuda_option_kwargs,
+        )
+        target = tc.GPUTarget("cuda", compute_capability, 32)
+        binary_key = "ptx"
+
+    # Gluon uses GluonASTSource, which (unlike ASTSource) requires every constexpr
+    # parameter to be listed in the signature.
+    if is_gluon:
+        try:
+            from triton.experimental.gluon._runtime import GluonASTSource
+        except ImportError as exc:
+            raise ImportError(
+                "A Gluon kernel was passed but GluonASTSource is unavailable in this "
+                "Triton build (triton.experimental.gluon._runtime). Upgrade to a Triton "
+                "version that ships Gluon, or pass a @triton.jit kernel instead."
+            ) from exc
+
+        gluon_signature = dict(signature_with_constexpr)
+        for name in kernel_fn.arg_names:
+            if name not in gluon_signature and name in constants:
+                gluon_signature[name] = "constexpr"
+
+        src = GluonASTSource(
+            fn=kernel_fn,
+            constexprs=constants,
+            signature=gluon_signature,
+        )
+    else:
+        src = tc.ASTSource(
+            fn=kernel_fn,
+            constexprs=constants,
+            signature=signature_with_constexpr,
+        )
+
+    compiled = tc.compile(src, target=target, options=options.__dict__)
+
+    # The plugin's HIP branch takes a filename, not the blob; it reads the file once, unlinks it,
+    # and serves every later launch from its own cache.
+    binary = compiled.asm[binary_key]
+    if is_hip:
+        fd, hsaco_path = tempfile.mkstemp(suffix=".hsaco", dir=_hsaco_dir())
+        with os.fdopen(fd, "wb") as f:
+            f.write(binary)
+        binary = hsaco_path
 
     # Create kernel object for JAX
     # From jax/jaxlib/gpu/triton_kernels.cc:
-    from packaging import version
-
     if version.parse(jax.__version__) >= version.parse("0.8.2"):
         kernel = gpu_triton.TritonKernel(
             compiled.name,  # arg0: kernel_name (str)
             num_warps,  # arg1: num_warps (int)
             num_ctas,  # arg2: num_ctas (int)
             compiled.metadata.shared,  # arg3: shared_mem_bytes (int)
-            compiled.asm["ptx"],  # arg4: ptx (str)
+            binary,  # arg4: ptx (str)
             "",  # arg5: ttir (str) - empty
             compute_capability,  # arg6: compute_capability (int)
         )
@@ -320,7 +521,7 @@ def compile_triton(
             compiled.name,
             num_warps,
             compiled.metadata.shared,
-            compiled.asm["ptx"],
+            binary,
             "",  # ttir
             compute_capability,
             1,
@@ -339,6 +540,8 @@ def triton_call_lowering(
     grid,
     input_output_aliases: Mapping[int, int] = None,
     constexprs: Mapping[str, Any] = None,
+    num_warps: Optional[int] = None,
+    num_stages: Optional[int] = None,
 ):
     """Helper for MLIR lowering that calls a Triton kernel.
 
@@ -346,13 +549,27 @@ def triton_call_lowering(
 
     Args:
         ctx: MLIR lowering context
-        kernel_fn: Triton kernel function
+        kernel_fn: Triton (@triton.jit) or Gluon (@gluon.jit) kernel, optionally
+                    wrapped with @triton.autotune
         *array_args: Input arrays (from ctx)
-        grid: Grid dimensions (int or tuple)
+        grid: Grid dimensions. May be either:
+            - an int or tuple (fixed grid for every config), or
+            - a callable ``meta -> int|tuple`` (evaluated per autotune config).
+
+            Use the callable form for autotuned kernels whose grid depends on
+            ``BLOCK_SIZE`` (or any other autotuned constexpr); otherwise the
+            launch grid will not match the autotuner-selected config and the
+            kernel will either over-launch (waste) or under-cover. ``meta`` is
+            the merged dict ``{**constexprs, **config.kwargs}`` for the chosen
+            config — the same convention as jax-triton's ``triton_call``.
         input_output_aliases: Mapping of input to output aliases
         constexprs: Compile-time constants for the kernel. This includes both
                     tl.constexpr arguments AND scalar runtime arguments (like
                     num_tokens, strides) that are known at JAX trace time.
+        num_warps: Warps per block for non-autotuned kernels (required for Gluon
+                    layouts; default 4). Ignored when autotuned.
+        num_stages: Pipeline stages for non-autotuned kernels (default 3). Ignored
+                    when autotuned.
 
     Returns:
         MLIR lowering result
@@ -362,13 +579,12 @@ def triton_call_lowering(
         def lowering(ctx, x, *, block_size):
             from ..triton_extensions import triton_call_lowering
             n = ctx.avals_in[0].size
+
+            def grid(meta):
+                return (triton.cdiv(n, meta["BLOCK_SIZE"]),)
+
             return triton_call_lowering(
-                ctx, my_kernel, x,
-                grid=(triton.cdiv(n, block_size),),
-                constexprs={
-                    "n_elements": n,  # scalar arg (not tl.constexpr in kernel)
-                    "BLOCK_SIZE": block_size,  # tl.constexpr arg
-                },
+                ctx, my_kernel, x, grid=grid, constexprs={"n_elements": n},
             )
     """
     # Get compute capability using gpu_triton
@@ -389,27 +605,74 @@ def triton_call_lowering(
     tensor_arg_names = [n for n in arg_names if n not in constexpr_names]
     signature = {n: get_triton_dtype(a) for n, a in zip(tensor_arg_names, all_avals)}
 
-    # Normalize grid to 3D
-    if isinstance(grid, int):
-        grid_tuple = (grid, 1, 1)
-    elif len(grid) == 1:
-        grid_tuple = (grid[0], 1, 1)
-    elif len(grid) == 2:
-        grid_tuple = (grid[0], grid[1], 1)
-    else:
-        grid_tuple = grid[:3]
-
-    # Default values for the kernel
-    actual_kernel_fn = kernel_fn
-    num_warps = 32
-    num_stages = (
-        1  # TODO(Phuong): consider if it is beneficial to expose num_warps, num_stages, num_ctas
+    assert callable(grid) or isinstance(grid, tuple), (
+        "Argument 'grid' must be a tuple or a callable but received: "
+        f"type={type(grid)}, value={grid}"
     )
+
+    # Normalize grid to 3D. When `grid` is a callable, defer evaluation until
+    # we know the per-config meta (so each autotune config gets its own grid,
+    # matching jax-triton's behavior).
+    def _normalize_grid(grid_tuple):
+        if isinstance(grid_tuple, int):
+            return (grid_tuple, 1, 1)
+        if len(grid_tuple) == 1:
+            return (grid_tuple[0], 1, 1)
+        if len(grid_tuple) == 2:
+            return (grid_tuple[0], grid_tuple[1], 1)
+        return tuple(grid_tuple[:3])
+
+    grid_callable = grid if callable(grid) else None
+    if grid_callable is None:
+        grid_tuple = _normalize_grid(grid)
+    else:
+        grid_tuple = None  # evaluated per-config below
+
+    # Default kernel launch parameters. These apply to non-autotuned kernels
+    # and as a fallback when an autotuned config doesn't specify them. Values
+    # match Triton's own `triton.Config` defaults (num_warps=4, num_stages=3,
+    # num_ctas=1) and jax-triton's `get_or_create_triton_kernel`. Using a
+    # larger default (e.g. num_warps=32) over-provisions threads per block,
+    # which slashes SM occupancy on non-autotuned kernels — measured as an 8×
+    # slowdown on `_make_chunk_sort_map_kernel` vs jax-triton.
+    # Gluon layouts need a matching num_warps, so an explicit value from the
+    # caller wins over the default.
+    actual_kernel_fn = kernel_fn
+    if num_warps is None:
+        num_warps = 4
+    if num_stages is None:
+        num_stages = 3
     num_ctas = 1
     kernel_constexprs = constexprs if constexprs is not None else {}
 
-    # Handle autotuned kernels - compile all configs
+    # Handle autotuned kernels - compile all configs.
+    # On JAX < TRITON_AUTOTUNED_INPUT_OUTPUT_ALIAS_MIN_JAX_VERSION the save/restore
+    # loop in TritonAutotunedKernelCall is buggy (jax-ml/jax#35218).  Fall back to a
+    # single non-autotuned dispatch for compatibility.  Set
+    # NVTE_JAX_ENFORCE_TRITON_AUTOTUNING=1 to raise an error instead, prompting the
+    # user to upgrade JAX for improved performance.
     is_autotuned = isinstance(kernel_fn, autotuner.Autotuner)
+    used_autotuned_launch = False
+    if is_autotuned and not is_triton_autotuned_alias_safe():
+        val = os.environ.get("NVTE_JAX_ENFORCE_TRITON_AUTOTUNING", "0")
+        try:
+            enforce = bool(int(val))
+        except ValueError as e:
+            raise ValueError(
+                f"NVTE_JAX_ENFORCE_TRITON_AUTOTUNING must be an integer (0 or 1), got: {val!r}"
+            ) from e
+        if enforce:
+            raise RuntimeError(
+                "NVTE_JAX_ENFORCE_TRITON_AUTOTUNING=1 requires JAX >= "
+                f"{TRITON_AUTOTUNED_INPUT_OUTPUT_ALIAS_MIN_JAX_VERSION} (stable) or a "
+                "post-2026-03-17 nightly for safe Triton autotuning (jax-ml/jax#35218). "
+                f"Current JAX version: {jax.__version__}. "
+                "Upgrade: pip install --upgrade jax jaxlib"
+            )
+        # Compatibility fallback: disable autotuning on old JAX to avoid
+        # CUDA_ERROR_INVALID_VALUE from the unfixed save/restore loop.
+        is_autotuned = False
+
     if is_autotuned:
         # Compile all configs for runtime selection
         kernel_calls = []
@@ -421,8 +684,10 @@ def triton_call_lowering(
             config_num_stages = config.num_stages if config.num_stages is not None else num_stages
             config_num_ctas = config.num_ctas if config.num_ctas is not None else num_ctas
 
-            # Merge config kwargs with user constexprs
-            config_constexprs = {**config.kwargs, **(constexprs if constexprs else {})}
+            # Config kwargs (e.g. BLOCK_SIZE) take priority over caller constexprs so that
+            # each autotuning candidate actually compiles with its own BLOCK_SIZE rather than
+            # having the caller-supplied grid BLOCK_SIZE override every config.
+            config_constexprs = {**(constexprs if constexprs else {}), **config.kwargs}
 
             # Compile this config
             config_kernel = compile_triton(
@@ -441,37 +706,60 @@ def triton_call_lowering(
             for _ in list(ctx.avals_in) + list(ctx.avals_out):
                 config_params.append(gpu_triton.create_array_parameter(0, 16))
 
+            # Per-config grid: evaluate `grid(meta)` if grid is a callable so
+            # the launch shape matches this config's BLOCK_SIZE (etc.).
+            if grid_callable is not None:
+                config_grid = _normalize_grid(grid_callable(config_constexprs))
+            else:
+                config_grid = grid_tuple
+
             config_call = gpu_triton.TritonKernelCall(
                 config_kernel,
-                grid_tuple[0],
-                grid_tuple[1],
-                grid_tuple[2],
+                config_grid[0],
+                config_grid[1],
+                config_grid[2],
                 config_params,
             )
 
             kernel_calls.append((config_call, str(config)))
 
-        # IMPORTANT: We pass an empty tuple for input_output_aliases_with_sizes.
-        #
-        # Background:
-        # 1. jax.ffi.ffi_lowering(operand_output_aliases=...) is a HINT to XLA that an
-        #    output can reuse an input's buffer. XLA may or may not honor this.
-        # 2. TritonAutotunedKernelCall's input_output_aliases_with_sizes triggers
-        #    save/restore logic during autotuning (see jaxlib/gpu/triton_kernels.cc:630-701).
-        #
-        # The problem: The save phase (triton_kernels.cc:632) only saves if buffers[input_idx] == buffers[output_idx],
-        # but the restore phase (triton_kernels.cc:697-700) unconditionally iterates over all aliases and tries
-        # to access input_copies[input_idx]. If XLA didn't actually alias the buffers, input_copies[input_idx] doesn't exist, creating an empty vector whose .data() returns nullptr, causing CUDA_ERROR_INVALID_VALUE during the restore memcpy.
-        #
-        # WAR: Don't pass aliases to TritonAutotunedKernelCall.
+        input_output_aliases_with_sizes = ()
+        if input_output_aliases:
+            # JAX version is guaranteed >= TRITON_AUTOTUNED_INPUT_OUTPUT_ALIAS_MIN_JAX_VERSION
+            # here — verified by the upfront check that set is_autotuned.
+            num_inputs = len(ctx.avals_in)
+            aliases = []
+            for input_idx, output_idx in input_output_aliases.items():
+                aval = ctx.avals_in[input_idx]
+                size_bytes = aval.size * jnp.dtype(aval.dtype).itemsize
+                # AutotunedKernelCall expects buffer indices (inputs + outputs).
+                buffer_output_idx = num_inputs + output_idx
+                aliases.append((input_idx, buffer_output_idx, size_bytes))
+            input_output_aliases_with_sizes = tuple(aliases)
+
         kernel_call = gpu_triton.TritonAutotunedKernelCall(
             f"{actual_kernel_fn.__name__}_autotuned",
             kernel_calls,
-            (),  # Empty to avoid buggy save/restore in jaxlib/gpu/triton_kernels.cc
+            input_output_aliases_with_sizes,
         )
+        used_autotuned_launch = True
 
     else:
-        # Regular kernel: compile single config
+        # Regular kernel: compile single config.
+        # If the kernel is an Autotuner but JAX is too old for safe autotuning, unwrap
+        # it and use the first config's kwargs (user constexprs take priority via dict merge).
+        if isinstance(kernel_fn, autotuner.Autotuner):
+            actual_kernel_fn = kernel_fn.fn
+            if kernel_fn.configs:
+                first_cfg = kernel_fn.configs[0]
+                # user constexprs override config kwargs (so stride / size scalars win)
+                kernel_constexprs = {**first_cfg.kwargs, **(constexprs or {})}
+                num_warps = first_cfg.num_warps if first_cfg.num_warps is not None else num_warps
+                num_stages = (
+                    first_cfg.num_stages if first_cfg.num_stages is not None else num_stages
+                )
+                num_ctas = first_cfg.num_ctas if first_cfg.num_ctas is not None else num_ctas
+
         kernel = compile_triton(
             actual_kernel_fn,
             signature,
@@ -487,11 +775,18 @@ def triton_call_lowering(
         for _ in list(ctx.avals_in) + list(ctx.avals_out):
             kernel_params.append(gpu_triton.create_array_parameter(0, 16))
 
+        # Non-autotuned dispatch: evaluate `grid(meta)` once with the merged
+        # constexprs (which already reflect the single config we'll launch).
+        if grid_callable is not None:
+            single_grid = _normalize_grid(grid_callable(kernel_constexprs))
+        else:
+            single_grid = grid_tuple
+
         kernel_call = gpu_triton.TritonKernelCall(
             kernel,
-            grid_tuple[0],
-            grid_tuple[1],
-            grid_tuple[2],
+            single_grid[0],
+            single_grid[1],
+            single_grid[2],
             kernel_params,
         )
 
@@ -503,12 +798,31 @@ def triton_call_lowering(
     else:
         ffi_operand_output_aliases = None
 
-    # Use JAX FFI lowering with compressed protobuf
-    rule = jax.ffi.ffi_lowering(
-        "triton_kernel_call",  # Custom call target registered in gpu_triton.py
-        api_version=2,
-        backend_config=zlib.compress(call_proto),
-        operand_output_aliases=ffi_operand_output_aliases,
-    )
+    compressed_call_proto = zlib.compress(call_proto)
+    if not used_autotuned_launch and jax_version_meet_requirement(
+        TRITON_EXTENSION_CUDA_GRAPH_MIN_JAX_VERSION
+    ):
+        # Rebuilt per call: an MLIR attribute belongs to the context that made it.
+        def rule(lowering_ctx, *operands, **params):
+            return jax.ffi.ffi_lowering(
+                "triton_kernel_call_ffi",
+                backend_config={"opaque": ir.StringAttr.get(compressed_call_proto)},
+                operand_output_aliases=ffi_operand_output_aliases,
+            )(lowering_ctx, *operands, **params)
+
+    else:
+        rule = jax.ffi.ffi_lowering(
+            "triton_kernel_call",  # Custom call target registered in gpu_triton.py
+            api_version=2,
+            backend_config=compressed_call_proto,
+            operand_output_aliases=ffi_operand_output_aliases,
+        )
+
+    if (
+        is_hip_extension()
+        and len(jax.local_devices()) > 1
+        and os.environ.get("NVTE_JAX_TRITON_PREWARM", "1") != "0"
+    ):
+        _prewarm_kernel_call(ctx, rule, hashlib.md5(compressed_call_proto).hexdigest())
 
     return rule(ctx, *array_args)

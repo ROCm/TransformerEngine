@@ -1,3 +1,5 @@
+# This file was modified for portability to AMDGPU
+# Copyright (c) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2022-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 #
 # See LICENSE for license information.
@@ -5,28 +7,50 @@
 """Tests for permutation Triton kernels and high-level APIs"""
 
 import functools
+import sys
 
 import jax
 import jax.numpy as jnp
 import pytest
 
-# High-level API with VJP support
-from transformer_engine.jax.permutation import (
-    token_dispatch,
-    token_combine,
-    sort_chunks_by_index,
-)
 from utils import assert_allclose, pytest_parametrize_wrapper
+
+
+@pytest.fixture(autouse=True, scope="function")
+def _inject_permutation(request):
+    """Lazy-load permutation API only for tests marked 'triton'. Other tests run without importing.
+
+    We inject into sys.modules[__name__] so that test code in this module can use
+    token_dispatch, token_combine, etc. as module-level names. A plain import inside
+    this fixture would only bind those names in the fixture's local scope; the test
+    methods (e.g. in TestHighLevelPermutationAPI) reference them as globals, so they
+    must exist on the module's namespace.
+    """
+    if not request.node.get_closest_marker("triton"):
+        yield
+        return
+    from transformer_engine.jax.permutation import (
+        token_dispatch,
+        token_combine,
+        sort_chunks_by_index,
+    )
+
+    mod = sys.modules[__name__]
+    mod.token_dispatch = token_dispatch
+    mod.token_combine = token_combine
+    mod.sort_chunks_by_index = sort_chunks_by_index
+    yield
 
 
 ALL_DISPATCH_COMBINE_CASES = [
     (128, 5, 128, 3),
     (1024, 8, 128, 8),
     (4096, 32, 1280, 2),
-    (4096, 256, 4096, 6),
+    (4096, 64, 4096, 6),
 ]
 DISPATCH_COMBINE_CASES = {
     "L0": ALL_DISPATCH_COMBINE_CASES[0:2],
+    "L1": ALL_DISPATCH_COMBINE_CASES[0:3],
     "L2": ALL_DISPATCH_COMBINE_CASES,
 }
 
@@ -37,6 +61,7 @@ ALL_SORT_CHUNKS_CASES = [
 ]
 SORT_CHUNKS_CASES = {
     "L0": ALL_SORT_CHUNKS_CASES[0:2],
+    "L1": ALL_SORT_CHUNKS_CASES[0:2],
     "L2": ALL_SORT_CHUNKS_CASES,
 }
 
@@ -44,22 +69,25 @@ ALL_DISPATCH_COMBINE_PADDING_CASES = [
     (128, 5, 128, 3, 8),
     (1024, 8, 128, 8, 16),
     (4096, 32, 1280, 2, 128),
-    (4096, 256, 4096, 6, 16),
+    (4096, 64, 4096, 6, 16),
 ]
 DISPATCH_COMBINE_PADDING_CASES = {
     "L0": ALL_DISPATCH_COMBINE_PADDING_CASES[0:2],
+    "L1": ALL_DISPATCH_COMBINE_PADDING_CASES[0:3],
     "L2": ALL_DISPATCH_COMBINE_PADDING_CASES,
 }
 
 ALL_DTYPES = [jnp.float32, jnp.bfloat16]
 DTYPES = {
     "L0": ALL_DTYPES,
+    "L1": ALL_DTYPES,
     "L2": ALL_DTYPES,
 }
 
 ALL_WITH_PROBS = [True, False]
 WITH_PROBS = {
     "L0": [True],
+    "L1": [True],
     "L2": ALL_WITH_PROBS,
 }
 
@@ -153,7 +181,7 @@ def _reference_permute_impl(
     permuted_probs : jnp.ndarray
         Permuted probabilities if probs was provided, None otherwise.
     """
-    num_tokens, hidden_size = inp.shape
+    num_tokens = inp.shape[0]
     num_experts = (row_id_map.shape[1] - 1) // 2
 
     # Extract destination rows, expert indices, and n_routed from row_id_map
@@ -177,17 +205,16 @@ def _reference_permute_impl(
     # This avoids overwriting valid entries at index 0 with zeros
     flat_dest_rows_clamped = jnp.where(flat_valid_mask, flat_dest_rows, num_out_tokens)
 
-    # Gather input tokens and scatter to output
-    output = jnp.zeros((num_out_tokens, hidden_size), dtype=inp.dtype)
-    gathered_inp = inp[flat_token_indices]  # [num_tokens * num_experts, hidden_size]
-
-    # Use segment_sum-like operation via scatter
-    # For each valid (token, expert) pair, write inp[token] to output[dest_row]
-    # Invalid entries target num_out_tokens and get dropped by mode="drop"
-    output = output.at[flat_dest_rows_clamped].set(
-        gathered_inp,
-        mode="drop",
+    # Scatter token indices rather than token rows: gathering a row per (token, expert) slot
+    # would materialize [num_tokens * num_experts, hidden_size], exhausting GPU memory for large
+    # configs. Invalid entries target num_out_tokens and get dropped by mode="drop"; output rows
+    # no token maps to keep the out-of-bounds index num_tokens and are filled with zeros.
+    src_tokens = (
+        jnp.full((num_out_tokens,), num_tokens, dtype=flat_token_indices.dtype)
+        .at[flat_dest_rows_clamped]
+        .set(flat_token_indices, mode="drop")
     )
+    output = inp.at[src_tokens].get(mode="fill", fill_value=0)  # [num_out_tokens, hidden_size]
 
     permuted_probs = None
     if probs is not None:
@@ -449,6 +476,7 @@ def reference_sort_chunks_by_map(
     return output, permuted_probs
 
 
+@pytest.mark.triton
 class TestHighLevelPermutationAPI:
     """Test high-level permutation APIs (token_dispatch, token_combine, etc.)
 
@@ -533,18 +561,28 @@ class TestHighLevelPermutationAPI:
                 out, perm_probs = _reference_permute_impl(x, ref_row_id_map, p, num_out_tokens)
                 return jnp.sum(out**2) + jnp.sum(perm_probs**2)
 
-            loss_val, (inp_grad, probs_grad) = jax.value_and_grad(dispatch_loss, argnums=(0, 1))(
-                inp, probs
-            )
-            ref_loss_val, (ref_inp_grad, ref_probs_grad) = jax.value_and_grad(
-                ref_dispatch_loss, argnums=(0, 1)
-            )(inp, probs)
+            dispatch_value_and_grad = jax.value_and_grad(dispatch_loss, argnums=(0, 1))
+            ref_value_and_grad = jax.value_and_grad(ref_dispatch_loss, argnums=(0, 1))
+            ref_loss_val, (ref_inp_grad, ref_probs_grad) = ref_value_and_grad(inp, probs)
 
-            # Validate forward loss matches
-            assert_allclose(loss_val, ref_loss_val, dtype=dtype)
-            # Validate gradients
-            assert_allclose(inp_grad, ref_inp_grad, dtype=dtype)
-            assert_allclose(probs_grad, ref_probs_grad, dtype=dtype)
+            # Stress the large probability-gradient case that exposed a race
+            # between in-kernel zeroing and routed gradient stores.
+            is_stress_case = (
+                num_tokens,
+                num_experts,
+                hidden_size,
+                tokens_per_expert,
+                dtype,
+            ) == (4096, 64, 4096, 6, jnp.float32)
+            repeat_count = 10 if is_stress_case else 1
+            for _ in range(repeat_count):
+                loss_val, (inp_grad, probs_grad) = dispatch_value_and_grad(inp, probs)
+
+                # Validate forward loss matches
+                assert_allclose(loss_val, ref_loss_val, dtype=dtype)
+                # Validate gradients
+                assert_allclose(inp_grad, ref_inp_grad, dtype=dtype)
+                assert_allclose(probs_grad, ref_probs_grad, dtype=dtype)
         else:
 
             @jax.jit

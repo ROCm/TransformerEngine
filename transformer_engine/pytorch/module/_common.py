@@ -16,7 +16,10 @@ from torch.utils.cpp_extension import IS_HIP_EXTENSION
 
 from .. import cpp_extensions as tex
 from ..constants import TE_DType
+from ..distributed import in_fp8_activation_recompute_phase
 from ..export import is_in_onnx_export_mode
+from ..quantization import FP8GlobalStateManager
+from ..tensor.hybrid_tensor import HybridQuantizer
 from ..utils import get_default_init_method
 
 if IS_HIP_EXTENSION:
@@ -27,6 +30,63 @@ if IS_HIP_EXTENSION:
         te_rmsnorm_bwd_triton
     )
     import os
+
+def sum_bias_grad(tensor: torch.Tensor) -> torch.Tensor:
+    """Reduce all token dimensions, preserving the final feature dimension."""
+    if tensor.ndim == 1:
+        return tensor.clone()
+    return tensor.sum(dim=tuple(range(tensor.ndim - 1)))
+
+
+def set_quantizer_amax_reduction_group(quantizer, amax_reduction_group) -> None:
+    """Set the amax reduction group on a quantizer; no-op if it doesn't support it.
+
+    Unwraps ``DebugQuantizer`` to its ``parent_quantizer``, which is the one that
+    actually performs the quantization (and thus the amax reduction).
+    """
+    if quantizer is None:
+        return
+    # DebugQuantizer delegates quantization to parent_quantizer
+    target = getattr(quantizer, "parent_quantizer", quantizer)
+    if target is not None and hasattr(target, "with_amax_reduction"):
+        target.with_amax_reduction = amax_reduction_group is not None
+        target.amax_reduction_group = amax_reduction_group
+
+
+def set_quantizer_usage_for_wgrad_all_gather(quantizer) -> None:
+    """Configure an all-gather output for consumption by wgrad."""
+    if quantizer is None:
+        return
+
+    parent_quantizer = getattr(quantizer, "parent_quantizer", None)
+    target = parent_quantizer if parent_quantizer is not None else quantizer
+
+    # Hybrid currently gathers in high precision, then quantizes the full
+    # result, so request the columnwise representation consumed by wgrad.
+    if isinstance(target, HybridQuantizer):
+        rowwise_usage, columnwise_usage = False, True
+    elif quantizer.supports_only_rowwise_all_gather():
+        # Per-tensor FP8 gathers rowwise data and synthesizes its transpose.
+        rowwise_usage, columnwise_usage = True, False
+    else:
+        rowwise_usage, columnwise_usage = False, True
+
+    # Preserve wrapper-specific bookkeeping. In particular, DebugQuantizer
+    # propagates usage to its parent while keeping its own state synchronized.
+    quantizer.set_usage(rowwise=rowwise_usage, columnwise=columnwise_usage)
+
+
+def can_reconstruct_wgrad_input_from_original(quantizer) -> bool:
+    """Whether wgrad input can be reconstructed from a saved original tensor."""
+    target = getattr(quantizer, "parent_quantizer", quantizer)
+    if target is None:
+        target = quantizer
+    if isinstance(target, HybridQuantizer):
+        if target.columnwise_source == "original":
+            return True
+        return target.rowwise_quantizer.is_requantization_safe()
+    return target.is_requantization_safe()
+
 
 def _get_normalization_func(normalization: str, forward: bool):
     use_rmsnorm_triton = bool( int(os.environ.get('NVTE_USE_RMSNORM_TRITON', '0')) ) and IS_HIP_EXTENSION
@@ -91,6 +151,8 @@ class _NoopCatFunc(torch.autograd.Function):
         # Check first tensor
         if not tensors:
             raise ValueError("Attempted to concatenate 0 tensors")
+
+        # Check concat dim
         num_dims = tensors[0].dim()
         if not -num_dims <= dim < num_dims:
             raise ValueError(
@@ -123,11 +185,24 @@ class _NoopCatFunc(torch.autograd.Function):
         ctx.dim = dim
         ctx.split_ranges = split_ranges
 
-        # Out-of-place concatenation if needed
+        # Tensor properties from first tensor
         dtype = tensors[0].dtype
         device = tensors[0].device
         strides = tensors[0].stride()
         data_ptr_stride = strides[dim] * tensors[0].element_size()
+
+        # Out-of-place concatenation when view tensors have different storage
+        # Note: This works around an edge case with the split_quantize
+        # function, which might allocate a buffer and construct
+        # subviews. However, in order to reduce CPU overheads, these
+        # views are configured manually outside of PyTorch. PyTorch
+        # doesn't know these views share the same memory, and it
+        # blocks us from reconstructing the full tensor because it
+        # thinks we are accessing out-of-bounds memory.
+        if tensors[0].untyped_storage().nbytes() < out_shape[dim] * data_ptr_stride:
+            return torch.cat(tensors, dim=dim)
+
+        # Out-of-place concatenation if tensor properties do not match
         data_ptr = tensors[0].data_ptr() + tensors[0].size(dim) * data_ptr_stride
         numel = tensors[0].numel()
         for tensor in tensors[1:]:
@@ -149,13 +224,7 @@ class _NoopCatFunc(torch.autograd.Function):
             return out
 
         # No-op concatenation
-        out = tensors[0].new()
-        out.set_(
-            tensors[0].untyped_storage(),
-            tensors[0].storage_offset(),
-            out_shape,
-            strides,
-        )
+        out = tensors[0].as_strided(out_shape, strides)
         out.requires_grad = any(tensor.requires_grad for tensor in tensors)
         return out
 
@@ -283,3 +352,17 @@ class WeightGradStore:
         assert self.enabled is True, "delay_wgrad_compute is not enabled"
         rank = torch.distributed.get_rank()
         assert self.context.empty(), f"Queue is not empty. rank {rank}"
+
+
+def check_fp8_reduce_and_update(restore_first_module: bool = False) -> bool:
+    """Whether this module's backward should reduce and update the FP8 scaling factors.
+
+    Consumes the "first FP8 module" flag, restored when the forward is a
+    recomputation so the flag survives for the real forward's owner.
+    """
+    qstate = FP8GlobalStateManager.quantization_state
+    first_fp8_module = qstate.is_first_fp8_module
+    result = FP8GlobalStateManager.is_first_fp8_module()
+    if restore_first_module or in_fp8_activation_recompute_phase():
+        qstate.is_first_fp8_module = first_fp8_module
+    return result

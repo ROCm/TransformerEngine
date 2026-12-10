@@ -144,6 +144,117 @@ def test_multi_tensor_scale(input_size_pair, applier, repeat, in_type, out_type,
 @pytest.mark.parametrize("applier", appliers)
 @pytest.mark.parametrize("repeat", [1, 55])
 @pytest.mark.parametrize("in_type", [torch.float32, torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("out_type", [torch.float32, torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("inplace", [False, True])
+def test_multi_tensor_scale_tensor(input_size_pair, applier, repeat, in_type, out_type, inplace):
+    if inplace is True and (out_type is not in_type):
+        pytest.skip("inplace=True and out_type != in_type is not supported.")
+    elif (in_type == torch.float16 and out_type == torch.bfloat16) or (
+        in_type == torch.bfloat16 and out_type == torch.float16
+    ):
+        pytest.skip("float16 to bfloat16 is not necessary and vice versa.")
+
+    device = torch.device("cuda")
+    scale = 4.0
+    inv_scale_cuda = torch.tensor([1.0 / scale], dtype=torch.float32, device=device)
+    overflow_buf = torch.zeros(1, dtype=torch.int32, device=device)
+    ref = torch.tensor([1.0], dtype=torch.float32, device=device)
+    sizea, sizeb = input_size_pair
+
+    def downscale(sizea, sizeb, applier, repeat, in_type, out_type, inplace=False):
+        overflow_buf.zero_()
+        a = torch.full([sizea], scale, dtype=torch.float32, device=device)
+        b = torch.full([sizeb], scale, dtype=torch.float32, device=device)
+
+        out_list = []
+        for _ in range(repeat):
+            out_list += [a.clone().to(out_type), b.clone().to(out_type)]
+
+        if inplace:
+            in_list = out_list
+        else:
+            in_list = [out.clone().to(in_type) for out in out_list]
+
+        applier(tex.multi_tensor_scale_tensor, overflow_buf, [in_list, out_list], inv_scale_cuda)
+
+        assert all([torch.allclose(out, ref.to(out_type)) for out in out_list])
+        assert overflow_buf.item() == 0
+
+    def find_inf(
+        sizea,
+        sizeb,
+        applier,
+        repeat,
+        in_type,
+        out_type,
+        t,
+        ind,
+        val,
+        inplace=False,
+    ):
+        overflow_buf.zero_()
+        a = torch.full([sizea], scale, dtype=torch.float32, device=device)
+        b = torch.full([sizeb], scale, dtype=torch.float32, device=device)
+
+        out_list = []
+        for _ in range(repeat):
+            out_list += [a.clone().to(out_type), b.clone().to(out_type)]
+
+        if inplace:
+            in_list = out_list
+        else:
+            in_list = [out.clone().to(in_type) for out in out_list]
+
+        applier(tex.multi_tensor_scale_tensor, overflow_buf, [in_list, out_list], inv_scale_cuda)
+
+        overflow_buf.zero_()
+        in_list[t][ind] = val
+        applier(tex.multi_tensor_scale_tensor, overflow_buf, [in_list, out_list], inv_scale_cuda)
+        assert overflow_buf.item() > 0
+
+    downscale(sizea, sizeb, applier, repeat, in_type, out_type, inplace=inplace)
+    find_inf(
+        sizea,
+        sizeb,
+        applier,
+        repeat,
+        in_type,
+        out_type,
+        0,
+        0,
+        float("nan"),
+        inplace=inplace,
+    )
+    find_inf(
+        sizea,
+        sizeb,
+        applier,
+        repeat,
+        in_type,
+        out_type,
+        2 * repeat - 1,
+        sizeb - 1,
+        float("inf"),
+        inplace=inplace,
+    )
+    find_inf(
+        sizea,
+        sizeb,
+        applier,
+        repeat,
+        in_type,
+        out_type,
+        2 * (repeat // 2),
+        sizea // 2,
+        float("inf"),
+        inplace=inplace,
+    )
+
+
+@pytest.mark.parametrize("input_size_pair", input_size_pairs)
+@pytest.mark.parametrize("applier", appliers)
+@pytest.mark.parametrize("repeat", [1, 55])
+@pytest.mark.parametrize("in_type", [torch.float32, torch.float16, torch.bfloat16])
 @pytest.mark.parametrize("per_tensor", [False, True])
 def test_multi_tensor_l2norm(input_size_pair, applier, repeat, in_type, per_tensor):
     sizea, sizeb = input_size_pair
@@ -223,6 +334,46 @@ def test_multi_tensor_unscale_l2norm(input_size_pair, applier, repeat, in_type, 
     torch.testing.assert_close(norm, reference.broadcast_to(norm.shape))
     if per_tensor:
         torch.testing.assert_close(norm_per_tensor, normab.broadcast_to(norm_per_tensor.shape))
+    assert overflow_buf.item() == 0
+
+
+@pytest.mark.parametrize("unscale", [False, True])
+def test_multi_tensor_l2norm_tensor_over_2_31_elements(unscale):
+    # One tensor with more than 2^31 elements, between two small ones: element counts
+    # and chunk offsets must not be truncated to 32 bits.
+    big_numel = 2**31 + 3
+    small_numels = [555, 2048 * 32 + 1]
+    needed_bytes = (big_numel + sum(small_numels)) * 2 + (1 << 30)
+    if torch.cuda.mem_get_info()[0] < needed_bytes:
+        pytest.skip(f"needs {needed_bytes / 2**30:.1f} GiB of free GPU memory")
+
+    device = torch.device("cuda")
+    applier = MultiTensorApply(2048 * 32)
+    overflow_buf = torch.zeros(1, dtype=torch.int32, device=device)
+    in_list = [
+        torch.ones(small_numels[0], dtype=torch.bfloat16, device=device),
+        torch.ones(big_numel, dtype=torch.bfloat16, device=device),
+        torch.ones(small_numels[1], dtype=torch.bfloat16, device=device),
+    ]
+    total = big_numel + sum(small_numels)
+
+    if unscale:
+        inv_scale = 0.5
+        inv_scale_cuda = torch.tensor([inv_scale], dtype=torch.float32, device=device)
+        norm, _ = applier(
+            tex.multi_tensor_unscale_l2norm, overflow_buf, [in_list], inv_scale_cuda, False
+        )
+        expected = inv_scale * total**0.5
+    else:
+        norm, _ = applier(tex.multi_tensor_l2norm, overflow_buf, [in_list], False)
+        expected = total**0.5
+
+    torch.testing.assert_close(
+        norm.cpu().double().reshape(()),
+        torch.tensor(expected, dtype=torch.float64),
+        rtol=1e-6,
+        atol=0.0,
+    )
     assert overflow_buf.item() == 0
 
 

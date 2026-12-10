@@ -6,7 +6,7 @@
 
 """FP8 Padding API"""
 
-from typing import List, Optional, Tuple
+from typing import List, Optional, Tuple, Union
 
 import torch
 
@@ -82,11 +82,12 @@ class Fp8Padding(torch.nn.Module):
     num_gemms : int
                 number of GEMMs to be performed simultaneously.
     align_size : int, optional
-                 the alignment size for the input tensor. If not provided, the alignment size will
-                 be determined by the FP8/FP4 recipe (32 for MXFP8/NVFP4 and 16 for others) in the first
-                 forward pass.
-
-    TODO: invesitgate the alignment requirement for non-mxfp8 cases on ROCm
+                 Alignment size for each grouped input. If not provided, it is
+                 determined from the active recipe on the first forward pass:
+                 32 for MXFP8 (on gfx950: 128, or 256 with the HipKittens grouped GEMM),
+                 128 for NVFP4, 256 for MXFP4, 128 for FP8 block scaling on ROCm,
+                 16 for other built-in recipes, and
+                 ``CustomRecipe.quantization_alignment`` for custom recipes.
     """
 
     def __init__(
@@ -99,12 +100,22 @@ class Fp8Padding(torch.nn.Module):
         self.num_gemms = num_gemms
         self.align_size = align_size
 
+    def compute_padded_splits(self, m_splits: List[int]) -> List[int]:
+        """Compute padded split sizes without allocating or copying data."""
+        if self.align_size is None:
+            recipe = FP8GlobalStateManager.get_fp8_recipe()
+            self.align_size = get_align_size_for_quantization(recipe)
+        return [
+            (m + self.align_size - 1) // self.align_size * self.align_size for m in m_splits
+        ]
+
     @no_torch_dynamo()
     def forward(
         self,
         inp: torch.Tensor,
         m_splits: List[int],
-    ) -> Tuple[torch.Tensor, List[int]]:
+        m_splits_tensor: Optional[torch.Tensor] = None,
+    ) -> Tuple[torch.Tensor, Union[List[int], torch.Tensor]]:
         """
         Apply the padding to the input.
 
@@ -114,6 +125,10 @@ class Fp8Padding(torch.nn.Module):
                 Input tensor.
         m_splits : List[int]
                     List of integers representing the split of the input tensor.
+        m_splits_tensor : torch.Tensor, optional
+                    Device copy of ``m_splits``. When provided, the padded split sizes are
+                    returned as a tensor on the same device (rounded up on-device), instead
+                    of a Python list, so the caller can keep the splits on the GPU.
         """
 
         assert len(m_splits) == self.num_gemms, "Number of splits should match number of GEMMs."
@@ -127,6 +142,8 @@ class Fp8Padding(torch.nn.Module):
         ]
         # no padding needed
         if m_splits == padded_m_splits:
+            if m_splits_tensor is not None:
+                return inp, m_splits_tensor
             return inp, m_splits
 
         is_grad_enabled = torch.is_grad_enabled()
@@ -145,4 +162,7 @@ class Fp8Padding(torch.nn.Module):
         )
         out = fn(*autograd_ctx, inp, non_tensor_args)
 
+        if m_splits_tensor is not None:
+            align = self.align_size
+            return out, ((m_splits_tensor + (align - 1)) // align) * align
         return out, padded_m_splits

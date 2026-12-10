@@ -13,6 +13,35 @@ namespace fused_attn_rocm {
 
 using namespace transformer_engine;
 
+bool is_padding_mask(NVTE_Mask_Type mask_type){
+  return mask_type == NVTE_Mask_Type::NVTE_PADDING_MASK ||
+         mask_type == NVTE_Mask_Type::NVTE_PADDING_CAUSAL_MASK ||
+         mask_type == NVTE_Mask_Type::NVTE_PADDING_CAUSAL_BOTTOM_RIGHT_MASK;
+}
+
+bool is_causal_mask(NVTE_Mask_Type mask_type){
+  return mask_type == NVTE_Mask_Type::NVTE_CAUSAL_MASK ||
+         mask_type == NVTE_Mask_Type::NVTE_PADDING_CAUSAL_MASK ||
+         mask_type == NVTE_Mask_Type::NVTE_CAUSAL_BOTTOM_RIGHT_MASK ||
+         mask_type == NVTE_Mask_Type::NVTE_PADDING_CAUSAL_BOTTOM_RIGHT_MASK;
+}
+
+void set_workspace_size(Tensor *workspace, size_t workspace_size){
+  // workspace_size is unsigned, so the only cases are >0 and ==0.
+  if(workspace_size > 0){
+    if(workspace->data.dptr == nullptr){
+      // sizing pass: request allocation
+      workspace->data.shape = {workspace_size};
+      workspace->data.dtype = DType::kByte;
+    }
+    // execution pass (dptr != nullptr): kernel already ran, nothing to do
+    return;
+  }
+  // workspace_size == 0: report a 1-byte placeholder
+  workspace->data.shape = {1};
+  workspace->data.dtype = DType::kByte;
+}
+
 size_t nvte_dtype_size(DType t_dtype){
   switch(t_dtype){
     case DType::kByte: 
@@ -254,13 +283,13 @@ uint32_t GetRuntimeNumSegments(void *cu_seqlen, void *workspace, size_t max_batc
   // workspace size requires 4 bytes
   uint32_t *dout = static_cast<uint32_t *>(workspace);
   uint32_t hout{};
-  cudaMemsetAsync(dout, 0, sizeof(uint32_t), stream);
+  NVTE_CHECK_CUDA(cudaMemsetAsync(dout, 0, sizeof(uint32_t), stream));
   constexpr int threads = 128;
   const int blocks = (max_batch_size - 1) / threads + 1; // ceil
   get_runtime_num_segments_kernel<<<blocks, threads, 0, stream>>>(static_cast<int32_t *>(cu_seqlen),
                                                                   max_batch_size, dout);
-  cudaMemcpyAsync(&hout, dout, sizeof(uint32_t), cudaMemcpyDeviceToHost, stream);
-  cudaStreamSynchronize(stream);
+  NVTE_CHECK_CUDA(cudaMemcpyAsync(&hout, dout, sizeof(uint32_t), cudaMemcpyDeviceToHost, stream));
+  NVTE_CHECK_CUDA(cudaStreamSynchronize(stream));
   return hout;
 }
 

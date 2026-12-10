@@ -7,23 +7,114 @@
 """Utility functions for Transformer Engine modules"""
 from __future__ import annotations
 import functools
+import logging
 import math
 import os
+import warnings
 from typing import Any, Callable, List, Optional, Sequence, Tuple, Union
 from contextlib import nullcontext
 import numpy as np
 import torch
 from torch.utils.cpp_extension import IS_HIP_EXTENSION
 
-from .quantized_tensor import Quantizer
 from .torch_version import torch_version
+from ..common import decode_cudnn_version
 from ..debug.pytorch.debug_quantization import DebugQuantizedTensor
 
 
-__all__ = ["get_device_compute_capability", "get_cudnn_version", "is_bf16_available"]
+__all__ = [
+    "get_device_compute_capability",
+    "get_cudnn_version",
+    "is_bf16_available",
+    "deinterleave_glu_tensor",
+    "interleave_glu_tensor",
+]
 
 if IS_HIP_EXTENSION:
     __all__.extend(["is_mi200", "is_mi308", "is_fp8_fnuz"])
+
+_compile_disabled_reason: Optional[str] = None
+_compile_disabled_warned = False
+
+try:
+    from torch._dynamo.comptime import comptime as _comptime
+except ImportError:  # pragma: no cover
+    _comptime = None
+
+
+def _compile_safe_warn(msg: str) -> None:
+    """``warnings.warn`` that also works from code being traced by Dynamo.
+
+    Dynamo silently drops a traced ``warnings.warn``, and TE forwards wrap
+    everything in try/finally, so a graph break there makes Dynamo skip the
+    whole frame and re-run it with ``is_compiling() == False`` -- a runtime
+    warning branch is never reached. Under compilation ``comptime`` runs for
+    real inside the compiler instead, so the warning fires once per
+    compilation; the message is read back via ``get_local`` (a traced closure
+    would capture a VariableTracker, not the value). In eager this is a plain
+    ``warnings.warn``.
+    """
+    if torch.compiler.is_compiling() and _comptime is not None:
+        _comptime(lambda ctx: warnings.warn(ctx.get_local("msg").as_python_constant()))
+    else:
+        warnings.warn(msg, stacklevel=3)
+
+
+def record_compile_disabled(reason: str) -> None:
+    """Record why TE's torch.compile custom-op path is off; the warning is
+    emitted only when a compiled TE module actually runs (see
+    :func:`warn_if_compile_disabled`), so a plain import stays silent.
+    The first recorded reason wins. Distinct from
+    :func:`warn_compile_eager_fallback`, which reports a single *configuration*
+    falling back while the path itself is available.
+    """
+    global _compile_disabled_reason  # pylint: disable=global-statement
+    if _compile_disabled_reason is None:
+        _compile_disabled_reason = reason
+        logging.getLogger("TransformerEngine").info(
+            "torch.compile custom-op path disabled: %s", reason
+        )
+
+
+def warn_if_compile_disabled() -> None:
+    """Warn once, at the first compile attempt, that the path is off."""
+    global _compile_disabled_warned  # pylint: disable=global-statement
+    if _compile_disabled_warned:
+        return
+    _compile_disabled_warned = True
+    msg = (
+        "Transformer Engine torch.compile support is disabled: "
+        f"{_compile_disabled_reason or 'custom-op registration unavailable'}. "
+        "Modules will fall back to eager execution under torch.compile, i.e. "
+        "a graph break, which is incompatible with fullgraph=True."
+    )
+    _compile_safe_warn(msg)
+
+
+def warn_compile_eager_fallback(reason: str) -> None:
+    """Warn that a TE module is running eagerly under ``torch.compile``.
+
+    Emitted when ``reason`` is unsupported on the module's compiled custom-op
+    path -- once per compilation (see :func:`_compile_safe_warn`).
+    """
+    _compile_safe_warn(
+        f"Falling back to eager execution under torch.compile: {reason} is "
+        "unsupported on the compiled path (graph-breaks under fullgraph=True)."
+    )
+
+
+@functools.lru_cache(maxsize=None)
+def get_cached_ones_tensor(
+    num_elements: int,
+    dtype: torch.dtype,
+    device: torch.device,
+) -> torch.Tensor:
+    """Return a cached ``torch.ones`` tensor.
+    Tensors are cached by ``(num_elements, dtype, device)`` and kept alive
+    by the cache, ensuring stable data pointers across CUDA graph replays.
+    """
+    return torch.ones(num_elements, dtype=dtype, device=device)
+
 
 def requires_grad(*tensors: Tuple[Optional[torch.Tensor], ...]) -> None:
     """Check if any of the given tensors require gradient."""
@@ -46,6 +137,8 @@ def clear_tensor_data(*tensors: Tuple[Optional[torch.Tensor], ...]) -> None:
 
     Must be used carefully.
     """
+    if torch.compiler.is_compiling():
+        return
 
     for t in tensors:
         if t is not None:
@@ -69,9 +162,159 @@ def _get_device_compute_capability(device: torch.device) -> Tuple[int, int]:
     return (props.major, props.minor)
 
 
-def get_device_compute_capability() -> Tuple[int, int]:
-    """CUDA compute capability of current GPU"""
-    return _get_device_compute_capability(torch.cuda.current_device())
+@torch.compiler.assume_constant_result
+def get_device_compute_capability(device: Optional[torch.device] = None) -> Tuple[int, int]:
+    """CUDA compute capability of ``device`` (the current GPU when unspecified)."""
+    if device is None or device.index is None:
+        device = torch.cuda.current_device()
+    return _get_device_compute_capability(device)
+
+
+def get_gemm_backend() -> str:
+    """Resolve the ``NVTE_GEMM_BACKEND`` env var to a GEMM backend selector.
+
+    Returns ``"default"`` (native C++/hipBLASLt path) when unset or empty,
+    ``"triton"`` for ``"TRITON"``, and ``"flydsl"`` for ``"FLYDSL"``. Any other
+    value is a misconfiguration and raises ``ValueError`` rather than silently
+    degrading to the default backend.
+    """
+    val = os.environ.get("NVTE_GEMM_BACKEND")
+    if val in (None, ""):
+        return "default"
+    if val == "TRITON":
+        return "triton"
+    if val == "FLYDSL":
+        return "flydsl"
+    raise ValueError(
+        f"Invalid NVTE_GEMM_BACKEND={val!r}; expected 'TRITON', 'FLYDSL', or unset."
+    )
+
+
+def deinterleave_glu_tensor(tensor: torch.Tensor, interleave_size: int) -> torch.Tensor:
+    """Convert a block-interleaved GLU fc1 tensor to contiguous gate/linear layout.
+
+    Fused GLU kernels (for example :class:`~transformer_engine.pytorch.ops.SwiGLU`
+    with ``glu_interleave_size`` set) expect fc1 weights in a block-interleaved
+    layout along dimension 0. Checkpoints and frameworks such as Megatron-LM typically
+    store the gate (``W``) and linear (``V``) halves as two contiguous blocks
+    ``[W_all, V_all]``. This helper reorders along dimension 0 without changing
+    the total shape.
+
+    **Layouts along dimension 0** (``k = interleave_size``):
+
+    * **Block-interleaved (input):** ``[W0:k, V0:k, Wk:2k, Vk:2k, ...]``
+    * **Contiguous (output):** ``[W_all, V_all]``
+
+    The same convention applies to ``linear_fc1.weight`` (dimension 0 plus any
+    remaining dimensions) and ``linear_fc1.bias`` (dimension 0 only).
+
+    Parameters
+    ----------
+    tensor : torch.Tensor
+        Tensor in block-interleaved layout. The length of dimension 0 must be
+        divisible by ``2 * interleave_size``.
+    interleave_size : int
+        Number of rows (for weights) or elements (for bias) per gate/linear block.
+        Fused TE GLU paths commonly use ``32``.
+
+    Returns
+    -------
+    torch.Tensor
+        A new tensor with the same shape as ``tensor`` and contiguous
+        ``[W_all, V_all]`` ordering along dimension 0.
+
+    See Also
+    --------
+    :func:`interleave_glu_tensor` : Inverse transformation (contiguous -> block-interleaved).
+    """
+    shape = tensor.shape
+    x = tensor.reshape(
+        shape[0] // (2 * interleave_size),
+        2,
+        interleave_size,
+        *shape[1:],
+    )
+    x = x.transpose(0, 1).contiguous()
+    return x.reshape(shape)
+
+
+def interleave_glu_tensor(tensor: torch.Tensor, interleave_size: int) -> torch.Tensor:
+    """Convert a contiguous SwiGLU fc1 tensor to block-interleaved layout.
+
+    This is the inverse of :func:`deinterleave_glu_tensor`. Use it when loading
+    contiguous ``[W_all, V_all]`` checkpoints into a module that uses fused
+    interleaved SwiGLU (``glu_interleave_size`` on the activation op).
+
+    **Layouts along dimension 0** (``k = interleave_size``):
+
+    * **Contiguous (input):** ``[W_all, V_all]``
+    * **Block-interleaved (output):** ``[W0:k, V0:k, Wk:2k, Vk:2k, ...]``
+
+    Parameters
+    ----------
+    tensor : torch.Tensor
+        Tensor in contiguous gate/linear layout. The length of dimension 0 must be
+        divisible by ``2 * interleave_size``.
+    interleave_size : int
+        Number of rows (for weights) or elements (for bias) per gate/linear block.
+        Must match the ``glu_interleave_size`` used by the fused SwiGLU op.
+
+    Returns
+    -------
+    torch.Tensor
+        A new tensor with the same shape as ``tensor`` and block-interleaved
+        ordering along dimension 0.
+
+    See Also
+    --------
+    :func:`deinterleave_glu_tensor` : Inverse transformation (block-interleaved -> contiguous).
+    """
+    if interleave_size <= 0:
+        raise ValueError(f"interleave_size must be a positive integer, got {interleave_size}")
+    if tensor.shape[0] % (2 * interleave_size) != 0:
+        raise ValueError(
+            f"tensor dimension 0 ({tensor.shape[0]}) must be divisible by "
+            f"2 * interleave_size ({2 * interleave_size})"
+        )
+    shape = tensor.shape
+    x = tensor.reshape(
+        2,
+        shape[0] // (2 * interleave_size),
+        interleave_size,
+        *shape[1:],
+    )
+    x = x.transpose(0, 1).contiguous()
+    return x.reshape(shape)
+
+
+def resolve_grouped_linear_single_param_flags(
+    single_grouped_weight: bool,
+    single_grouped_bias: bool,
+) -> Tuple[bool, bool]:
+    """Gate ``single_grouped_weight`` / ``single_grouped_bias`` on ``NVTE_GROUPED_LINEAR_SINGLE_PARAM``."""
+    if not (single_grouped_weight or single_grouped_bias):
+        return single_grouped_weight, single_grouped_bias
+
+    env_enabled = int(os.environ.get("NVTE_GROUPED_LINEAR_SINGLE_PARAM", "0")) > 0
+    if not env_enabled:
+        warnings.warn(
+            f"GroupedLinear was constructed with single_grouped_weight={single_grouped_weight} "
+            f"and single_grouped_bias={single_grouped_bias}, but the "
+            "NVTE_GROUPED_LINEAR_SINGLE_PARAM environment variable is not set. "
+            "Disabling single grouped weight/bias and falling back to per-expert parameters.",
+            UserWarning,
+            stacklevel=3,
+        )
+        return False, False
+
+    warnings.warn(
+        "GroupedLinear is using single_grouped_weight/single_grouped_bias. "
+        "This feature is experimental, may change in future "
+        "releases, and is known to be non-deterministic in certain cases.",
+        UserWarning,
+        stacklevel=3,
+    )
+    return single_grouped_weight, single_grouped_bias
 
 
 def attention_mask_func(
@@ -152,7 +395,8 @@ def compare_tensors(a: torch.Tensor, b: torch.Tensor) -> None:
 
 def ensure_divisibility(numerator: int, denominator: int) -> None:
     """Ensure that numerator is divisible by the denominator."""
-    assert numerator % denominator == 0, f"{numerator} is not divisible by {denominator}"
+    if numerator % denominator != 0:
+        raise ValueError(f"{numerator} is not divisible by {denominator}")
 
 
 def divide(numerator: int, denominator: int) -> int:
@@ -160,6 +404,47 @@ def divide(numerator: int, denominator: int) -> int:
     the division value."""
     ensure_divisibility(numerator, denominator)
     return numerator // denominator
+
+
+def mark_grouped_tensor(*tensors: List[Any]):
+    """
+    Needed for paged stashing in Megatron-LM. This attribute allows
+    Megatron-LM to detect which tensors are dynamic (varying shapes)
+    and remove the padding before doing the `save_for_backward` to
+    save memory.
+
+    Plain tensors are saved directly. Grouped tensors are decomposed by
+    `prepare_for_saving`: unquantized BF16/FP16 activations save their
+    rowwise data, while quantized activations save their columnwise data
+    and scale metadata.
+    """
+    for tensor in tensors:
+        if tensor is None:
+            continue
+
+        if not hasattr(tensor, "columnwise_data"):
+            # Plain tensor, e.g. a fused-MLP activation input.
+            setattr(tensor, "grouped_tensor_scale_inv", False)
+            continue
+
+        # Grouped tensor: mark the underlying tensors that `prepare_for_saving`
+        # will pass to `save_for_backward`, rather than the storage wrapper.
+        if tensor.columnwise_data is None:
+            # Unquantized BF16/FP16 grouped tensor.
+            saved_activation = tensor.rowwise_data
+            saved_scale_inv = None
+        else:
+            # Quantized grouped tensor saved in the representation used by wgrad.
+            saved_activation = tensor.columnwise_data
+            saved_scale_inv = tensor.columnwise_scale_inv
+            assert (
+                saved_scale_inv is not None
+            ), "Columnwise scale inverse is not set for grouped tensor"
+
+        assert saved_activation is not None, "Grouped tensor has no activation data"
+        setattr(saved_activation, "grouped_tensor_scale_inv", False)
+        if saved_scale_inv is not None:
+            setattr(saved_scale_inv, "grouped_tensor_scale_inv", True)
 
 
 def split_tensor_along_dim(
@@ -247,6 +532,7 @@ class SplitAlongDim(torch.autograd.Function):
                     fp8_dtype=mixed_x_layer._fp8_dtype,
                     data=x.squeeze(split_dim) if squeeze else x,
                     shape=x.squeeze(split_dim).shape if squeeze else x.shape,
+                    fake_dtype=mixed_x_layer._dtype,
                     quantizer=mixed_x_layer._quantizer,
                 )
                 for x in torch.split(
@@ -276,13 +562,16 @@ class SplitAlongDim(torch.autograd.Function):
     @staticmethod
     def backward(ctx, *grad_outputs):
         # pylint: disable=missing-function-docstring
-        assert len(grad_outputs) > 0, "No gradients received for backprop!"
+        if len(grad_outputs) == 0:
+            raise RuntimeError("No gradients received for backprop!")
 
         if isinstance(ctx.split_size_or_sections, (list, tuple)):
             split_sizes = ctx.split_size_or_sections
-            assert len(grad_outputs) == len(
-                split_sizes
-            ), "Unequal number of gradients vs split sections for backprop!"
+            if len(grad_outputs) != len(split_sizes):
+                raise RuntimeError(
+                    f"Unequal number of gradients ({len(grad_outputs)}) vs "
+                    f"split sections ({len(split_sizes)}) for backprop!"
+                )
         if isinstance(ctx.split_size_or_sections, int):
             split_sizes = [ctx.split_size_or_sections] * len(grad_outputs)
         dims = len(grad_outputs[0].shape)
@@ -376,7 +665,8 @@ def validate_rng_states_func(get_rng_tracker: Callable) -> None:
     """Checks if passed in param function has everything
     required for tensor/model and sequence parallel.
     """
-    assert callable(get_rng_tracker), "get_rng_tracker is not a valid function"
+    if not callable(get_rng_tracker):
+        raise TypeError(f"get_rng_tracker must be callable, got {type(get_rng_tracker).__name__}")
 
     rng_tracker = None
     try:
@@ -384,15 +674,13 @@ def validate_rng_states_func(get_rng_tracker: Callable) -> None:
     except Exception as e:
         raise RuntimeError("Cannot call get_rng_tracker function") from e
 
-    assert hasattr(rng_tracker, "get_states") and callable(
-        rng_tracker.get_states
-    ), "rng_tracker object does not have valid method get_states"
-    assert hasattr(rng_tracker, "set_states") and callable(
-        rng_tracker.set_states
-    ), "rng_tracker object does not have valid method set_states"
-    assert hasattr(rng_tracker, "fork") and callable(
-        rng_tracker.fork
-    ), "rng_tracker object does not have valid method fork"
+    for method_name in ("get_states", "set_states", "fork"):
+        if not hasattr(rng_tracker, method_name) or not callable(getattr(rng_tracker, method_name)):
+            raise TypeError(
+                f"rng_tracker object ({type(rng_tracker).__name__}) does not have "
+                f"a valid callable method '{method_name}'. "
+                "Required methods: get_states, set_states, fork."
+            )
     validate_ctx_manager(rng_tracker.fork)
 
 
@@ -403,11 +691,12 @@ def assert_viewless_tensor(tensor: torch.Tensor, extra_msg: Optional[str] = None
         return [assert_viewless_tensor(t) for t in tensor]
     if not isinstance(tensor, torch.Tensor):
         return tensor
-    assert tensor._base is None, (
-        "Ensure tensor._base is None before setting tensor.data or storing "
-        "tensor to memory buffer. Otherwise, a memory leak will occur (and "
-        f"likely accumulate over iterations). {extra_msg}"
-    )
+    if tensor._base is not None:
+        raise ValueError(
+            "Ensure tensor._base is None before setting tensor.data or storing "
+            "tensor to memory buffer. Otherwise, a memory leak will occur (and "
+            f"likely accumulate over iterations). {extra_msg}"
+        )
     return tensor
 
 
@@ -445,64 +734,65 @@ def assert_dim_for_fp8_exec(*tensors: List[torch.Tensor]) -> None:
     """Assert that tensor or tensors dimensions are supported for FP8 TN GEMM."""
 
     for tensor in tensors:
-        assert math.prod(tensor.shape[:-1]) % 8 == 0 and tensor.shape[-1] % 16 == 0, (
-            "FP8 execution requires the product of all dimensions except the last to be divisible"
-            " by 8 and the last dimension to be divisible by 16, but got tensor with"
-            f" dims={list(tensor.size())}"
-        )
+        if math.prod(tensor.shape[:-1]) % 8 != 0 or tensor.shape[-1] % 16 != 0:
+            raise ValueError(
+                "FP8 execution requires the product of all dimensions except the last to be"
+                " divisible by 8 and the last dimension to be divisible by 16, but got tensor"
+                f" with dims={list(tensor.size())} (product of leading dims ="
+                f" {math.prod(tensor.shape[:-1])}, last dim = {tensor.shape[-1]})"
+            )
 
 if IS_HIP_EXTENSION:
     @functools.lru_cache(maxsize=None)
     def is_mi200():
-        """Return True if the current GPU is MI200-class (MI2xx)."""
-        import re
-
-        return (
-            re.search(
-                "AMD Instinct MI2.0",
-                torch.cuda.get_device_name(torch.cuda.current_device()),
-            )
-            is not None
-        )
+      """check whether this machine is mi200/210/250"""
+      import re
+      return (re.search('AMD Instinct MI2.0', torch.cuda.get_device_name(torch.cuda.current_device())) is not None)
 
     @functools.lru_cache(maxsize=None)
     def is_mi308():
-        """Return True if the current GPU is MI308."""
-        import re
-
-        return (
-            re.search(
-                "AMD Instinct MI308",
-                torch.cuda.get_device_name(torch.cuda.current_device()),
-            )
-            is not None
-        )
-
+      """check whether this machine is mi308"""
+      import re
+      return (re.search('AMD Instinct MI308', torch.cuda.get_device_name(torch.cuda.current_device())) is not None)
 
 @functools.lru_cache(maxsize=None)
-def is_fp8_fnuz() -> bool:
-    """True when using FP8 FNUZ dtypes (ROCm FP8 path)."""
+def is_fp8_fnuz():
     return IS_HIP_EXTENSION and get_device_compute_capability() == (9, 4)
 
 get_torch_float8_e4m3_type = lambda: torch.float8_e4m3fnuz if is_fp8_fnuz() else torch.float8_e4m3fn
 get_torch_float8_e5m2_type = lambda: torch.float8_e5m2fnuz if is_fp8_fnuz() else torch.float8_e5m2
 
-def assert_dim_for_all_gather(
-    tensor: torch.Tensor, with_all_gather: bool, quantizer: Quantizer
-) -> None:
-    """Assert that tensor dimensions are supported for all-gather"""
-    if with_all_gather:
-        assert quantizer.is_quantizable(tensor), (
-            "All-gather requires quantizable tensor for quantizer " + quantizer.__class__.__name__
+def check_gemm_dims(inp: torch.Tensor, weight: torch.Tensor, fp8: bool) -> None:
+    """Emit the TN GEMM (``y = x @ w^T``) dim constraints as ``torch._check``
+    guards at trace time. torch.compile path only; eager validation lives in
+    the op impl. Messages are constant: Dynamo forbids tensor closures here.
+    """
+    # pylint: disable=protected-access
+    torch._check(
+        inp.shape[-1] == weight.shape[-1],
+        lambda: "GEMM not possible: input last dim must equal in_features",
+    )
+    if not fp8:
+        return
+    for tensor, name in ((inp, "input"), (weight, "weight")):
+        torch._check(
+            math.prod(tensor.shape[:-1]) % 8 == 0 and tensor.shape[-1] % 16 == 0,
+            lambda n=name: (
+                f"FP8 execution requires the {n}'s product of all dimensions except the"
+                " last to be divisible by 8 and its last dimension to be divisible by 16"
+            ),
         )
 
+
 def is_bf16_compatible() -> bool:
-    """Whether BF16 tensor cores / ops are usable on the current device."""
     if IS_HIP_EXTENSION:
         # only MI200 and newer machines support bf16
-        return get_device_compute_capability() in [(9, 4), (9, 5)] or is_mi200()
-    # CUDA: require sm_80 or higher (replaces torch.cuda.is_bf16_compatible heuristic).
+        return get_device_compute_capability() in ((9, 4), (9, 5), (12, 5)) or is_mi200()
+    """Replaces torch.cuda.is_bf16_compatible() with an explicit
+    check on device compute capability to enforce sm_80 or higher.
+    """
     return torch.cuda.get_device_capability()[0] >= 8
+
 
 def is_bf16_available(return_reason: bool = False) -> Union[bool, Tuple[bool, str]]:
     """
@@ -533,22 +823,27 @@ def is_non_tn_fp8_gemm_supported() -> bool:
     non-TN layouts for FP8 GEMMs.
     """
     # TODO: release until rocm support non-TN fp8 gemms
-    return (not IS_HIP_EXTENSION) and (torch.cuda.get_device_capability() >= (10, 0))
+    if IS_HIP_EXTENSION:
+        return False
+    device_capability = torch.cuda.get_device_capability()
+    return (10, 0) <= device_capability < (12, 0) or device_capability >= (13, 0)
 
 
 @functools.lru_cache(maxsize=None)
-def get_cudnn_version() -> Tuple[int, int, int]:
+def _get_cudnn_version() -> Tuple[int, int, int]:
     """Runtime cuDNN version (major, minor, patch)"""
     # ROCm fused attn does not use cudnn, return high numbers to avoid tests filtering out
     if IS_HIP_EXTENSION:
         return (99, 0, 0)
     import transformer_engine.pytorch.cpp_extensions as ext
 
-    encoded_version = ext.get_cudnn_version()
-    major_version_magnitude = 1000 if encoded_version < 90000 else 10000
-    major, encoded_version = divmod(encoded_version, major_version_magnitude)
-    minor, patch = divmod(encoded_version, 100)
-    return (major, minor, patch)
+    return decode_cudnn_version(ext.get_cudnn_version())
+
+
+@torch.compiler.assume_constant_result
+def get_cudnn_version() -> Tuple[int, int, int]:
+    """Runtime cuDNN version (major, minor, patch)"""
+    return _get_cudnn_version()
 
 
 def canonicalize_device(device: Optional[torch.device | str]) -> torch.device:
@@ -606,8 +901,15 @@ def get_sm_count() -> int:
     return torch.cuda.get_device_properties(torch.cuda.current_device()).multi_processor_count
 
 
+def ceil_div(numerator, denominator):
+    """Integer ceiling division: ``ceil(numerator / denominator)``."""
+    if denominator == 0:
+        raise ValueError("denominator cannot be zero.")
+    return (numerator + denominator - 1) // denominator
+
+
 def round_up_to_nearest_multiple(value, multiple):
-    """Round up `value` to the next mutiple of `multiple`"""
+    """Round up `value` to the next multiple of `multiple`"""
     if multiple == 0:
         raise ValueError("multiple cannot be zero.")
     return ((value + multiple - 1) // multiple) * multiple
@@ -734,6 +1036,7 @@ _torch_dtype_to_np_typestr_dict = {
     torch.float32: "<f4",
     torch.int64: "<i8",
     torch.int32: "<i4",
+    torch.int16: "<i2",
     torch.int8: "|i1",
     torch.float8_e4m3fn: "|i1",
     torch.qint8: "|u1",
@@ -795,7 +1098,9 @@ class _WeakRefTensor:
     def torch_dtype_to_np_typestr(self):
         """Convert PyTorch dtype to numpy typestr."""
         ret = _torch_dtype_to_np_typestr_dict.get(self.dtype)
-        assert ret is not None, f"Unsupported dtype: {self.dtype}"
+        if ret is None:
+            supported = ", ".join(str(d) for d in _torch_dtype_to_np_typestr_dict)
+            raise TypeError(f"Unsupported dtype: {self.dtype}. Supported dtypes: {supported}")
         return ret
 
 
@@ -834,4 +1139,7 @@ def make_weak_ref(x):
         return x
     if x is None:
         return None
-    raise TypeError(f"Invalid type {type(x)} to make weak ref")
+    raise TypeError(
+        f"Invalid type {type(x).__name__} to make weak ref. "
+        "Valid types are: torch.Tensor, tuple, list, dict, int, float, bool, and None."
+    )

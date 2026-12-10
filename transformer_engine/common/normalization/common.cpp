@@ -18,6 +18,9 @@
 
 #include "transformer_engine/normalization.h"
 #include "transformer_engine/transformer_engine.h"
+#ifdef __HIP_PLATFORM_AMD__
+#include "rocm_norm.h"
+#endif
 
 /*
 
@@ -50,6 +53,7 @@ cudnn_frontend::NormFwdPhase_t get_cudnn_forward_phase(const bool training) {
 }
 #endif //#ifndef __HIP_PLATFORM_AMD__
 
+// Keep this bit layout in sync with the decode helpers in common.h.
 TupleKeyType get_key(NVTE_Norm_Backend NormBackend, NVTE_Norm_Type NormType,
                      NVTE_Norm_Stage NormStage, DType wtype, DType itype, DType otype, DType ctype,
                      uint64_t batch_size, uint64_t hidden_size, bool zero_centered_gamma,
@@ -67,13 +71,32 @@ TupleKeyType get_key(NVTE_Norm_Backend NormBackend, NVTE_Norm_Type NormType,
   return std::make_tuple(general_key, batch_size, hidden_size, is_tuned);
 }
 
+namespace {
+
+[[maybe_unused]] const bool kNormKeyLayoutCheck = [] {
+  const uint64_t key = std::get<0>(get_key(
+      NVTE_Norm_Backend::Te, NVTE_Norm_Type::RMSNorm, NVTE_Norm_Stage::Forward,
+      DType::kFloat16, DType::kBFloat16, DType::kFloat8E4M3, DType::kFloat32,
+      1, 1, false, false));
+
+  NVTE_CHECK(decode_itype(key) == DType::kBFloat16);
+  NVTE_CHECK(decode_otype(key) == DType::kFloat8E4M3);
+  NVTE_CHECK(decode_ctype(key) == DType::kFloat32);
+  NVTE_CHECK(decode_wtype(key) == DType::kFloat16);
+  NVTE_CHECK(decode_norm_type(key) == NVTE_Norm_Type::RMSNorm);
+
+  return true;
+}();
+
+}  // namespace
+
 template <typename KernelParamsType>
 TeNormalizationPlan<KernelParamsType>::TeNormalizationPlan(
     NVTE_Norm_Type NormType, NVTE_Norm_Stage NormStage, DType wtype, DType itype, DType otype,
     DType ctype, const size_t batch_size, const size_t hidden_size, const size_t sm_count,
     const bool zero_centered_gamma, const bool is_tuned
 #ifdef __HIP_PLATFORM_AMD__
-    , const NVTEScalingMode mode, const bool training
+    , const NVTEScalingMode mode, const bool training, const bool is_aligned
 #endif
   ) : _is_layernorm(NormType == NVTE_Norm_Type::LayerNorm) {
   _launch_params.multiprocessorCount = sm_count;
@@ -99,7 +122,20 @@ TeNormalizationPlan<KernelParamsType>::TeNormalizationPlan(
   // TE kernels have no template for batch_size and zero_centered_gamma, thus zero out those
   auto key = get_key(NVTE_Norm_Backend::Te, NormType, NormStage, wtype, itype, otype, ctype, 0,
                      hidden_size, false, is_tuned);
+#ifdef __HIP_PLATFORM_AMD__
+  if constexpr (std::is_same_v<KernelParamsType, ForwardKernelParams>) {
+    _kernel = rocm::get_fwd_kernel(NormType, wtype, itype, otype, _launch_params, is_aligned,
+                                   KernelRegistry::hasTunedKernel(key));
+  } else {
+    _kernel = rocm::get_bwd_kernel(NormType, NormStage, wtype, itype, otype, _launch_params,
+                                   is_aligned);
+  }
+  if (!_kernel) {
+#endif
   _kernel = KernelRegistry::getKernel(key);
+#ifdef __HIP_PLATFORM_AMD__
+  }
+#endif
 
   this->_build();
 }
@@ -123,8 +159,9 @@ void TeNormalizationPlan<ForwardKernelParams>::execute(Tensor* z, void* x_dptr, 
   kernel_params.scale_inv = z->scale_inv.dptr;
 
 #ifdef __HIP_PLATFORM_AMD__
+  _launch_params.z_tensor = z;
+  _launch_params.z_transpose_written = false;
   if (kernel_params.mxfp8_out) {
-    _launch_params.z_tensor = z;
     // z is used as a high precision buffer before quantization for MXFP8. Buffer is assigned in _set_workspace()
     kernel_params.z = nullptr;
   }
@@ -144,7 +181,9 @@ void TeNormalizationPlan<BackwardKernelParams>::execute(Tensor* z, void* x_dptr,
                                                         void* beta_dptr, void* mean_dptr,
                                                         void* eps_dptr, void* rsigma_dptr,
                                                         void* workspace_dptr, cudaStream_t stream) {
-  NVTE_ERROR("Backward normalization should not call the forward execute function!");
+  NVTE_ERROR(
+      "Backward normalization should not call the forward execute function. "
+      "Use the backward-specific execute overload instead.");
 }
 
 template <typename KernelParamsType>
@@ -154,7 +193,7 @@ void TeNormalizationPlan<KernelParamsType>::_build() {
 }
 
 template <typename KernelParamsType>
-std::vector<size_t> TeNormalizationPlan<KernelParamsType>::getWorkspaceShape() const {
+Shape TeNormalizationPlan<KernelParamsType>::getWorkspaceShape() const {
   size_t workspace_size = _launch_params.getTotalWorkspaceBytes(_is_layernorm);
   if (workspace_size == 0) {
     // Workspace size must not be zero since that corresponds to a
@@ -201,7 +240,9 @@ void TeNormalizationPlan<ForwardKernelParams>::execute(void* x_dptr, void* gamma
                                                        void* dx_dptr, void* dz_dptr, void* add_dptr,
                                                        void* dbeta_dptr, void* dgamma_dptr,
                                                        void* workspace_dptr, cudaStream_t stream) {
-  NVTE_ERROR("Forward normalization should not call the backward execute function!");
+  NVTE_ERROR(
+      "Forward normalization should not call the backward execute function. "
+      "Use the forward-specific execute overload instead.");
 }
 
 template <>
@@ -272,7 +313,7 @@ CudnnNormalizationPlan::CudnnNormalizationPlan(NVTE_Norm_Type NormType, NVTE_Nor
       .set_intermediate_data_type(get_cudnn_fe_dtype(ctype))
       .set_compute_data_type(get_cudnn_fe_dtype(ctype));
 
-  if (cudnnGetVersion() >= 90400) _graph.set_sm_count(sm_count);
+  _graph.set_sm_count(sm_count);
 
   const auto batch_dim = static_cast<int32_t>(batch_size);
   const auto hidden_dim = static_cast<int32_t>(hidden_size);
@@ -337,7 +378,17 @@ CudnnNormalizationPlan::CudnnNormalizationPlan(NVTE_Norm_Type NormType, NVTE_Nor
 
     if (_training) _rsigma->set_output(true).set_data_type(get_cudnn_fe_dtype(ctype));
 
-    const auto ZDtype = _fp8_out ? ctype : otype;
+    auto ZDtype = _fp8_out ? ctype : otype;
+    if (_fp8_out) {
+      const bool use_input_dtype = cudnnGetVersion() >= 92500 && _ndim_scale_block == 1 &&
+                                   use_cudnn_mxfp8_norm_output_in_input_dtype();
+      if (use_input_dtype) {
+        NVTE_WARN(
+            "The cuDNN MXFP8 normalization intermediate output uses the input dtype (itype) "
+            "instead of the compute dtype; otype still applies to the final quantized output.");
+        ZDtype = itype;
+      }
+    }
     _z->set_output(!_fp8_out).set_data_type(get_cudnn_fe_dtype(ZDtype));
 
     if (_fp8_out) {
@@ -428,6 +479,23 @@ CudnnNormalizationPlan::CudnnNormalizationPlan(NVTE_Norm_Type NormType, NVTE_Nor
       std::tie(_dx, _dgamma, _dbeta) = std::make_tuple(ret[0], ret[1], ret[2]);
       if (_dbeta != nullptr) NVTE_ERROR("cuDNN rmsnorm dbias incorrectly returned.");
     }
+    // Fuse the add for BackwardAdd stage
+    if (_norm_stage == NVTE_Norm_Stage::BackwardAdd) {
+      NVTE_CHECK(cudnnGetVersion() >= 92100,
+                 "Fused BackwardAdd requires cuDNN >= 9.21.0, but found ", cudnnGetVersion());
+
+      _add = _graph.tensor(fe::graph::Tensor_attributes()
+                               .set_name("add")
+                               .set_dim({batch_dim, hidden_dim, 1, 1})
+                               .set_stride({hidden_dim, 1, hidden_dim, hidden_dim})
+                               .set_data_type(get_cudnn_fe_dtype(wtype)));
+      auto add_options = fe::graph::Pointwise_attributes()
+                             .set_mode(fe::PointwiseMode_t::ADD)
+                             .set_compute_data_type(get_cudnn_fe_dtype(ctype));
+      auto _dx_with_add = _graph.pointwise(_dx, _add, add_options);
+      _dx->set_output(false).set_data_type(get_cudnn_fe_dtype(itype));
+      _dx = _dx_with_add;
+    }
     _dx->set_output(true).set_data_type(get_cudnn_fe_dtype(otype));
     _dgamma->set_output(true).set_data_type(get_cudnn_fe_dtype(otype));
   }
@@ -447,7 +515,7 @@ void CudnnNormalizationPlan::_build() {
       _graph.build_plans(_handle, cudnn_frontend::BuildPlanPolicy_t::HEURISTICS_CHOICE).is_good());
 }
 
-std::vector<size_t> CudnnNormalizationPlan::getWorkspaceShape() const {
+Shape CudnnNormalizationPlan::getWorkspaceShape() const {
   size_t workspace_size = _graph.get_workspace_size();
   if (workspace_size == 0) {
     // Workspace size must not be zero since that corresponds to a
@@ -500,12 +568,15 @@ void CudnnNormalizationPlan::execute(void* x_dptr, void* gamma_dptr, void* mean_
                                      void* rsigma_dptr, void* dx_dptr, void* dz_dptr,
                                      void* add_dptr, void* dbeta_dptr, void* dgamma_dptr,
                                      void* workspace_dptr, cudaStream_t stream) {
-  // cuDNN does not currently support fused backward+add
-  NVTE_CHECK(add_dptr == nullptr);
-
   // Binding data pointers to graph tensors
   _variant_pack = {
       {_x, x_dptr}, {_rsigma, rsigma_dptr}, {_dz, dz_dptr}, {_dgamma, dgamma_dptr}, {_dx, dx_dptr}};
+
+  // Bind the add tensor for fused backward+add
+  if (_norm_stage == NVTE_Norm_Stage::BackwardAdd) {
+    NVTE_CHECK(add_dptr != nullptr, "add_dptr must not be null for BackwardAdd");
+    _variant_pack.insert({{_add, add_dptr}});
+  }
 
   if (_zero_centered)
     _variant_pack.insert({{_scalar_offset, reinterpret_cast<void*>(this->_scalar_dptr.get())},
@@ -532,6 +603,10 @@ NormalizationPlanBase* NormalizationPlanRegistry::getNormalizationPlan(
   auto key =
       get_key(NormBackend, NormType, NormStage, wtype, itype, otype, ctype, batch_size, hidden_size,
               zero_centered_gamma, is_tuned, mode, training, gamma_in_weight_dtype);
+#ifdef __HIP_PLATFORM_AMD__
+  // The ROCm kernels need aligned tensors, so plans for aligned ones must not serve the others.
+  std::get<0>(key) |= uint64_t(is_aligned) << 39;
+#endif
 
   auto it = normalizationPlanMap.find(key);
   if (it != normalizationPlanMap.end()) {
@@ -544,26 +619,25 @@ NormalizationPlanBase* NormalizationPlanRegistry::getNormalizationPlan(
     plan = std::make_unique<CudnnNormalizationPlan>(NormType, NormStage, wtype, itype, otype, ctype,
                                                     batch_size, hidden_size, sm_count,
                                                     zero_centered_gamma, mode, training);
-  } else if (NormStage == NVTE_Norm_Stage::Forward) {
-    plan = std::make_unique<TeNormalizationPlan<ForwardKernelParams>>(
-        NormType, NormStage, wtype, itype, otype, ctype, batch_size, hidden_size, sm_count,
-        zero_centered_gamma, is_tuned);
-  } else {
-    plan = std::make_unique<TeNormalizationPlan<BackwardKernelParams>>(
-        NormType, NormStage, wtype, itype, otype, ctype, batch_size, hidden_size, sm_count,
-        zero_centered_gamma, is_tuned);
-  }
-#else
+  } else
+#endif
   if (NormStage == NVTE_Norm_Stage::Forward) {
     plan = std::make_unique<TeNormalizationPlan<ForwardKernelParams>>(
         NormType, NormStage, wtype, itype, otype, ctype, batch_size, hidden_size, sm_count,
-        zero_centered_gamma, is_tuned, mode, training);
+        zero_centered_gamma, is_tuned
+#ifdef __HIP_PLATFORM_AMD__
+        , mode, training, is_aligned
+#endif
+      );
   } else {
     plan = std::make_unique<TeNormalizationPlan<BackwardKernelParams>>(
         NormType, NormStage, wtype, itype, otype, ctype, batch_size, hidden_size, sm_count,
-        zero_centered_gamma, is_tuned, mode, training);
-  }
+        zero_centered_gamma, is_tuned
+#ifdef __HIP_PLATFORM_AMD__
+        , mode, training, is_aligned
 #endif
+        );
+  }
   normalizationPlanMap.insert({key, std::move(plan)});
   return normalizationPlanMap[key].get();
 }
@@ -590,6 +664,12 @@ bool& _zero_centered_gamma_in_weight_dtype() {
 bool& use_zero_centered_gamma_in_weight_dtype() { return _zero_centered_gamma_in_weight_dtype(); }
 #endif
 
+bool use_cudnn_mxfp8_norm_output_in_input_dtype() {
+  static bool flag =
+      transformer_engine::getenv<bool>("NVTE_CUDNN_MXFP8_NORM_OUTPUT_IN_INPUT_DTYPE");
+  return flag;
+}
+
 }  //  namespace normalization
 }  // namespace transformer_engine
 
@@ -610,4 +690,3 @@ void nvte_enable_zero_centered_gamma_in_weight_dtype(bool enable) {
   transformer_engine::normalization::_zero_centered_gamma_in_weight_dtype() = enable;
 }
 #endif
-

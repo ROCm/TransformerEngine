@@ -8,9 +8,23 @@
 
 # pylint: disable=unused-import
 
+import ctypes
+import functools
 import os
+from ctypes.util import find_library
 from importlib import metadata
-import os
+from pathlib import Path
+from typing import Optional, Tuple
+
+# If built against ROCm runtime wheels, initialize rocm-sdk before native libs load.
+try:
+    from . import _rocm_init
+except ImportError:
+    pass
+else:
+    _rocm_init.initialize()
+    del _rocm_init
+
 import transformer_engine.common
 
 _use_pytorch = True
@@ -28,6 +42,71 @@ if os.getenv("NVTE_FRAMEWORK"):
     else:
         _use_pytorch = "pytorch" in _frameworks
         _use_jax = "jax" in _frameworks
+
+# Minimum NCCL version for the runtime-loaded NCCL EP backend.
+_NCCL_EP_MIN_VERSION = (2, 30, 4)
+
+
+@functools.lru_cache(maxsize=1)
+def _nccl_runtime_version() -> Optional[Tuple[int, int, int]]:
+    """Return runtime (major, minor, patch) from libnccl.so.2, or None if unavailable."""
+    try:
+        libnccl = ctypes.CDLL("libnccl.so.2", mode=ctypes.RTLD_LOCAL)
+        ncclGetVersion = libnccl.ncclGetVersion
+    except (OSError, AttributeError):
+        return None
+    ver = ctypes.c_int(0)
+    if ncclGetVersion(ctypes.byref(ver)) != 0:
+        return None
+    v = ver.value
+    return (v // 10000, (v // 100) % 100, v % 100)
+
+
+def _nccl_ep_library_installed() -> bool:
+    if nccl_ep_home := os.getenv("NCCL_EP_HOME"):
+        home = Path(nccl_ep_home)
+        if any(
+            library.is_file()
+            for lib_dir in ("lib", "lib64")
+            for library in (home / lib_dir).glob("libnccl_ep.so*")
+        ):
+            return True
+
+    try:
+        transformer_engine.common._get_shared_object_file("nccl_ep")
+    except FileNotFoundError:
+        return find_library("nccl_ep") is not None
+    else:
+        return True
+
+
+def is_nccl_ep_available() -> bool:
+    """Return True if the NCCL EP library and a compatible NCCL runtime are available."""
+    if not _nccl_ep_library_installed():
+        return False
+    cur = _nccl_runtime_version()
+    return cur is not None and cur >= _NCCL_EP_MIN_VERSION
+
+
+def require_nccl_ep() -> None:
+    """Raise RuntimeError if NCCL EP cannot run on the current libnccl."""
+    if not _nccl_ep_library_installed():
+        raise RuntimeError(
+            "NCCL EP library libnccl_ep.so is not installed. Build Transformer Engine "
+            "with NVTE_WITH_NCCL_EP=1."
+        )
+    mn = ".".join(str(x) for x in _NCCL_EP_MIN_VERSION)
+    cur = _nccl_runtime_version()
+    if cur is None:
+        raise RuntimeError(
+            f"NCCL EP requires NCCL >= {mn}; could not load libnccl.so.2 or query its "
+            "version. Install NCCL or ensure libnccl.so.2 is on the loader path."
+        )
+    if cur < _NCCL_EP_MIN_VERSION:
+        raise RuntimeError(
+            f"NCCL EP requires NCCL >= {mn} at runtime; found "
+            f"{'.'.join(str(x) for x in cur)}. Upgrade NCCL to a compatible version."
+        )
 
 try:
     if _use_pytorch: from . import pytorch
@@ -86,8 +165,6 @@ except FileNotFoundError as e:
 try:
     __version__ = str(metadata.version("transformer_engine"))
 except metadata.PackageNotFoundError:
-    if not transformer_engine.common.te_rocm_build:
-        raise
-    _te_core_installed, _, __version__ = transformer_engine.common.get_te_core_package_info()
+    _te_core_installed, _, __version__ = transformer_engine.common.get_te_core_package_info(True)
     if not _te_core_installed:
         raise

@@ -6,18 +6,106 @@
 
 #include <iostream>
 #include <cstdlib>
+#include <mutex>
 #include <stdexcept>
+#include <string>
 #include <type_traits>
+#include <unordered_map>
+#include <vector>
 #include "ck_fused_attn/ck_fused_attn.hpp"
-#include "mha_fwd.h"
+#include "qola_mha_fwd.h"
 #include "ck_fused_attn_utils.hpp"
 
 namespace ck_fused_attn{
 
-// print the fmha traits and fmha_args when calling ck apis
-void log_fwd_config(const char* func_name, bool has_dropout, const aiter::mha_fwd_args& fmha_args){
+#if FA_WITH_SINK
+namespace {
+// D64 gfx1250 fmha_fwd_with_sink_asm (ENABLE_SINK=1): requires non-null sink_ptr
+// of shape [nhead] fp32 in "AITER post-scale domain".  The kernel adds
+// exp(sink_val[h]) to every row's softmax denominator.  We initialize to
+// -1e30f so expf(-1e30f)=0.0f in fp32 — zero contribution, matching the
+// UnfusedDotProductAttention reference which has no sink term.
+// D128 (ENABLE_SINK=0): dispatch guard rejects sink_ptr!=nullptr; leave null.
+//
+// The buffer is read-only to the kernel (an input logit vector, never written
+// back), so a single immutable buffer can be shared safely by any number of
+// concurrent kernel launches / host threads.
+//
+// We keep one buffer *per device*, allocated lazily and kept for the process
+// lifetime.
+constexpr int kSinkBufMaxHeads = 256;
+static std::mutex                      s_sink_mutex;
+static std::unordered_map<int, float*> s_sink_bufs;  // device id -> device buffer
 
-  std::ostream* log_file = get_ck_log_stream();
+// Resolve the device a kernel launched on `stream` will execute on.
+int device_for_stream(hipStream_t stream){
+  hipDevice_t hip_dev = 0;
+  if(stream != nullptr) {
+    if (hipStreamGetDevice(stream, &hip_dev) == hipSuccess){
+      return static_cast<int>(hip_dev);
+    }
+  }
+  // Default/null stream, or query unsupported/failed: use the current device.
+  int dev = 0;
+  if(hipGetDevice(&dev) != hipSuccess){
+    throw std::runtime_error(
+      "ck_fused_attn fwd: hipGetDevice failed while resolving gfx1250 sink buffer device.");
+  }
+  return dev;
+}
+
+const void* get_gfx1250_sink_buf(int dev){
+  std::lock_guard<std::mutex> lock(s_sink_mutex);
+
+  auto it = s_sink_bufs.find(dev);
+  if(it != s_sink_bufs.end()){
+    return it->second;
+  }
+
+  // Allocate on the intended device regardless of the current device, then
+  // restore the previous current device so we don't perturb the caller.
+  int prev_dev = 0;
+  bool switched = false;
+  if(hipGetDevice(&prev_dev) == hipSuccess && prev_dev != dev){
+    if(hipSetDevice(dev) == hipSuccess){
+      switched = true;
+    }
+  }
+
+  float* buf = nullptr;
+  hipError_t err = hipMalloc(&buf, kSinkBufMaxHeads * sizeof(float));
+  if(err == hipSuccess && buf != nullptr){
+    std::vector<float> fill(kSinkBufMaxHeads, -1e30f);
+    err = hipMemcpy(buf, fill.data(),
+                    kSinkBufMaxHeads * sizeof(float), hipMemcpyHostToDevice);
+    if(err != hipSuccess){
+      hipFree(buf);
+      buf = nullptr;
+    }
+  } else {
+    buf = nullptr;
+  }
+
+  if(switched){
+    hipSetDevice(prev_dev);
+  }
+
+  if(buf == nullptr){
+    throw std::runtime_error(
+      std::string("ck_fused_attn fwd: failed to allocate/initialize gfx1250 sink "
+                  "buffer on device ") + std::to_string(dev)
+      + " (" + hipGetErrorString(err) + ").");
+  }
+
+  s_sink_bufs.emplace(dev, buf);
+  return buf;
+}
+}  // namespace
+#endif  //FA_WITH_SINK
+
+// print the fmha traits and fmha_args when calling ck apis
+void log_fwd_config(const char* func_name, bool has_dropout, const aiter::mha_fwd_args& fmha_args, std::ostream* log_file){
+
   (*log_file) << "\n" << func_name << "\n";
 
   // debug fmha_traits
@@ -91,6 +179,10 @@ void log_fwd_config(const char* func_name, bool has_dropout, const aiter::mha_fw
 
   log_value(log_file, "dropout_seed_ptr", std::get<0>(std::get<std::pair<const void*, const void*>>(fmha_args.drop_seed_offset)));
   log_value(log_file, "dropout_offset_ptr", std::get<1>(std::get<std::pair<const void*, const void*>>(fmha_args.drop_seed_offset)));
+  log_value(log_file, "num_splits", fmha_args.num_splits);
+  log_value(log_file, "splitkv_workspace_ptr", fmha_args.splitkv_workspace_ptr);
+  log_value(log_file, "has_sink", fmha_args.has_sink);
+  log_value(log_file, "sink_ptr", fmha_args.sink_ptr);
 }
 
 void dump_fwd_timings(const char* dump_path, float average_runtime){
@@ -99,142 +191,89 @@ void dump_fwd_timings(const char* dump_path, float average_runtime){
   file << average_runtime << "\n";
 }
 
-hipError_t _ck_attn_fwd_impl(
-  DType dtype,
-  uint64_t b, uint64_t h, uint64_t hg, uint64_t s_q, uint64_t s_kv, uint64_t d_qk, uint64_t d_v, uint64_t bias_b, uint64_t bias_h,
-  uint64_t max_tokens_q,
-  const void* q_ptr,
-  uint64_t stride_b_q, uint64_t stride_h_q, uint64_t stride_s_q,
-  const void* k_ptr,
-  uint64_t stride_b_k, uint64_t stride_h_k, uint64_t stride_s_k,
-  const void* v_ptr,
-  uint64_t stride_b_v, uint64_t stride_h_v, uint64_t stride_s_v,
-  const void* bias_ptr,
-  const void* alibi_slope_ptr,
-  const void* cu_seqlen_q_ptr, const void* cu_seqlen_kv_ptr,
-  const void* cu_seqlen_q_padded_ptr, const void* cu_seqlen_kv_padded_ptr,
-  bool is_training,
-  float scaling_factor,
-  float dropout_probability,
-  void* philox_seed_ptr, void* philox_offset_ptr,
-  BiasType attn_bias_type,
-  MaskType attn_mask_type,
-  int64_t window_size_left, int64_t window_size_right,
-  void* o_ptr,
-  uint64_t stride_b_o, uint64_t stride_h_o, uint64_t stride_s_o,
-  void* lse_ptr,
-  bool uses_fwd_v3,
-  int how_v3_bf16_cvt,
-  bool is_group_mode,
-  const char* func_name,
-  hipStream_t stream){
-
-  bool has_dropout = (is_training && dropout_probability > 0.f);
-  bool has_lse = (lse_ptr != nullptr);
-
-  /* CK input parameters */
-  ck_tile::index_t batch = b;
-  ck_tile::index_t nhead = h;
-  ck_tile::index_t hdim_q = d_qk;
-  ck_tile::index_t nhead_k = hg;
-  ck_tile::index_t hdim_v = d_v;
-  ck_tile::index_t max_seqlen_q = s_q;
-  ck_tile::index_t max_seqlen_k = s_kv;
-
-  float scale_s = scaling_factor;
-  float logits_soft_cap = 0.f;
-  float p_drop = dropout_probability;
-
-  ck_tile::index_t left, right;
-  left = window_size_left;
-  right = window_size_right;
-  mask_enum mask_type = static_cast<mask_enum>(attn_mask_type);
-  
-  bool ck_log_config = false;
-  if (const char* env_p = std::getenv("CK_FUSED_ATTN_LOG_CONFIG") ) {
-    if (env_p != nullptr && std::string(env_p) == "1")
-      ck_log_config = true;
-  }
-  const char* dump_path = std::getenv("NVTE_DUMP_AITER_RT");
-  // print kernel name on verbose mode
-  ck_tile::stream_config stream_config{stream, dump_path!=nullptr, get_ck_log_stream() != nullptr};
+// Populate the AITER mha_fwd_args from TE's CKAttnFwdArgs. Shared by ck_attn_fwd
+// (real launch) and ck_attn_fwd_uses_v3 (v3 availability probe) so the probe can
+// never disagree with the launch. v3_api_check is left false here; callers flip it.
+// The stream-dependent max_seqlen override (NVTE_CK_RUNTIME_MAX_SEQLEN) and sink_ptr
+// are applied by ck_attn_fwd after this returns; they do not affect v3 kernel selection.
+aiter::mha_fwd_args build_fwd_fmha_args(const CKAttnFwdArgs& args){
 
   bias_enum bias_type = bias_enum::no_bias;
   BiasShape bias_shape = BiasShape::k11SS;
+  if (!args.is_group_mode()) {
+    std::tie(bias_type, bias_shape) = get_ck_bias_type_shape(&args);
+  }
 
   aiter::mha_fwd_args fmha_args{};
-  fmha_args.q_ptr = q_ptr;
-  fmha_args.k_ptr = k_ptr;
-  fmha_args.v_ptr = v_ptr;
+  fmha_args.q_ptr = args.q_ptr;
+  fmha_args.k_ptr = args.k_ptr;
+  fmha_args.v_ptr = args.v_ptr;
 
-  fmha_args.batch    = batch;
-  fmha_args.seqlen_q = max_seqlen_q; // unused in group mode
-  fmha_args.hdim_q   = hdim_q;
-  fmha_args.hdim_v   = hdim_v;
-  fmha_args.nhead_q  = nhead;
-  fmha_args.nhead_k  = nhead_k;
+  fmha_args.batch    = args.b;
+  fmha_args.seqlen_q = args.s_q; // unused in group mode
+  fmha_args.hdim_q   = args.d_qk;
+  fmha_args.hdim_v   = args.d_v;
+  fmha_args.nhead_q  = args.h;
+  fmha_args.nhead_k  = args.hg;
 
-  fmha_args.stride_q       = stride_s_q;
-  fmha_args.stride_k       = stride_s_k;
-  fmha_args.stride_v       = stride_s_v;
-  fmha_args.nhead_stride_q = stride_h_q;
-  fmha_args.nhead_stride_k = stride_h_k;
-  fmha_args.nhead_stride_v = stride_h_v;
-  fmha_args.batch_stride_q = stride_b_q;
-  fmha_args.batch_stride_k = stride_b_k;
-  fmha_args.batch_stride_v = stride_b_v;
+  fmha_args.stride_q       = args.stride_s_q;
+  fmha_args.stride_k       = args.stride_s_k;
+  fmha_args.stride_v       = args.stride_s_v;
+  fmha_args.nhead_stride_q = args.stride_h_q;
+  fmha_args.nhead_stride_k = args.stride_h_k;
+  fmha_args.nhead_stride_v = args.stride_h_v;
+  fmha_args.batch_stride_q = args.stride_b_q;
+  fmha_args.batch_stride_k = args.stride_b_k;
+  fmha_args.batch_stride_v = args.stride_b_v;
 
-  if (is_group_mode) {
-    fmha_args.seqstart_q_ptr = cu_seqlen_q_padded_ptr==nullptr? cu_seqlen_q_ptr: cu_seqlen_q_padded_ptr;
-    fmha_args.seqstart_k_ptr = cu_seqlen_kv_padded_ptr==nullptr? cu_seqlen_kv_ptr: cu_seqlen_kv_padded_ptr;
-    fmha_args.seqlen_q_ptr = nullptr;
-    fmha_args.seqlen_k_ptr = nullptr;
-    fmha_args.cu_seqlen_q_ptr = cu_seqlen_q_ptr;
-    fmha_args.cu_seqlen_k_ptr = cu_seqlen_kv_ptr;
+  if (args.is_group_mode()) {
+    fmha_args.seqstart_q_ptr = args.cu_seqlen_q_padded_ptr==nullptr? args.cu_seqlen_q_ptr : args.cu_seqlen_q_padded_ptr;
+    fmha_args.seqstart_k_ptr = args.cu_seqlen_kv_padded_ptr==nullptr? args.cu_seqlen_kv_ptr : args.cu_seqlen_kv_padded_ptr;
+    fmha_args.cu_seqlen_q_ptr = args.cu_seqlen_q_ptr;
+    fmha_args.cu_seqlen_k_ptr = args.cu_seqlen_kv_ptr;
   } else {
     fmha_args.seqstart_q_ptr = nullptr;
     fmha_args.seqstart_k_ptr = nullptr;
-    fmha_args.seqlen_q_ptr = nullptr;
-    fmha_args.seqlen_k_ptr = nullptr;
     fmha_args.cu_seqlen_q_ptr = nullptr;
     fmha_args.cu_seqlen_k_ptr = nullptr;
-    std::tie(bias_type, bias_shape) = get_ck_bias_type_shape(attn_bias_type, b, h, bias_b, bias_h);
   }
+  fmha_args.seqlen_q_ptr = nullptr;
+  fmha_args.seqlen_k_ptr = nullptr;
 
-  fmha_args.bias_ptr = bias_type==bias_enum::alibi? alibi_slope_ptr :bias_ptr;
-  fmha_args.lse_ptr  = lse_ptr;
-  fmha_args.o_ptr    = o_ptr;
+  fmha_args.bias_ptr = bias_type==bias_enum::alibi? args.alibi_slope_ptr : args.bias_ptr;
+  fmha_args.lse_ptr  = args.lse_ptr;
+  fmha_args.o_ptr    = args.o_ptr;
 
   fmha_args.block_scale_seqstart_q_ptr = nullptr;
   fmha_args.block_scale_seqstart_k_ptr = nullptr;
-  fmha_args.sink_ptr = nullptr;
-  fmha_args.seqlen_k     = max_seqlen_k; // unused in group mode (or kvcache enabled)
-  fmha_args.max_seqlen_q = max_seqlen_q;
+  fmha_args.sink_ptr = args.sink_ptr;
+  fmha_args.seqlen_k     = args.s_kv; // unused in group mode (or kvcache enabled)
+  fmha_args.max_seqlen_q = args.s_q;
 
-  fmha_args.scale_s = scale_s;
+  fmha_args.scale_s = args.scaling_factor;
 
-  fmha_args.logits_soft_cap = logits_soft_cap;
+  fmha_args.logits_soft_cap = 0.f;
 
   // bias is of shape [b, h , s_q, s_kv]
-  fmha_args.stride_bias = is_group_mode? 0 : (bias_type==bias_enum::alibi? 0: max_seqlen_k);
-  fmha_args.stride_o          = stride_s_o;
-  fmha_args.nhead_stride_bias = get_nhead_stride_bias(bias_shape, max_seqlen_q, max_seqlen_k, is_group_mode);
-  fmha_args.batch_stride_bias = get_batch_stride_bias(bias_h, bias_shape, max_seqlen_q, max_seqlen_k, is_group_mode, true);
+  fmha_args.stride_bias = args.is_group_mode()? 0 : (bias_type==bias_enum::alibi? 0: args.s_kv);
+  fmha_args.stride_o          = args.stride_s_o;
+  fmha_args.nhead_stride_bias = get_nhead_stride_bias(bias_shape, args.s_q, args.s_kv, args.is_group_mode());
+  fmha_args.batch_stride_bias = get_batch_stride_bias(args.bias_h, bias_shape, args.s_q, args.s_kv, args.is_group_mode(), true);
   // softmax_lse is of shape [b, h, s_q]
-  fmha_args.nhead_stride_lse  = is_group_mode? max_tokens_q : max_seqlen_q;
-  fmha_args.batch_stride_lse  = is_group_mode? 0 : nhead * max_seqlen_q;
-  fmha_args.nhead_stride_o    = stride_h_o;
-  fmha_args.batch_stride_o    = stride_b_o;
+  fmha_args.nhead_stride_lse  = args.is_group_mode()? args.max_tokens_q : args.s_q;
+  fmha_args.batch_stride_lse  = args.is_group_mode()? 0 : args.h * args.s_q;
+  fmha_args.nhead_stride_o    = args.stride_h_o;
+  fmha_args.batch_stride_o    = args.stride_b_o;
 
-  fmha_args.window_size_left  = left;
-  fmha_args.window_size_right = right;
-  fmha_args.mask_type         = static_cast<ck_tile::index_t>(mask_type);
+  fmha_args.window_size_left  = args.window_size_left;
+  fmha_args.window_size_right = args.window_size_right;
+  fmha_args.mask_type         = static_cast<ck_tile::index_t>(static_cast<mask_enum>(args.attn_mask_type));
 
   fmha_args.rand_val_ptr = nullptr;
 
-  fmha_args.stride_randval       = max_seqlen_k;
+  fmha_args.stride_randval       = args.s_kv;
   // Unused
-  fmha_args.nhead_stride_randval = 0; 
+  fmha_args.nhead_stride_randval = 0;
   fmha_args.batch_stride_randval = 0;
   fmha_args.nhead_stride_q_descale = 0;
   fmha_args.nhead_stride_k_descale = 0;
@@ -243,40 +282,111 @@ hipError_t _ck_attn_fwd_impl(
   fmha_args.batch_stride_k_descale = 0;
   fmha_args.batch_stride_v_descale = 0;
 
-  fmha_args.p_drop    = p_drop;
+  fmha_args.p_drop    = args.dropout_probability;
   fmha_args.s_randval = 0;
-  fmha_args.drop_seed_offset = std::pair<const void*, const void*>{philox_seed_ptr, philox_offset_ptr};
-  fmha_args.use_asm_v3      = uses_fwd_v3;
-  fmha_args.how_v3_bf16_cvt = how_v3_bf16_cvt;
+  fmha_args.drop_seed_offset = std::pair<const void*, const void*>{args.philox_seed_ptr, args.philox_offset_ptr};
+  fmha_args.use_asm_v3      = args.uses_fwd_v3;
+  fmha_args.how_v3_bf16_cvt = args.how_v3_bf16_cvt;
   fmha_args.v3_api_check    = false;
-  fmha_args.data_type       = get_data_type_str(dtype);
-  fmha_args.is_group_mode   = is_group_mode;
+  fmha_args.data_type       = get_data_type_str(args.dtype);
+  fmha_args.is_group_mode   = args.is_group_mode();
   fmha_args.bias_type       = static_cast<int>(bias_type);
-  fmha_args.has_lse         = lse_ptr!=nullptr;
-  fmha_args.qscale_type     = static_cast<int>(quant_scale_enum::no_scale);
-  fmha_args.has_sink        = false;
-  fmha_args.q_descale_ptr    = nullptr;
-  fmha_args.k_descale_ptr    = nullptr;
-  fmha_args.v_descale_ptr    = nullptr;
+  fmha_args.has_lse         = args.lse_ptr!=nullptr;
+  fmha_args.qscale_type     = static_cast<int>(
+      args.dtype == DType::kFloat8
+          ? quant_scale_enum::pertensor
+          : quant_scale_enum::no_scale);
+  fmha_args.has_sink        = args.has_sink;
+  fmha_args.q_descale_ptr    = args.q_descale_ptr;
+  fmha_args.k_descale_ptr    = args.k_descale_ptr;
+  fmha_args.v_descale_ptr    = args.v_descale_ptr;
+  // sink_size is CK's StreamingLLM sink *prefix width* in key columns, which is a
+  // different feature from the learnable softmax offset NVTE asks for here. The
+  // offset only needs has_sink + sink_ptr (CK folds it into the softmax
+  // denominator).
+  // (aiter's mha_bwd_args has no sink_size at all). Keep it at 0.
   fmha_args.sink_size        = 0;
   fmha_args.min_seqlen_q     = 0;
   fmha_args.block_scale_size_q  = 0;
   fmha_args.block_scale_size_kv = 0;
 
-  if(const char* env_p = std::getenv("NVTE_CK_RUNTIME_MAX_SEQLEN")){
-    if(is_group_mode && std::string(env_p) == "1"){
-      if(ck_log_config){
-        std::cout << "attn_fwd(ck): Enabling runtime max_seqlen calculation for small seqlen optimization.";
-      }
-      fmha_args.max_seqlen_q = get_runtime_max_seqlen(b, cu_seqlen_q_ptr, cu_seqlen_q_padded_ptr, lse_ptr, stream);
+  fmha_args.num_splits = args.num_splits;
+  fmha_args.splitkv_workspace_ptr = args.splitkv_workspace_ptr;
+
+  return fmha_args;
+}
+
+// Split-KV and sink dispatchers do not honor v3_api_check, so a naive
+// mha_fwd(..., v3_api_check=true) can still launch a real kernel when those
+// paths are compiled in. Unused today; the FP8 probe in ck_attn_fwd clears
+// sink/split-KV fields before using the same dry-run.
+#if !(FA_WITH_SINK || FA_WITH_NATIVE_SPLITKV)
+// Probe whether AITER's v3 (asm) forward path will run for this config, without
+// launching any kernel. Builds the same args as ck_attn_fwd and relies on AITER's
+// v3_api_check dry-run (returns 1 when v3 is available, -1 otherwise).
+bool ck_attn_fwd_uses_v3(const CKAttnFwdArgs& args){
+  aiter::mha_fwd_args fmha_args = build_fwd_fmha_args(args);
+  fmha_args.v3_api_check = true;
+  // No kernel is launched in check mode, so the stream/log flags are irrelevant.
+  ck_tile::stream_config stream_config{nullptr, false, false};
+  return QOLA_NS(mha_fwd)(fmha_args, stream_config) == 1;
+}
+#endif
+
+hipError_t ck_attn_fwd(const CKAttnFwdArgs& args, hipStream_t stream){
+
+  bool has_dropout = (args.is_training && args.dropout_probability > 0.f);
+
+  const char* dump_path = std::getenv("NVTE_DUMP_AITER_RT");
+  auto* log_file = get_ck_log_stream();
+  // print kernel name on verbose mode
+  ck_tile::stream_config stream_config{stream, dump_path!=nullptr, get_ck_log_stream() != nullptr};
+
+  aiter::mha_fwd_args fmha_args = build_fwd_fmha_args(args);
+
+  // This PR wires AITER gfx950 FP8 FMHA through the v3 ASM kernels only.
+  // Upstream CK has an FP8 tile path, but it is not enabled here, so a failed
+  // ASM probe must not fall through to an unvalidated CK launch. Enabling CK
+  // tile FP8 is a separate change.
+  //
+  // QoLA builds with FA_WITH_SINK and FA_WITH_NATIVE_SPLITKV, and those
+  // dispatchers run before fmha_fwd_v3 without honoring v3_api_check. Clear
+  // sink/split-KV fields so the probe reaches the v3 dry-run and cannot launch
+  // a real kernel (same reason ck_attn_fwd_uses_v3 is compiled out).
+  if(args.dtype == DType::kFloat8){
+    aiter::mha_fwd_args probe_args = fmha_args;
+    probe_args.v3_api_check = true;
+    probe_args.num_splits = 0;
+    probe_args.splitkv_workspace_ptr = nullptr;
+    probe_args.has_sink = false;
+    probe_args.sink_ptr = nullptr;
+    ck_tile::stream_config probe_config{nullptr, false, false};
+    if(QOLA_NS(mha_fwd)(probe_args, probe_config) != 1){
+      throw std::runtime_error(
+        "ck_fused_attn fwd: no AITER fp8bf16 ASM kernel for this configuration.");
     }
   }
 
-  // print ck traits and fmha_args when needed
-  if(ck_log_config){
-     log_fwd_config(func_name, has_dropout, fmha_args);
+  if(const char* env_p = std::getenv("NVTE_CK_RUNTIME_MAX_SEQLEN")){
+    if(args.is_group_mode() && std::string(env_p) == "1"){
+      if(log_file){
+        *log_file << "attn_fwd(ck): Enabling runtime max_seqlen calculation for small seqlen optimization.";
+      }
+      fmha_args.max_seqlen_q = get_runtime_max_seqlen(args.b, args.cu_seqlen_q_ptr, args.cu_seqlen_q_padded_ptr, args.lse_ptr, stream);
+    }
   }
-  float average_runtime = aiter::mha_fwd(fmha_args, stream_config);
+#if FA_WITH_SINK
+  if (args.uses_fwd_v3 && !args.has_sink && args.h <= kSinkBufMaxHeads &&
+      QOLA_NS(mha_fwd_with_sink_supported)(fmha_args)) {
+    fmha_args.sink_ptr = get_gfx1250_sink_buf(device_for_stream(stream));
+  }
+#endif
+
+  // print ck traits and fmha_args when needed
+  if(log_file){
+     log_fwd_config(__FUNCTION__, has_dropout, fmha_args, log_file);
+  }
+  float average_runtime = QOLA_NS(mha_fwd)(fmha_args, stream_config);
   if(average_runtime < 0){
     //TODO: better error out system
     throw std::runtime_error("fused attn configs not supported in ck_fused_attn fwd pass.");
@@ -287,113 +397,22 @@ hipError_t _ck_attn_fwd_impl(
   return hipSuccess;
 }
 
-hipError_t ck_attn_fwd(
-  DType dtype,
-  uint64_t b, uint64_t h, uint64_t hg, uint64_t s_q, uint64_t s_kv, uint64_t d_qk, uint64_t d_v, uint64_t bias_b, uint64_t bias_h,
-  const void* q_ptr,
-  uint64_t stride_b_q, uint64_t stride_h_q, uint64_t stride_s_q,
-  const void* k_ptr,
-  uint64_t stride_b_k, uint64_t stride_h_k, uint64_t stride_s_k,
-  const void* v_ptr,
-  uint64_t stride_b_v, uint64_t stride_h_v, uint64_t stride_s_v,
-  const void* bias_ptr,
-  const void* alibi_slope_ptr,
-  bool is_training,
-  float scaling_factor,
-  float dropout_probability,
-  void* philox_seed_ptr, void* philox_offset_ptr,
-  BiasType attn_bias_type,
-  MaskType attn_mask_type,
-  int64_t window_size_left, int64_t window_size_right,
-  void* o_ptr,
-  uint64_t stride_b_o, uint64_t stride_h_o, uint64_t stride_s_o,
-  void* lse_ptr,
-  bool uses_fwd_v3,
-  int how_v3_bf16_cvt,
-  hipStream_t stream){
-
-  return _ck_attn_fwd_impl(
-    dtype,
-    b, h, hg, s_q, s_kv, d_qk, d_v, bias_b, bias_h,
-    0,
-    q_ptr, stride_b_q, stride_h_q, stride_s_q,
-    k_ptr, stride_b_k, stride_h_k, stride_s_k,
-    v_ptr, stride_b_v, stride_h_v, stride_s_v,
-    bias_ptr,
-    alibi_slope_ptr,
-    nullptr, nullptr, // cu_seqlen_q_ptr, cu_seqlen_kv_ptr,
-    nullptr, nullptr, // cu_seqlen_q_padded_ptr, cu_seqlen_kv_padded_ptr
-    is_training,
-    scaling_factor,
-    dropout_probability,
-    philox_seed_ptr, philox_offset_ptr,
-    attn_bias_type,
-    attn_mask_type,
-    window_size_left, window_size_right,
-    o_ptr,
-    stride_b_o, stride_h_o, stride_s_o,
-    lse_ptr,
-    uses_fwd_v3,
-    how_v3_bf16_cvt,
-    false,
-    __FUNCTION__, // func_name
-    stream
-  );
+int ck_attn_fwd_num_splits(const CKAttnFwdArgs& args){
+#if FA_WITH_NATIVE_SPLITKV
+  aiter::mha_fwd_args fmha_args = build_fwd_fmha_args(args);
+  return QOLA_NS(mha_fwd_calculate_num_splits)(fmha_args);
+#else
+  return -1;
+#endif
 }
 
-hipError_t ck_attn_varlen_fwd(
-  DType dtype,
-  uint64_t b, uint64_t h, uint64_t hg, uint64_t s_q, uint64_t s_kv, uint64_t d_qk, uint64_t d_v,
-  uint64_t max_tokens_q,
-  const void* q_ptr,
-  uint64_t stride_h_q, uint64_t stride_s_q,
-  const void* k_ptr,
-  uint64_t stride_h_k, uint64_t stride_s_k,
-  const void* v_ptr,
-  uint64_t stride_h_v, uint64_t stride_s_v,
-  const void* cu_seqlen_q_ptr, const void* cu_seqlen_kv_ptr,
-  const void* cu_seqlen_q_padded_ptr, const void* cu_seqlen_kv_padded_ptr,
-  bool is_training,
-  float scaling_factor,
-  float dropout_probability,
-  void* philox_seed_ptr, void* philox_offset_ptr,
-  MaskType attn_mask_type,
-  int64_t window_size_left, int64_t window_size_right,
-  void* o_ptr,
-  uint64_t stride_h_o, uint64_t stride_s_o,
-  void* lse_thd_ptr,
-  bool uses_fwd_v3,
-  int how_v3_bf16_cvt,
-  hipStream_t stream){
-
-  return _ck_attn_fwd_impl(
-    dtype,
-    b, h, hg, s_q, s_kv, d_qk, d_v, 0, 0,
-    max_tokens_q,
-    q_ptr, 0, stride_h_q, stride_s_q,
-    k_ptr, 0, stride_h_k, stride_s_k,
-    v_ptr, 0, stride_h_v, stride_s_v,
-    nullptr, // bias_ptr,
-    nullptr, // alibi_slope_ptr
-    cu_seqlen_q_ptr, cu_seqlen_kv_ptr,
-    cu_seqlen_q_padded_ptr, cu_seqlen_kv_padded_ptr,
-    is_training,
-    scaling_factor,
-    dropout_probability,
-    philox_seed_ptr, philox_offset_ptr,
-    BiasType::no_bias,
-    attn_mask_type,
-    window_size_left, window_size_right,
-    o_ptr,
-    0, stride_h_o, stride_s_o,
-    lse_thd_ptr,
-    uses_fwd_v3,
-    how_v3_bf16_cvt,
-    true,
-    __FUNCTION__, // func_name
-    stream
-  );
+size_t ck_attn_fwd_workspace_size(const CKAttnFwdArgs& args){
+#if FA_WITH_NATIVE_SPLITKV
+  aiter::mha_fwd_args fmha_args = build_fwd_fmha_args(args);
+  return QOLA_NS(mha_fwd_workspace_size)(fmha_args);
+#else
+  return 0;
+#endif
 }
 
 }//namespace ck_fused_attn
-

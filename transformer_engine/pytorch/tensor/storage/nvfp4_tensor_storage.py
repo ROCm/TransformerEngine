@@ -1,3 +1,5 @@
+# This file was modified for portability to AMDGPU
+# Copyright (c) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2022-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 #
 # See LICENSE for license information.
@@ -8,17 +10,17 @@ from __future__ import annotations
 from collections.abc import Iterable
 import functools
 import math
-from typing import Any, Dict, Optional, Tuple, Union
+from typing import Annotated, Any, Dict, Optional, Tuple, Union
 import warnings
 
 import torch
 
 import transformer_engine_torch as tex
-from transformer_engine_torch import DType as TE_DType
 
-from ...quantized_tensor import QuantizedTensorStorage, Quantizer
+from ...quantized_tensor import InnerTensor, QuantizedTensorStorage, Quantizer
+from .._quantization_helpers import safe_quantized_repr
 
-from ...constants import TE_DType as torch_to_transformer_engine_dtype
+from ...constants import TE_DType as torch_to_transformer_engine_dtype, DType
 from ...utils import _empty_tensor
 
 
@@ -42,14 +44,31 @@ class _FromNVFP4Func(torch.autograd.Function):
         dtype: torch.dtype,
     ) -> torch.Tensor:
         # pylint: disable=missing-function-docstring
+        if tensor._rowwise_data is not None and tensor._rowwise_data.numel() == 0:
+            return torch.empty(tensor.size(), dtype=dtype, device=tensor.device)
+        if tensor._columnwise_data is not None and tensor._columnwise_data.numel() == 0:
+            return torch.empty(tensor.size(), dtype=dtype, device=tensor.device)
 
-        # Dequantize row-wise data
-        if tensor._rowwise_data is not None:
-            return tex.dequantize(tensor, torch_to_transformer_engine_dtype[dtype])
-
-        if tensor._columnwise_data is not None:
+        if tensor._rowwise_data is None and tensor._columnwise_data is None:
+            raise ValueError("Attempted to dequantize NVFP4 tensor with no data")
+        if tensor._rowwise_data is None and tensor._columnwise_data is not None:
             raise NotImplementedError("Dequantizing column-wise NVFP4 data is not implemented yet!")
-        raise ValueError("Attempted to dequantize NVFP4 tensor with no data")
+
+        # ``tex.dequantize`` requires CUDA-resident buffers. Move the raw buffers
+        # to CUDA via the metadata dict rather than the NVFP4 subclass's ``.to()``:
+        # the latter re-enters __torch_dispatch__ -> dequantize -> ``.to()`` and
+        # recurses infinitely when the tensor is CPU-resident (FSDP2 DCP staging).
+        src_device = tensor.device
+        if src_device.type != "cuda":
+            cuda = torch.device("cuda")
+            metadata = {
+                key: (value.to(device=cuda) if isinstance(value, torch.Tensor) else value)
+                for key, value in tensor.get_metadata().items()
+            }
+            cuda_tensor = NVFP4TensorStorage(**metadata)
+            result = tex.dequantize(cuda_tensor, torch_to_transformer_engine_dtype[dtype])
+            return result.to(device=src_device)
+        return tex.dequantize(tensor, torch_to_transformer_engine_dtype[dtype])
 
     @staticmethod
     def backward(
@@ -71,28 +90,31 @@ class NVFP4TensorStorage(QuantizedTensorStorage):
 
     """
 
-    # Row-scaled FP4 data
-    _rowwise_data: Optional[torch.Tensor]
-    # Column-scaled FP4 data
-    _columnwise_data: Optional[torch.Tensor]
-    # Block scaling factors for row-scaled FP4 data
-    _rowwise_scale_inv: torch.Tensor
-    # Block scaling factors for column-scaled FP4 data
-    _columnwise_scale_inv: torch.Tensor
-    # Input absolute maximum value (used to compute tensor scale for
-    # row-scaled FP4 data)
-    _amax_rowwise: torch.Tensor
-    # Input absolute maximum value (used to compute tensor scale for
-    # column-scaled FP4 data)
-    _amax_columnwise: torch.Tensor
+    # Row-scaled FP4 data and its block scaling factors
+    _rowwise_data: Annotated[Optional[torch.Tensor], InnerTensor("rowwise_data")]
+    _rowwise_scale_inv: Annotated[torch.Tensor, InnerTensor("rowwise_scale_inv")]
+    # Column-scaled FP4 data and its block scaling factors
+    _columnwise_data: Annotated[Optional[torch.Tensor], InnerTensor("columnwise_data")]
+    _columnwise_scale_inv: Annotated[torch.Tensor, InnerTensor("columnwise_scale_inv")]
+    # Input absolute maximum values, used to compute the tensor scale
+    _amax_rowwise: Annotated[Optional[torch.Tensor], InnerTensor("amax_rowwise")]
+    _amax_columnwise: Annotated[Optional[torch.Tensor], InnerTensor("amax_columnwise")]
 
     # Builder class for casting to MXFP8
     _quantizer: Optional[Quantizer]
     # FP4 data type
-    _fp4_dtype: TE_DType
+    _fp4_dtype: DType
+    # Data type for block scaling factors
+    _scale_dtype: DType
     # Whether scaling factors are in the swizzled format expected by
     # GEMM
     _with_gemm_swizzled_scales: bool
+    # Whether this NVFP4 tensor uses row-scaled amax metadata
+    _row_scaled_nvfp4: bool
+    # Whether this NVFP4 tensor uses 4over6 map-to-4/map-to-6 block selection
+    _nvfp4_use_4over6: bool
+    # Global E4M3 scale bound used by this NVFP4 tensor
+    _nvfp4_e4m3_max: int
 
     def __new__(
         cls,
@@ -102,24 +124,36 @@ class NVFP4TensorStorage(QuantizedTensorStorage):
         columnwise_scale_inv: torch.Tensor,
         amax_rowwise: torch.Tensor,
         amax_columnwise: torch.Tensor,
-        fp4_dtype: TE_DType,
+        fp4_dtype: Union[DType, tex.DType],
+        scale_dtype: Union[DType, tex.DType],
         quantizer: Optional[Quantizer],
         with_gemm_swizzled_scales: bool,
         *args,
+        fake_dtype: Optional[torch.dtype] = None,
+        row_scaled_nvfp4: bool = False,
+        nvfp4_use_4over6: bool = False,
+        nvfp4_e4m3_max: int = 0,
         **kwargs,
     ):
-
-        instance = super().__new__(cls, *args, **kwargs)
+        if cls is NVFP4TensorStorage:
+            instance = object.__new__(cls)
+            instance._dtype = fake_dtype if fake_dtype is not None else torch.float32
+        else:
+            instance = super().__new__(cls, *args, fake_dtype=fake_dtype, **kwargs)
 
         instance._rowwise_data = rowwise_data
         instance._columnwise_data = columnwise_data
-        instance._fp4_dtype = fp4_dtype
+        instance._fp4_dtype = DType.cast(fp4_dtype)
+        instance._scale_dtype = DType.cast(scale_dtype)
         instance._quantizer = quantizer.copy() if quantizer is not None else None
         instance._rowwise_scale_inv = rowwise_scale_inv
         instance._columnwise_scale_inv = columnwise_scale_inv
         instance._amax_rowwise = amax_rowwise
         instance._amax_columnwise = amax_columnwise
         instance._with_gemm_swizzled_scales = with_gemm_swizzled_scales
+        instance._row_scaled_nvfp4 = row_scaled_nvfp4
+        instance._nvfp4_use_4over6 = nvfp4_use_4over6
+        instance._nvfp4_e4m3_max = nvfp4_e4m3_max
 
         return instance
 
@@ -136,6 +170,34 @@ class NVFP4TensorStorage(QuantizedTensorStorage):
             if t is not None:
                 t.data = _empty_tensor()
 
+    def copy_from_storage(self, src: QuantizedTensorStorage) -> None:
+        """Copy data buffers from another NVFP4TensorStorage."""
+        if not isinstance(src, NVFP4TensorStorage):
+            raise TypeError("copy_from_storage expects NVFP4TensorStorage")
+        if self._fp4_dtype != src._fp4_dtype:
+            raise RuntimeError("FP4 dtype mismatch in copy_from_storage")
+        if self._scale_dtype != src._scale_dtype:
+            raise RuntimeError("Scale dtype mismatch in copy_from_storage")
+        if self._with_gemm_swizzled_scales != src._with_gemm_swizzled_scales:
+            raise RuntimeError("Scale layout mismatch in copy_from_storage")
+        if self._row_scaled_nvfp4 != src._row_scaled_nvfp4:
+            raise RuntimeError("Rowwise amax scaling mode mismatch in copy_from_storage")
+        if self._nvfp4_use_4over6 != src._nvfp4_use_4over6:
+            raise RuntimeError("NVFP4 4over6 mode mismatch in copy_from_storage")
+        if self._nvfp4_e4m3_max != src._nvfp4_e4m3_max:
+            raise RuntimeError("NVFP4 4over6 E4M3 scale bound mismatch in copy_from_storage")
+
+        def _copy_optional(dst: Optional[torch.Tensor], src_tensor: Optional[torch.Tensor]):
+            if dst is not None and src_tensor is not None:
+                dst.copy_(src_tensor)
+
+        _copy_optional(self._rowwise_data, src._rowwise_data)
+        _copy_optional(self._columnwise_data, src._columnwise_data)
+        _copy_optional(self._rowwise_scale_inv, src._rowwise_scale_inv)
+        _copy_optional(self._columnwise_scale_inv, src._columnwise_scale_inv)
+        _copy_optional(self._amax_rowwise, src._amax_rowwise)
+        _copy_optional(self._amax_columnwise, src._amax_columnwise)
+
     def get_metadata(self) -> Dict[str, Any]:
         """Get this tensor's metadata."""
         return {
@@ -146,8 +208,13 @@ class NVFP4TensorStorage(QuantizedTensorStorage):
             "amax_rowwise": self._amax_rowwise,
             "amax_columnwise": self._amax_columnwise,
             "fp4_dtype": self._fp4_dtype,
+            "scale_dtype": self._scale_dtype,
             "quantizer": self._quantizer,
             "with_gemm_swizzled_scales": self._with_gemm_swizzled_scales,
+            "row_scaled_nvfp4": self._row_scaled_nvfp4,
+            "nvfp4_use_4over6": self._nvfp4_use_4over6,
+            "nvfp4_e4m3_max": self._nvfp4_e4m3_max,
+            "fake_dtype": self._dtype,
         }
 
     def prepare_for_saving(self) -> Tuple[list[Optional[torch.Tensor]], NVFP4TensorStorage]:
@@ -184,8 +251,12 @@ class NVFP4TensorStorage(QuantizedTensorStorage):
         """Get this Tensor's data."""
         return self._rowwise_data, self._columnwise_data
 
-    def dequantize(self, *, dtype: torch.dtype = torch.float32) -> torch.Tensor:
+    def dequantize(self, *, dtype: Optional[torch.dtype] = None) -> torch.Tensor:
         """Dequantize to a higher precision."""
+        if dtype is None:
+            dtype = self._dtype
+        if self._rowwise_data is not None and self._rowwise_data.numel() == 0:
+            return torch.empty(self.size(), dtype=dtype, device=self.device)
         return _FromNVFP4Func.forward(None, self, dtype)
 
     def size(self, dim: Optional[int] = None) -> Union[torch.Size, int]:
@@ -207,6 +278,15 @@ class NVFP4TensorStorage(QuantizedTensorStorage):
         if dim is None:
             return torch.Size(shape)
         return shape[dim]
+
+    @property
+    def device(self):
+        """Return the device of the tensor. Define this to avoid expensive PyObject lookups."""
+        if self._rowwise_data is not None:
+            return self._rowwise_data.device
+        if self._columnwise_data is not None:
+            return self._columnwise_data.device
+        raise RuntimeError("NVFP4TensorStorage has no data!")
 
     def view(self, shape: torch.Size):
         # pylint: disable=missing-function-docstring
@@ -265,20 +345,28 @@ class NVFP4TensorStorage(QuantizedTensorStorage):
             amax_columnwise=self._amax_columnwise,
             quantizer=self._quantizer,
             fp4_dtype=self._fp4_dtype,
+            scale_dtype=self._scale_dtype,
             with_gemm_swizzled_scales=self._with_gemm_swizzled_scales,
+            row_scaled_nvfp4=self._row_scaled_nvfp4,
+            nvfp4_use_4over6=self._nvfp4_use_4over6,
+            nvfp4_e4m3_max=self._nvfp4_e4m3_max,
+            fake_dtype=self._dtype,
         )
 
     def __repr__(self):
-        data_rowwise = self.dequantize()
+        try:
+            data_rowwise = self.dequantize()
 
-        return (
-            "NVFP4TensorStorage("
-            f"rowwise_scaled_data={data_rowwise},"
-            f"rowwise_scale_inv={self._rowwise_scale_inv},"
-            f"amax_rowwise={self._amax_rowwise},"
-            f"amax_columnwise={self._amax_columnwise},"
-            ")"
-        )
+            return (
+                "NVFP4TensorStorage("
+                f"rowwise_scaled_data={data_rowwise},"
+                f"rowwise_scale_inv={self._rowwise_scale_inv},"
+                f"amax_rowwise={self._amax_rowwise},"
+                f"amax_columnwise={self._amax_columnwise},"
+                ")"
+            )
+        except Exception as exc:  # pylint: disable=broad-except
+            return safe_quantized_repr(self, "NVFP4TensorStorage", error=exc)
 
     def update_usage(
         self,
@@ -295,6 +383,23 @@ class NVFP4TensorStorage(QuantizedTensorStorage):
             rowwise_usage = self._rowwise_data is not None
         if columnwise_usage is None:
             columnwise_usage = self._columnwise_data is not None
+        requires_amax = not (
+            self._quantizer is not None and self._quantizer.disable_second_level_scale
+        )
+
+        # If both rowwise and columnwise are requested, create columnwise from rowwise if needed
+        if rowwise_usage and columnwise_usage:
+            if (
+                self._rowwise_data is None
+                or self._rowwise_scale_inv is None
+                or (requires_amax and self._amax_rowwise is None)
+            ):
+                raise RuntimeError(
+                    "Cannot update to rowwise and columnwise usage because rowwise data is None."
+                )
+            if self._columnwise_data is None or self._columnwise_scale_inv is None:
+                self._create_columnwise()
+                return
 
         # Update row-scaled data
         if rowwise_usage:
@@ -306,7 +411,7 @@ class NVFP4TensorStorage(QuantizedTensorStorage):
                 raise RuntimeError(
                     "Requested row-wise usage, but NVFP4Tensor is missing row-scaled scale-inverses"
                 )
-            if self._amax_rowwise is None:
+            if requires_amax and self._amax_rowwise is None:
                 raise RuntimeError(
                     "Requested row-wise usage, but NVFP4Tensor is missing per tensor"
                     " row-scaled scale-inverse"
@@ -327,7 +432,7 @@ class NVFP4TensorStorage(QuantizedTensorStorage):
                     "Requested column-wise usage, "
                     "but NVFP4Tensor is missing column-scaled scale-inverses"
                 )
-            if self._amax_columnwise is None:
+            if requires_amax and self._amax_columnwise is None:
                 raise RuntimeError(
                     "Requested column-wise usage, "
                     "but NVFP4Tensor is missing per tensor column-scaled scale-inverse"
@@ -336,3 +441,63 @@ class NVFP4TensorStorage(QuantizedTensorStorage):
             self._columnwise_data = None
             self._columnwise_scale_inv = None
             self._amax_columnwise = None
+
+    def _create_columnwise(self):
+        """
+        Update columnwise data and columnwise scale inv. Can only be used when using 2D scaling.
+        """
+        if self._quantizer is None or not self._quantizer.with_2d_quantization:
+            raise RuntimeError("Cannot create columnwise data without 2D quantization enabled.")
+        rowwise_data = self._rowwise_data
+        if not rowwise_data.is_contiguous():
+            rowwise_data = rowwise_data.contiguous()
+        # NVFP4 requires a specialized transpose that handles nibble repacking
+        self._columnwise_data = tex.nvfp4_data_transpose(rowwise_data, out=self._columnwise_data)
+        if self._columnwise_scale_inv is None:
+            if self._quantizer is None:
+                raise RuntimeError("Cannot create columnwise scale inverse: quantizer is None.")
+            # Use logical shape (self.size()), not packed byte shape (rowwise_data.shape)
+            # NVFP4 packs 2 elements per byte, so rowwise_data.shape[-1] is K/2
+            logical_shape = self.size()
+            columnwise_scale_inv_shape = self._quantizer.get_scale_shape(logical_shape, True)
+            self._columnwise_scale_inv = torch.empty(
+                columnwise_scale_inv_shape,
+                dtype=self._rowwise_scale_inv.dtype,
+                device=self._rowwise_scale_inv.device,
+            )
+        if len(self._rowwise_scale_inv.shape) != 2:
+            raise ValueError(
+                "Expected rowwise_scale_inv to be 2D, but got"
+                f" {len(self._rowwise_scale_inv.shape)}D with shape"
+                f" {self._rowwise_scale_inv.shape}."
+            )
+        if len(self._columnwise_scale_inv.shape) != 2:
+            raise ValueError(
+                "Expected columnwise_scale_inv to be 2D, but got"
+                f" {len(self._columnwise_scale_inv.shape)}D with shape"
+                f" {self._columnwise_scale_inv.shape}."
+            )
+
+        # rowwise_scale_inv has shape [M_padded, K_tiles] where each tile's scale
+        # is repeated 16 times (once per row in the 16x16 tile).
+        # columnwise_scale_inv has shape [K_padded, M_tiles] where scales are
+        # repeated 16 times per tile row.
+        TILE_SIZE = 16
+        logical_shape = self.size()
+        M, K = logical_shape[0], logical_shape[-1]
+        M_tiles = (M + TILE_SIZE - 1) // TILE_SIZE
+        K_tiles = (K + TILE_SIZE - 1) // TILE_SIZE
+
+        tex.nvfp4_2d_scale_transpose(
+            self._rowwise_scale_inv,
+            self._columnwise_scale_inv,
+            M_tiles,
+            K_tiles,
+        )
+
+        # Also set columnwise amax (same as rowwise since it's just transposed data).
+        # A missing amax represents unit global scaling.
+        if not self._quantizer.disable_second_level_scale:
+            if self._amax_columnwise is None:
+                self._amax_columnwise = torch.empty_like(self._amax_rowwise)
+            self._amax_columnwise.copy_(self._amax_rowwise)

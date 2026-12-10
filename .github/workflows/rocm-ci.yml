@@ -45,397 +45,691 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
+env:
+  TEST_LEVEL: ${{ (github.event_name == 'push' && '3') || inputs.test_level || '1' }}
+  # CI runtime data, relative to the repo root: test-results/, plus weights/ and
+  # rerun/ kept by actions/cache. ci/run_queue.sh reads the same variable.
+  TE_CI_DATA_DIR: ci-data
+
 jobs:
-  build_and_test:
-    name: Build and Test on GPU (${{ matrix.runner }}) - Level ${{ (github.event_name == 'push' && '3') || inputs.test_level || '1' }}
-    timeout-minutes: 720
-    runs-on: ${{ matrix.runner }}
-    strategy:
-      fail-fast: false
-      matrix:
-        runner: [linux-te-mi325-8, linux-te-mi35x-8]
+  select_image:
+    name: Select Docker Image
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      image-tag: ${{ steps.select-image.outputs.image-tag }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v6
         with:
-          submodules: 'recursive'
-        
-      - name: Host Diagnostics & Environment Setup
-        id: host-setup
-        run: |
-          # Host Activity Checks
-          echo "::group::Host Diagnostics"
-
-          echo ">>> Active Containers:"
-          docker ps -a
-
-          echo ">>> ROCm Installation:"
-          (ls -d /opt/rocm/core-* || ls -d /opt/rocm-* || echo "No default ROCm path found") 2>/dev/null || true
-          echo ">>> GPU info:"
-          ls -l /dev/dri
-          ls -l /dev/kfd
-          rocm-smi
-
-          echo ">>> Kernel Command Line:"
-          cat /proc/cmdline
-          echo "::endgroup::"
-
-          # Calculate Test Level
-          # Default to input (or '1' if input is missing/null)
-          CALC_LEVEL="${{ inputs.test_level || '1' }}"
-
-          # Only force Level 3 if this is a direct PUSH to dev or a release branch
-          if [[ "${{ github.event_name }}" == "push" ]]; then
-            echo "::notice::Push to monitored branch (${{ github.ref_name }}) detected. Forcing Level 3."
-            CALC_LEVEL="3"
-          fi
-          
-          echo "TEST_LEVEL=$CALC_LEVEL" >> $GITHUB_ENV
-
-          # Print Final Environment
-          echo "::group::Environment & Parameters"
-          echo "Final Test Level: $CALC_LEVEL"
-          echo "Event Name: ${{ github.event_name }}"
-          echo "Ref Name: ${{ github.ref_name }}"
-          echo "Base Ref: ${{ github.base_ref }}"
-          env | sort
-          echo "::endgroup::"
+          ref: ${{ inputs.test_config_from_source && github.ref_name || github.event.repository.default_branch || 'dev' }}
+          sparse-checkout: ci/ci_config.json
+          sparse-checkout-cone-mode: false
 
       - name: Select Docker Image Tag
         id: select-image
         run: |
-          # Determine config source
-          # Default we are fetching from 'dev' branch
-          CONFIG_BRANCH="dev"
-          
-          # If manual run requesting source config, switch branch
           if [[ "${{ inputs.test_config_from_source }}" == "true" ]]; then
-             CONFIG_BRANCH="${{ github.ref_name }}"
-             echo "::notice::Debugging mode: Fetching config from current branch ($CONFIG_BRANCH)"
-          fi
-
-          # Download config
-          CONFIG_URL="https://raw.githubusercontent.com/ROCm/TransformerEngine/${CONFIG_BRANCH}/ci/ci_config.json"
-          echo "Attempting to fetch image config from: $CONFIG_URL"
-          
-          if curl -s -f -o docker_config.json "$CONFIG_URL"; then
-             echo "Successfully downloaded config from $CONFIG_BRANCH."
+             echo "::notice::Debugging mode: Using ci/ci_config.json from ${{ github.ref_name }}"
           else
-             echo "::warning::Failed to fetch config from $CONFIG_BRANCH (File might not exist yet)."
-             
-             # Fallback: Check source branch file
-             if [[ -f "ci/ci_config.json" ]]; then
-                echo "::notice::Falling back to local 'ci/ci_config.json' from checkout."
-                cp ci/ci_config.json docker_config.json
-             else
-                echo "::error::Config file not found in $CONFIG_BRANCH OR locally."
-                exit 1
-             fi
+             echo "::notice::Using ci/ci_config.json from ${{ github.event.repository.default_branch || 'dev' }}"
           fi
 
-          # Determine image key
+          if [[ ! -f "ci/ci_config.json" ]]; then
+             echo "::error::Config file not found in checkout."
+             exit 1
+          fi
+
           BRANCH_NAME="${{ github.base_ref || github.ref_name }}"
           echo "Determining image for branch: $BRANCH_NAME"
-          
-          # Logic: Check if branch matches "release_vX.X". 
-          # If so, look for that key in JSON. Otherwise default.
-          JSON_KEY="default"
-          
-          if [[ $BRANCH_NAME =~ ^release_v([0-9]+\.[0-9]+)_rocm$ ]]; then
-            VERSION_KEY="release_v${BASH_REMATCH[1]}"
-            # Check if this specific version key exists in the JSON
-            if [[ $(jq "(.docker_images | has(\"$VERSION_KEY\"))" docker_config.json) == "true" ]]; then
-               JSON_KEY="$VERSION_KEY"
-            fi
+          VERSION_KEY="$BRANCH_NAME"
+
+          if jq -e --arg key "$VERSION_KEY" '.docker_images[$key]' ci/ci_config.json > /dev/null; then
+            JSON_KEY="$VERSION_KEY"
+          else
+            JSON_KEY="default"
           fi
-          
+
           echo "Selected config key: $JSON_KEY"
+          IMAGE_BASE=$(jq -r --arg key "$JSON_KEY" '.docker_images[$key]' ci/ci_config.json)
 
-          # Extract image name from json
-          IMAGE_TO_USE=$(jq -r ".docker_images.\"$JSON_KEY\"" docker_config.json)
-
-          # Check input from workflow_dispatch overriding the image
           MANUAL_OVERRIDE="${{ inputs.docker_image_override }}"
           if [[ -n "$MANUAL_OVERRIDE" ]]; then
             echo "::notice::Manual override detected: $MANUAL_OVERRIDE"
-            IMAGE_TO_USE="$MANUAL_OVERRIDE"
           fi
-          
-          echo "Selected image: $IMAGE_TO_USE"
-          echo "image-tag=$IMAGE_TO_USE" >> $GITHUB_OUTPUT
 
-      - name: Pull Docker Image
-        run: |
-          docker pull ${{ steps.select-image.outputs.image-tag }}
+          echo "Selected base image tag: $IMAGE_BASE"
+          echo "image-tag=$IMAGE_BASE" >> $GITHUB_OUTPUT
 
-      - name: Run Container
+  # Which suites this run needs. A PR runs only the suites its changed paths affect
+  # (.github/scripts/change_scope.py, the PR's own copy); pushes, manual runs and
+  # PRs labelled ci-skip-scope run every suite.
+  scope:
+    name: Select Test Suites
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      run_build: ${{ steps.scope.outputs.run_build }}
+      sgpu_suites: ${{ steps.scope.outputs.sgpu_suites }}
+      mgpu_suites: ${{ steps.scope.outputs.mgpu_suites }}
+      emu_suites: ${{ steps.scope.outputs.emu_suites }}
+      # "Re-run failed jobs" copies this job and its outputs from the earlier
+      # attempt; "Re-run all jobs" runs it again. The GPU jobs tell the two apart
+      # by comparing this with the current attempt.
+      ran_in_attempt: ${{ github.run_attempt }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+        with:
+          # A PR is diffed against its base branch, which needs the history
+          fetch-depth: ${{ github.event_name == 'pull_request' && '0' || '1' }}
+
+      - name: Select suites
+        id: scope
+        env:
+          EVENT: ${{ github.event_name }}
+          SKIP_SCOPE: ${{ contains(github.event.pull_request.labels.*.name, 'ci-skip-scope') }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
+          everything() {
+            python3 .github/scripts/change_scope.py --all "$1" \
+              --github-output "$GITHUB_OUTPUT" --summary "$GITHUB_STEP_SUMMARY"
+          }
+
+          if [[ "$EVENT" != "pull_request" ]]; then
+            everything "${EVENT} runs are not gated"
+            exit 0
+          fi
+          if [[ "$SKIP_SCOPE" == "true" ]]; then
+            everything "the PR is labelled ci-skip-scope"
+            exit 0
+          fi
+
+          # The whole PR against its merge base, not just the latest push.
+          # --no-renames lists a moved file at both its old and its new path.
+          if ! git diff --name-status --no-renames "${BASE_SHA}...${HEAD_SHA}" > /tmp/changed.txt; then
+            echo "::warning::could not list the PR's changes; running every suite"
+            everything "the PR's changes could not be listed"
+            exit 0
+          fi
+          if ! python3 .github/scripts/change_scope.py --github-output "$GITHUB_OUTPUT" --summary "$GITHUB_STEP_SUMMARY" \
+                < /tmp/changed.txt; then
+            echo "::warning::.github/scripts/change_scope.py failed; running every suite"
+            everything "the gating rules failed"
+          fi
+
+  build:
+    needs: scope
+    if: needs.scope.outputs.run_build == 'true'
+    # Delegate wheel building to the reusable workflow on dev. It produces a core .whl plus framework .tar.gz sdists under artifact name `te-rocm-wheels`.
+    uses: ./.github/workflows/rocm-wheels-build.yml
+    secrets: inherit
+    with:
+      use_ccache: true
+      save_ccache: ${{ github.event_name != 'pull_request' }}
+
+  sgpu_tests:
+    name: sGPU Tests (${{ matrix.arch_label }})
+    needs: [scope, select_image, build]
+    if: needs.scope.outputs.sgpu_suites != ''
+    timeout-minutes: 270
+    runs-on: ${{ matrix.arch_label == 'mi30x' && 'linux-te-mi30x-4' || matrix.arch_label == 'mi35x' && 'linux-te-mi35x-4' }}
+    env:
+      DOCKER_IMAGE: ${{ inputs.docker_image_override || needs.select_image.outputs.image-tag }}
+    strategy:
+      fail-fast: false
+      matrix:
+        arch_label: [mi30x, mi35x]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+
+      - name: Initialize required submodules
+        run: |
+          git submodule update --init --recursive --depth 1 \
+            3rdparty/googletest \
+            3rdparty/hipify_torch \
+            3rdparty/composable_kernel
+
+      - name: Host Diagnostics
+        run: |
+          echo "::group::Host Diagnostics"
+          echo ">>> GPU info:"
+          ls -l /dev/dri
+          ls -l /dev/kfd
+          rocm-smi
+          echo "::endgroup::"
+
+      # Download artifacts and pull the Docker image concurrently
+      - parallel:
+          - name: Download build artifacts
+            uses: actions/download-artifact@v8
+            with:
+              name: te-rocm-wheels
+              path: dist/
+
+          - name: Pull Docker Image
+            run: |
+              docker pull ${{ env.DOCKER_IMAGE }}
+
+      - &run_container
+        name: Run Container
+        run: |
+          DEVICE_FLAG="$(cat /etc/podinfo/gha-render-devices 2>/dev/null || echo --device=/dev/dri)"
+          test -n "$DEVICE_FLAG"
+          echo "Using device flag: $DEVICE_FLAG"
           docker run -dt \
+            --rm \
             --name te-runner \
             --network=host \
-            --device=/dev/dri --device=/dev/kfd \
+            --device=/dev/kfd $DEVICE_FLAG \
             --shm-size=16G \
             --pid=host \
             --group-add $(getent group render | cut -d: -f3) \
             --group-add $(getent group video | cut -d: -f3) \
             -v "${{ github.workspace }}:/workspace" \
             -w /workspace \
-            ${{ steps.select-image.outputs.image-tag}}
+            ${{ env.DOCKER_IMAGE }}
 
-      - name: Container Diagnostics & GPU Setup
-        id: container-diag
+      - name: Install packages
         run: |
-          echo "::group::Container Configuration"
-          # Check Shared Memory Size inside container
-          echo ">>> /dev/shm size:"
-          docker exec te-runner df -h /dev/shm
-          
-          # Check OS/Kernel inside container
-          echo ">>> Container OS:"
-          docker exec te-runner cat /etc/os-release | grep PRETTY_NAME
-          echo "::endgroup::"
-
-          echo "::group::ROCm Diagnostics (Host vs Container)"
-          echo ">>> CONTAINER rocm-smi:"
-          docker exec te-runner rocm-smi || true
-          echo "::endgroup::"
-
-          # Determine Architecture
-          # Run rocminfo inside the container and capture the output
-          ARCH=$(docker exec te-runner bash -c "rocminfo | grep -m 1 -oP 'gfx[0-9a-fA-F]+'")
-          
-          if [ -z "$ARCH" ]; then
-            echo "::error::Could not determine GPU architecture using rocminfo inside the container."
-            docker exec te-runner rocminfo
-            exit 1
-          fi
-          
-          echo "Detected GPU Arch: $ARCH"
-          echo "arch=$ARCH" >> $GITHUB_OUTPUT
-
-      - name: Build Project
-        run: |
-          docker exec \
-            -e GPU_ARCH=${{ steps.container-diag.outputs.arch }} \
-            te-runner bash -c "$(cat <<'EOF'
+          docker exec te-runner bash -c "$(cat <<'EOF'
           set -ex
-          
-          export HIP_PATH=""
-          export PYTORCH_ROCM_ARCH=$GPU_ARCH
-          export NVTE_ROCM_ARCH=$GPU_ARCH
-          export NVTE_AITER_PREBUILT_BASE_URL=https://compute-artifactory.amd.com:5000/artifactory/rocm-generic-local/te-ci/aiter-prebuilts
-          pip install ninja
+          # core (cpp) tests build via cmake inside the repo; allow git ops in-tree.
           git config --global --add safe.directory '*'
-          pip install --no-build-isolation -v . 2>&1
+
+          TE_CORE_PKG=$(find /workspace/dist -type f -name 'transformer_engine_rocm[0-9]*.whl' | sort | head -n 1)
+          TE_TORCH_PKG=$(find /workspace/dist -type f -name 'transformer_engine_rocm_torch*.tar.gz' | sort | head -n 1)
+          TE_JAX_PKG=$(find /workspace/dist -type f -name 'transformer_engine_rocm_jax*.tar.gz' | sort | head -n 1)
+          test -n "$TE_CORE_PKG" && test -n "$TE_TORCH_PKG" && test -n "$TE_JAX_PKG"
+
+          pip install --no-deps "$TE_CORE_PKG"
+          pip install ninja pybind11[global]
+          pip install --upgrade hypothesis setuptools
+          pip install --no-build-isolation --no-deps "$TE_TORCH_PKG"
+          pip install --no-build-isolation --no-deps "$TE_JAX_PKG"
           EOF
           )"
 
-      - name: Run sGPU tests
-        id: sgpu-tests
-        continue-on-error: true
-        run: |
-          # Cleanup previous failure markers if any. Don't actually do anything on k8s pods
-          rm -f FAIL_*
+      - name: Restore learned test weights
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ env.TE_CI_DATA_DIR }}/weights
+          key: te-sgpu-weights-${{ matrix.arch_label }}-l${{ env.TEST_LEVEL }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: te-sgpu-weights-${{ matrix.arch_label }}-l${{ env.TEST_LEVEL }}-
 
-          docker exec \
-            -e TEST_SGPU=1 \
-            -e TEST_LEVEL=${{ env.TEST_LEVEL }} \
-            te-runner bash -c "$(cat <<'EOF'
-          #!/usr/bin/bash
-          set -x -o pipefail
-          ulimit -c 0 # Disable core dumps
+      # What failed on an earlier attempt of this run, restored only on "Re-run
+      # failed jobs" (the scope job was copied, not re-run). A first attempt and
+      # "Re-run all jobs" run the whole queue.
+      - name: Restore the previous attempt's failed items
+        if: needs.scope.outputs.ran_in_attempt != github.run_attempt
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ env.TE_CI_DATA_DIR }}/rerun
+          key: te-sgpu-rerun-${{ matrix.arch_label }}-l${{ env.TEST_LEVEL }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: te-sgpu-rerun-${{ matrix.arch_label }}-l${{ env.TEST_LEVEL }}-${{ github.run_id }}-
 
-          HIP_VISIBLE_DEVICES=1 ci/pytorch.sh > /workspace/torch_sgpu.log 2>&1 &
-          torch_pid=$!; echo Pytorch test pid $!
-          
-          HIP_VISIBLE_DEVICES=2 ci/jax.sh > /workspace/jax_sgpu.log 2>&1 &
-          jax_pid=$!; echo JAX test pid $!
-          
-          HIP_VISIBLE_DEVICES=3 ci/core.sh > /workspace/core_sgpu.log 2>&1 &
-          core_pid=$!; echo Core test pid $!
-          
-          wait $core_pid; core_rc=$?
-          wait $jax_pid; jax_rc=$?
-          wait $torch_pid; torch_rc=$?
-          
-          # /workspace/FAIL_* files are for failure markers we can extract to the host runner and process later
-          # Check PyTorch
-          if [ $torch_rc -ne 0 ]; then 
-            echo "::group::[FAILED] PyTorch sGPU Log"
-            cat /workspace/torch_sgpu.log
-            echo "::endgroup::"
-            echo "::error::Pytorch sGPU test FAILED."
-            touch /workspace/FAIL_TORCH_SGPU
-          fi
-
-          # Check JAX
-          if [ $jax_rc -ne 0 ]; then 
-            echo "::group::[FAILED] JAX sGPU Log"
-            cat /workspace/jax_sgpu.log
-            echo "::endgroup::"
-            echo "::error::JAX sGPU test FAILED."
-            touch /workspace/FAIL_JAX_SGPU
-          fi
-
-          # Check Core
-          if [ $core_rc -ne 0 ]; then 
-            echo "::group::[FAILED] Core sGPU Log"
-            cat /workspace/core_sgpu.log
-            echo "::endgroup::"
-            echo "::error::Core sGPU test FAILED."
-            touch /workspace/FAIL_CORE_SGPU
-          fi
-          
-          test $torch_rc -eq 0 -a $jax_rc -eq 0 -a $core_rc -eq 0
-          EOF
-          )"
-          
-          # Export failed tests statuses to host runner
-          if [ -f FAIL_TORCH_SGPU ]; then echo "torch=fail" >> $GITHUB_OUTPUT; fi
-          if [ -f FAIL_JAX_SGPU ];   then echo "jax=fail"   >> $GITHUB_OUTPUT; fi
-          if [ -f FAIL_CORE_SGPU ];  then echo "core=fail"  >> $GITHUB_OUTPUT; fi
-
-      - name: Run mGPU tests
-        id: mgpu-tests
-        continue-on-error: true
-        run: |
-          docker exec \
-            -e TEST_MGPU=1 \
-            -e TEST_LEVEL=${{ env.TEST_LEVEL }} \
-            te-runner bash -c "$(cat <<'EOF'
-          #!/usr/bin/bash
-          set -x -o pipefail
-          ulimit -c 0 # Disable core dumps
-          
-          # Run PyTorch
-          ci/pytorch.sh > /workspace/torch_mgpu.log 2>&1
-          torch_rc=$?
-          
-          # Run JAX
-          ci/jax.sh > /workspace/jax_mgpu.log 2>&1
-          jax_rc=$?
-          
-          # /workspace/FAIL_* files are for failure markers we can extract to the host runner and process later
-          if [ $torch_rc -ne 0 ]; then 
-            echo "::group::[FAILED] PyTorch mGPU Log"
-            cat /workspace/torch_mgpu.log
-            echo "::endgroup::"
-            echo "::error::Pytorch mGPU test FAILED."
-            touch /workspace/FAIL_TORCH_MGPU
-          fi
-
-          if [ $jax_rc -ne 0 ]; then 
-            echo "::group::[FAILED] JAX mGPU Log"
-            cat /workspace/jax_mgpu.log
-            echo "::endgroup::"
-            echo "::error::JAX mGPU test FAILED."
-            touch /workspace/FAIL_JAX_MGPU
-          fi
-          
-          test $torch_rc -eq 0 -a $jax_rc -eq 0
-          EOF
-          )"
-
-          # Export failed tests statuses to host runner
-          if [ -f FAIL_TORCH_MGPU ]; then echo "torch=fail" >> $GITHUB_OUTPUT; fi
-          if [ -f FAIL_JAX_MGPU ];   then echo "jax=fail"   >> $GITHUB_OUTPUT; fi
-
-      - name: Run Examples
-        id: examples-tests
-        continue-on-error: true
+      - name: Run sGPU tests as one queue (pytorch, jax, examples, core)
+        id: run-tests
+        # Below the job's timeout-minutes so an overrun kills only this step;
+        # the `if: always()` report + upload steps still run (artifacts survive).
+        timeout-minutes: 240
         env:
           HF_TOKEN: ${{ secrets.HF_TOKEN }}
         run: |
-          docker exec -e HF_TOKEN="$HF_TOKEN" te-runner bash -c "$(cat <<'EOF'
-          #!/usr/bin/bash
-          set -ex -o pipefail
-          ulimit -c 0 # Disable core dumps
+          # One subdir per suite so PyTorch/JAX/Core get independent reports and
+          # never collide on identically-named XML (e.g. test_sanity_import.auto.xml
+          # exists in both the torch and jax suites and runs in parallel).
+          rm -rf "$TE_CI_DATA_DIR/test-results"
 
-          # Check whether the HF_TOKEN is present
-          python -c "import os; print('HF_TOKEN set:', bool(os.environ.get('HF_TOKEN')))"
+          mkdir -p "$TE_CI_DATA_DIR/weights"
+          wc -l "$TE_CI_DATA_DIR"/weights/*.txt 2>/dev/null \
+            || echo "no weight table restored; this run will be unordered"
 
-          cd /workspace/examples/pytorch/mnist
-          python main.py 2>&1 | tee /workspace/examples.log
-          python main.py --use-te 2>&1 | tee -a /workspace/examples.log
-          python main.py --use-fp8 2>&1 | tee -a /workspace/examples.log
-          
-          cd /workspace/examples/jax/mnist
-          pip3 install -r requirements.txt
-          python test_single_gpu_mnist.py 2>&1 | tee -a /workspace/examples.log
-          python test_single_gpu_mnist.py --use-te 2>&1 | tee -a /workspace/examples.log
-          python test_single_gpu_mnist.py --use-fp8 2>&1 | tee -a /workspace/examples.log
-          
-          cd /workspace/examples/jax/encoder
-          pip3 install -r requirements.txt
-          python test_single_gpu_encoder.py 2>&1 | tee -a /workspace/examples.log
-          python test_single_gpu_encoder.py --use-fp8 2>&1 | tee -a /workspace/examples.log
-          EOF
-          )"
+          mkdir -p "$TE_CI_DATA_DIR/rerun"
+          wc -l "$TE_CI_DATA_DIR"/rerun/sgpu/*.tsv 2>/dev/null \
+            || echo "no failed-item list restored; this run queues every suite"
+          # Present only for items the last attempt could narrow to single tests
+          wc -l "$TE_CI_DATA_DIR"/rerun/sgpu/tests/*.txt 2>/dev/null \
+            || echo "no per-test lists restored; any queued item re-runs whole"
 
-      - name: Check Test Failure Status
+          # No core dumps: a crashing test would leave a root-owned, mode 0600 GPU
+          # core dump in the uploaded results, which fails the log upload.
+          docker exec \
+            -e TEST_LEVEL=${{ env.TEST_LEVEL }} \
+            -e TE_CI_DATA_DIR \
+            -e JUNITXML_PREFIX="/workspace/$TE_CI_DATA_DIR/test-results/" \
+            -e JUNITXML_SUFFIX=.xml \
+            -e HF_TOKEN="$HF_TOKEN" \
+            -e GITHUB_ACTIONS \
+            -e TE_CI_SUITES="${{ needs.scope.outputs.sgpu_suites }}" \
+            te-runner bash -c "ulimit -c 0; exec bash /workspace/ci/run_queue.sh --queue sgpu \
+              --log-dir /workspace/$TE_CI_DATA_DIR/test-results/logs"
+
+      - name: Save learned test weights
+        if: always() && hashFiles(format('{0}/weights/*', env.TE_CI_DATA_DIR)) != ''
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ env.TE_CI_DATA_DIR }}/weights
+          key: te-sgpu-weights-${{ matrix.arch_label }}-l${{ env.TEST_LEVEL }}-${{ github.run_id }}-${{ github.run_attempt }}
+
+      - name: Generate test report
+        if: always()
+        env:
+          ATTEMPT: ${{ github.run_attempt }}
+          SUITES: ${{ needs.scope.outputs.sgpu_suites }}
+        run: |
+          # "Re-run failed jobs" copies passed jobs, summaries included, into the
+          # new attempt, so say which attempt wrote this one
+          echo "Results from attempt ${ATTEMPT} of this run." >> "$GITHUB_STEP_SUMMARY"
+          command -v python3 >/dev/null 2>&1 || { echo "python3 not available; skipping report"; exit 0; }
+
+          # One report per suite; each appends its own section to the job summary.
+          # An attempt reports only what it ran (GitHub keeps a summary per
+          # attempt). A suite a re-run skipped says so; any other empty suite dir is
+          # reported as a crash. Unselected suites are named in the schedule.
+          report() {
+            [[ " $SUITES " == *" $1 "* ]] || return 0
+            python3 ci/junit_report.py "$TE_CI_DATA_DIR/test-results/$1" --title "$2"
+          }
+          report torch "sGPU PyTorch (${{ matrix.arch_label }})"
+          report jax "sGPU JAX (${{ matrix.arch_label }})"
+          report examples "sGPU Examples (${{ matrix.arch_label }})"
+          report core "sGPU Core (${{ matrix.arch_label }})"
+          if [ -f "$TE_CI_DATA_DIR/test-results/logs/report/schedule.md" ]; then
+            cat "$TE_CI_DATA_DIR/test-results/logs/report/schedule.md" >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "::warning::no schedule.md -- the queue did not reach its report phase"
+          fi
+
+      # Saved per attempt, even when empty, so the next attempt restores this
+      # attempt's list rather than an older one.
+      - name: Save this attempt's failed items
+        if: always() && hashFiles(format('{0}/rerun/**', env.TE_CI_DATA_DIR)) != ''
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ env.TE_CI_DATA_DIR }}/rerun
+          key: te-sgpu-rerun-${{ matrix.arch_label }}-l${{ env.TEST_LEVEL }}-${{ github.run_id }}-${{ github.run_attempt }}
+
+      - name: Check suite failure status
         if: always()
         run: |
           EXIT_STATUS=0
-          # Check outcomes of the specific test steps
-          # "outcome" will be 'failure' even if continue-on-error was true
+          while IFS= read -r line || [[ -n "$line" ]]; do
+            [[ "$line" =~ ^[[:space:]]*# ]] && continue
+            [[ -z "${line//[[:space:]]/}" ]] && continue
+            read -r label logfile rest <<< "$line"
+            rc=$(cat "$TE_CI_DATA_DIR/test-results/logs/suites/${logfile}.rc" 2>/dev/null || echo "missing")
+            [[ "$rc" == "0" ]] && continue
+            echo "::error::${label} tests FAILED (rc=${rc})."
+            EXIT_STATUS=1
+            for f in "$TE_CI_DATA_DIR"/test-results/logs/items/"${label}".*.log; do
+              [[ -e "$f" ]] || continue
+              irc=$(cat "${f}.rc" 2>/dev/null || echo 1)
+              [[ "$irc" == "0" ]] && continue
+              echo "::group::[FAILED] $(basename "$f" .log) (rc=${irc})"
+              cat "$f"
+              echo "::endgroup::"
+            done
+          done < ci/ci_sgpu_queue.conf
+          exit $EXIT_STATUS
 
-          # sGPU CHECKS
-          # We check for the file existence directly because the 'Run sGPU tests' step 
-          # halts immediately on docker failure, skipping the lines that set step outputs.
-          if [[ -f FAIL_CORE_SGPU ]]; then
-            echo "::error::Core sGPU Tests Failed."
-            EXIT_STATUS=1
-          fi
-          if [[ -f FAIL_TORCH_SGPU ]]; then
-            echo "::error::PyTorch sGPU Tests Failed."
-            EXIT_STATUS=1
-          fi
-          if [[ -f FAIL_JAX_SGPU ]]; then
-            echo "::error::JAX sGPU Tests Failed."
-            EXIT_STATUS=1
-          fi
-          
-          # mGPU CHECKS
-          if [[ -f FAIL_TORCH_MGPU ]]; then
-            echo "::error::PyTorch mGPU Tests Failed."
-            EXIT_STATUS=1
-          fi
-          if [[ -f FAIL_JAX_MGPU ]]; then
-            echo "::error::JAX mGPU Tests Failed."
-            EXIT_STATUS=1
-          fi
-
-          # EXAMPLES CHECK
-          # Examples script does not use marker files, so we rely on step outcome
-          if [[ "${{ steps.examples-tests.outcome }}" == "failure" ]]; then
-            echo "::error::Example Tests Failed."
-            EXIT_STATUS=1
-          fi
-
-          # Fail the job if any errors were detected
-          if [[ "$EXIT_STATUS" == "1" ]]; then
-            exit 1
-          fi
-
-      - name: Copy logs and reports from container
+      - name: Upload logs
         if: always()
-        run: |
-          docker cp te-runner:/workspace/torch_sgpu.log ./torch_sgpu.log || true
-          docker cp te-runner:/workspace/jax_sgpu.log ./jax_sgpu.log || true
-          docker cp te-runner:/workspace/core_sgpu.log ./core_sgpu.log || true
-          docker cp te-runner:/workspace/torch_mgpu.log ./torch_mgpu.log || true
-          docker cp te-runner:/workspace/jax_mgpu.log ./jax_mgpu.log || true
-
-      - name: Upload logs and test reports
-        if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
-          name: logs-and-reports-${{ matrix.runner }}
-          path: |
-            *.log
+          name: logs-sgpu-${{ matrix.arch_label }}
+          path: ${{ env.TE_CI_DATA_DIR }}/**
           if-no-files-found: ignore
           retention-days: 5
+          # A re-run uploads under the same name; replace the earlier attempt's logs
+          overwrite: true
 
       - name: Cleanup container
         if: always()
         run: docker rm -f te-runner || true
+
+  # PyTorch and JAX multi-GPU tests share one 8-GPU runner as a single queue.
+  # Each item runs on the whole box, one after another -- see ci/run_queue.sh.
+  mgpu_tests:
+    name: mGPU Tests (${{ matrix.arch_label }})
+    needs: [scope, select_image, build]
+    if: needs.scope.outputs.mgpu_suites != ''
+    timeout-minutes: 240
+    runs-on: ${{ matrix.arch_label == 'mi30x' && 'linux-te-mi30x-8' || matrix.arch_label == 'mi35x' && 'linux-te-mi35x-8' }}
+    env:
+      DOCKER_IMAGE: ${{ inputs.docker_image_override || needs.select_image.outputs.image-tag }}
+    strategy:
+      fail-fast: false
+      matrix:
+        arch_label: [mi30x, mi35x]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+
+      - name: Host Diagnostics
+        run: |
+          echo "::group::Host Diagnostics"
+          echo ">>> GPU info:"
+          ls -l /dev/dri
+          ls -l /dev/kfd
+          rocm-smi
+          echo "::endgroup::"
+
+      # Download artifacts and pull the Docker image concurrently
+      - parallel:
+          - name: Download build artifacts
+            uses: actions/download-artifact@v8
+            with:
+              name: te-rocm-wheels
+              path: dist/
+
+          - name: Pull Docker Image
+            run: |
+              docker pull ${{ env.DOCKER_IMAGE }}
+
+      - *run_container
+
+      - name: Install packages
+        run: |
+          docker exec te-runner bash -c "$(cat <<'EOF'
+          set -ex
+
+          TE_CORE_PKG=$(find /workspace/dist -type f -name 'transformer_engine_rocm[0-9]*.whl' | sort | head -n 1)
+          TE_TORCH_PKG=$(find /workspace/dist -type f -name 'transformer_engine_rocm_torch*.tar.gz' | sort | head -n 1)
+          TE_JAX_PKG=$(find /workspace/dist -type f -name 'transformer_engine_rocm_jax*.tar.gz' | sort | head -n 1)
+          test -n "$TE_CORE_PKG" && test -n "$TE_TORCH_PKG" && test -n "$TE_JAX_PKG"
+
+          pip install --no-deps "$TE_CORE_PKG"
+          pip install ninja pybind11[global]
+          pip install --upgrade hypothesis setuptools
+          pip install --no-build-isolation --no-deps "$TE_TORCH_PKG"
+          pip install --no-build-isolation --no-deps "$TE_JAX_PKG"
+          EOF
+          )"
+
+      # What failed on an earlier attempt of this run; see the sGPU job.
+      - name: Restore the previous attempt's failed items
+        if: needs.scope.outputs.ran_in_attempt != github.run_attempt
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ env.TE_CI_DATA_DIR }}/rerun
+          key: te-mgpu-rerun-${{ matrix.arch_label }}-l${{ env.TEST_LEVEL }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: te-mgpu-rerun-${{ matrix.arch_label }}-l${{ env.TEST_LEVEL }}-${{ github.run_id }}-
+
+      - name: Run mGPU tests as one queue (pytorch, jax)
+        id: run-tests
+        # Below the job's timeout-minutes so an overrun kills only this step;
+        # the `if: always()` report + upload steps still run (artifacts survive).
+        timeout-minutes: 180
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+        run: |
+          rm -rf "$TE_CI_DATA_DIR/test-results"
+
+          mkdir -p "$TE_CI_DATA_DIR/rerun"
+          wc -l "$TE_CI_DATA_DIR"/rerun/mgpu/*.tsv 2>/dev/null \
+            || echo "no failed-item list restored; this run queues every suite"
+          wc -l "$TE_CI_DATA_DIR"/rerun/mgpu/tests/*.txt 2>/dev/null \
+            || echo "no per-test lists restored; any queued item re-runs whole"
+
+          docker exec \
+            -e TEST_LEVEL=${{ env.TEST_LEVEL }} \
+            -e TE_CI_DATA_DIR \
+            -e JUNITXML_PREFIX="/workspace/$TE_CI_DATA_DIR/test-results/" \
+            -e JUNITXML_SUFFIX=.xml \
+            -e HF_TOKEN="$HF_TOKEN" \
+            -e GITHUB_ACTIONS \
+            -e TE_CI_SUITES="${{ needs.scope.outputs.mgpu_suites }}" \
+            te-runner bash -c "ulimit -c 0; exec bash /workspace/ci/run_queue.sh --queue mgpu \
+              --log-dir /workspace/$TE_CI_DATA_DIR/test-results/logs"
+
+      - name: Generate test report
+        if: always()
+        env:
+          ATTEMPT: ${{ github.run_attempt }}
+          SUITES: ${{ needs.scope.outputs.mgpu_suites }}
+        run: |
+          # "Re-run failed jobs" copies passed jobs, summaries included, into the
+          # new attempt, so say which attempt wrote this one
+          echo "Results from attempt ${ATTEMPT} of this run." >> "$GITHUB_STEP_SUMMARY"
+          command -v python3 >/dev/null 2>&1 || { echo "python3 not available; skipping report"; exit 0; }
+          # Unselected suites have no report; the schedule report names them
+          report() {
+            [[ " $SUITES " == *" $1 "* ]] || return 0
+            python3 ci/junit_report.py "$TE_CI_DATA_DIR/test-results/$1" --title "$2"
+          }
+          report torch-mgpu "mGPU PyTorch (${{ matrix.arch_label }})"
+          report jax-mgpu "mGPU JAX (${{ matrix.arch_label }})"
+          if [ -f "$TE_CI_DATA_DIR/test-results/logs/report/schedule.md" ]; then
+            cat "$TE_CI_DATA_DIR/test-results/logs/report/schedule.md" >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "::warning::no schedule.md -- the queue did not reach its report phase"
+          fi
+
+      - name: Save this attempt's failed items
+        if: always() && hashFiles(format('{0}/rerun/**', env.TE_CI_DATA_DIR)) != ''
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ env.TE_CI_DATA_DIR }}/rerun
+          key: te-mgpu-rerun-${{ matrix.arch_label }}-l${{ env.TEST_LEVEL }}-${{ github.run_id }}-${{ github.run_attempt }}
+
+      - name: Check suite failure status
+        if: always()
+        run: |
+          EXIT_STATUS=0
+          while IFS= read -r line || [[ -n "$line" ]]; do
+            [[ "$line" =~ ^[[:space:]]*# ]] && continue
+            [[ -z "${line//[[:space:]]/}" ]] && continue
+            read -r label logfile rest <<< "$line"
+            rc=$(cat "$TE_CI_DATA_DIR/test-results/logs/suites/${logfile}.rc" 2>/dev/null || echo "missing")
+            [[ "$rc" == "0" ]] && continue
+            echo "::error::${label} tests FAILED (rc=${rc})."
+            EXIT_STATUS=1
+            for f in "$TE_CI_DATA_DIR"/test-results/logs/items/"${label}".*.log; do
+              [[ -e "$f" ]] || continue
+              irc=$(cat "${f}.rc" 2>/dev/null || echo 1)
+              [[ "$irc" == "0" ]] && continue
+              echo "::group::[FAILED] $(basename "$f" .log) (rc=${irc})"
+              cat "$f"
+              echo "::endgroup::"
+            done
+          done < ci/ci_mgpu_queue.conf
+          exit $EXIT_STATUS
+
+      - name: Upload logs
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: logs-mgpu-${{ matrix.arch_label }}
+          path: ${{ env.TE_CI_DATA_DIR }}/**
+          if-no-files-found: ignore
+          retention-days: 5
+          overwrite: true
+
+      - name: Cleanup container
+        if: always()
+        run: docker rm -f te-runner || true
+
+  # gfx1250 emulated on the CPU by rocjitsu (ci/rocjitsu.sh), so this needs no GPU: it runs
+  # on the runner named by the repository variable TE_CPU_TEST_RUNNER, as one queue
+  # (ci/run_queue.sh --queue emu) with an item per CPU slot.
+  emu_tests:
+    name: Emulated gfx1250 Tests
+    needs: [scope, select_image, build]
+    if: needs.scope.outputs.emu_suites != ''
+    # Advisory until the emulator and the test selection have proven stable
+    continue-on-error: true
+    timeout-minutes: 240
+    runs-on: ${{ vars.TE_CPU_TEST_RUNNER || 'build-only-te' }}
+    env:
+      DOCKER_IMAGE: ${{ inputs.docker_image_override || needs.select_image.outputs.image-tag }}
+      # CPU runners can be shared, so the container name is unique to this run
+      CONTAINER: te-emu-${{ github.run_id }}-${{ github.run_attempt }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+
+      - name: Initialize required submodules
+        run: |
+          git submodule update --init --recursive --depth 1 \
+            3rdparty/googletest \
+            3rdparty/hipify_torch \
+            3rdparty/composable_kernel
+
+      - name: Get rocjitsu revision
+        id: rocjitsu
+        run: |
+          echo "ref=$(sed -n 's/^: \${ROCJITSU_REF:=\([0-9a-f]*\)}$/\1/p' ci/rocjitsu.sh)" >> "$GITHUB_OUTPUT"
+
+      # ci/rocjitsu.sh reuses a build of the same rocm-systems commit
+      - name: Cache rocjitsu build
+        uses: actions/cache@v6
+        with:
+          path: build/rocjitsu
+          key: rocjitsu-${{ steps.rocjitsu.outputs.ref }}-${{ env.DOCKER_IMAGE }}
+
+      # Download artifacts and pull the Docker image concurrently
+      - parallel:
+          - name: Download build artifacts
+            uses: actions/download-artifact@v8
+            with:
+              name: te-rocm-wheels
+              path: dist/
+
+          - name: Pull Docker Image
+            run: |
+              docker pull ${{ env.DOCKER_IMAGE }}
+
+      - name: Run Container
+        run: |
+          # --init reaps the helper processes of emulator runs that were killed
+          docker run -dt \
+            --rm \
+            --init \
+            --name "$CONTAINER" \
+            --network=host \
+            --shm-size=16G \
+            -v "${{ github.workspace }}:/workspace" \
+            -w /workspace \
+            ${{ env.DOCKER_IMAGE }}
+
+      - name: Install packages
+        run: |
+          docker exec "$CONTAINER" bash -c "$(cat <<'EOF'
+          set -ex
+          # core (cpp) tests build via cmake inside the repo; allow git ops in-tree.
+          git config --global --add safe.directory '*'
+
+          TE_CORE_PKG=$(find /workspace/dist -type f -name 'transformer_engine_rocm[0-9]*.whl' | sort | head -n 1)
+          TE_TORCH_PKG=$(find /workspace/dist -type f -name 'transformer_engine_rocm_torch*.tar.gz' | sort | head -n 1)
+          test -n "$TE_CORE_PKG" && test -n "$TE_TORCH_PKG"
+
+          pip install --no-deps "$TE_CORE_PKG"
+          pip install ninja pybind11[global]
+          pip install --upgrade hypothesis setuptools
+          pip install --no-build-isolation --no-deps "$TE_TORCH_PKG"
+          EOF
+          )"
+
+      - name: Restore learned test weights
+        uses: actions/cache/restore@v6
+        with:
+          path: ${{ env.TE_CI_DATA_DIR }}/weights
+          key: te-emu-weights-l${{ env.TEST_LEVEL }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: te-emu-weights-l${{ env.TEST_LEVEL }}-
+
+      # What failed on an earlier attempt of this run; see the sGPU job.
+      - name: Restore the previous attempt's failed items
+        if: needs.scope.outputs.ran_in_attempt != github.run_attempt
+        uses: actions/cache/restore@v6
+        with:
+          path: ${{ env.TE_CI_DATA_DIR }}/rerun
+          key: te-emu-rerun-l${{ env.TEST_LEVEL }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: te-emu-rerun-l${{ env.TEST_LEVEL }}-${{ github.run_id }}-
+
+      - name: Run emulated tests as one queue
+        id: run-tests
+        # Below the job's timeout-minutes so an overrun kills only this step;
+        # the `if: always()` report + upload steps still run (artifacts survive).
+        timeout-minutes: 210
+        run: |
+          rm -rf "$TE_CI_DATA_DIR/test-results"
+          mkdir -p "$TE_CI_DATA_DIR/weights" "$TE_CI_DATA_DIR/rerun"
+
+          docker exec \
+            -e TEST_LEVEL=${{ env.TEST_LEVEL }} \
+            -e TE_CI_DATA_DIR \
+            -e JUNITXML_PREFIX="/workspace/$TE_CI_DATA_DIR/test-results/" \
+            -e JUNITXML_SUFFIX=.xml \
+            -e GITHUB_ACTIONS \
+            -e TE_CI_EMU_SLOTS="${{ vars.TE_CI_EMU_SLOTS || '8' }}" \
+            -e TE_CI_SUITES="${{ needs.scope.outputs.emu_suites }}" \
+            "$CONTAINER" bash -c "ulimit -c 0; exec bash /workspace/ci/run_queue.sh --queue emu \
+              --log-dir /workspace/$TE_CI_DATA_DIR/test-results/logs"
+
+      - name: Save learned test weights
+        if: always() && hashFiles(format('{0}/weights/*', env.TE_CI_DATA_DIR)) != ''
+        uses: actions/cache/save@v6
+        with:
+          path: ${{ env.TE_CI_DATA_DIR }}/weights
+          key: te-emu-weights-l${{ env.TEST_LEVEL }}-${{ github.run_id }}-${{ github.run_attempt }}
+
+      - name: Generate test report
+        if: always()
+        env:
+          ATTEMPT: ${{ github.run_attempt }}
+        run: |
+          echo "Results from attempt ${ATTEMPT} of this run." >> "$GITHUB_STEP_SUMMARY"
+          command -v python3 >/dev/null 2>&1 || { echo "python3 not available; skipping report"; exit 0; }
+          python3 ci/junit_report.py "$TE_CI_DATA_DIR/test-results/gfx1250-emu" --title "Emulated gfx1250 (rocjitsu)"
+          if [ -f "$TE_CI_DATA_DIR/test-results/logs/report/schedule.md" ]; then
+            cat "$TE_CI_DATA_DIR/test-results/logs/report/schedule.md" >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "::warning::no schedule.md -- the queue did not reach its report phase"
+          fi
+
+      - name: Save this attempt's failed items
+        if: always() && hashFiles(format('{0}/rerun/**', env.TE_CI_DATA_DIR)) != ''
+        uses: actions/cache/save@v6
+        with:
+          path: ${{ env.TE_CI_DATA_DIR }}/rerun
+          key: te-emu-rerun-l${{ env.TEST_LEVEL }}-${{ github.run_id }}-${{ github.run_attempt }}
+
+      - name: Check suite failure status
+        if: always()
+        run: |
+          EXIT_STATUS=0
+          while IFS= read -r line || [[ -n "$line" ]]; do
+            [[ "$line" =~ ^[[:space:]]*# ]] && continue
+            [[ -z "${line//[[:space:]]/}" ]] && continue
+            read -r label logfile rest <<< "$line"
+            rc=$(cat "$TE_CI_DATA_DIR/test-results/logs/suites/${logfile}.rc" 2>/dev/null || echo "missing")
+            [[ "$rc" == "0" ]] && continue
+            echo "::error::${label} tests FAILED (rc=${rc})."
+            EXIT_STATUS=1
+            for f in "$TE_CI_DATA_DIR"/test-results/logs/items/"${label}".*.log; do
+              [[ -e "$f" ]] || continue
+              irc=$(cat "${f}.rc" 2>/dev/null || echo 1)
+              [[ "$irc" == "0" ]] && continue
+              echo "::group::[FAILED] $(basename "$f" .log) (rc=${irc})"
+              cat "$f"
+              echo "::endgroup::"
+            done
+          done < ci/ci_emu_queue.conf
+          exit $EXIT_STATUS
+
+      - name: Upload logs
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: logs-emu
+          path: ${{ env.TE_CI_DATA_DIR }}/**
+          if-no-files-found: ignore
+          retention-days: 5
+          overwrite: true
+
+      - name: Cleanup container
+        if: always()
+        run: docker rm -f "$CONTAINER" || true

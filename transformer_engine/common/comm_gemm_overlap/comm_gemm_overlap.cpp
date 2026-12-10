@@ -6,6 +6,7 @@
  * See LICENSE for license information.
  ************************************************************************/
 
+#include <transformer_engine/comm_gemm.h>
 #include <transformer_engine/comm_gemm_overlap.h>
 #include <transformer_engine/gemm.h>
 #include <transformer_engine/transformer_engine.h>
@@ -20,10 +21,22 @@
 #include "common/util/system.h"
 #include "userbuffers/userbuffers.h"
 
+#ifdef USE_HIPKITTENS_GEMM
+#include "../gemm/kittens/comm_gemm.h"
+#endif
+
 #define HALF_BYTES 2
 #define UB_MAX_SM 32
 
 using namespace std::placeholders;
+
+bool nvte_built_with_cublasmp() {
+#ifdef NVTE_WITH_CUBLASMP
+  return true;
+#else
+  return false;
+#endif
+}
 
 namespace transformer_engine {
 
@@ -35,10 +48,6 @@ std::vector<size_t> shape_to_vector(const NVTEShape &shape) {
 
 }  // namespace
 
-/***************************************************************************************************
- * Comm+GEMM Overlap Common Core
- **************************************************************************************************/
-
 bool ubuf_built_with_mpi() {
 #ifdef NVTE_UB_WITH_MPI
   return true;
@@ -47,6 +56,11 @@ bool ubuf_built_with_mpi() {
 #endif
 }
 
+/***************************************************************************************************
+ * Comm+GEMM Overlap Common Core
+ **************************************************************************************************/
+
+// Constructor for Userbuffers backend
 CommOverlapCore::CommOverlapCore(int myrank, int numranks, int mylocal, int numlocal, int mynode,
                                  int numnodes, int tp_size, ExtAllgatherOp allgather_handle,
                                  ExtBarrierOp barrier_handle, int num_splits, int num_max_streams,
@@ -69,6 +83,40 @@ CommOverlapCore::CommOverlapCore(int myrank, int numranks, int mylocal, int numl
 
   initialize(tp_size, num_splits, num_max_streams, comm_cga_size, gemm_priority, comm_priority,
              num_comm_sm, set_sm_margin, use_ce, atomic_gemm);
+}
+
+// Constructor for cuBLASMp backend
+CommOverlapCore::CommOverlapCore(ncclComm_t nccl_comm_ptr, int tp_rank, int tp_size,
+                                 int num_comm_sm, bool is_p2p, bool atomic_gemm) {
+  NVTE_CHECK(
+      nvte_built_with_cublasmp(),
+      "Comm+GEMM overlap with cuBLASMp backend requires TE to be built with NVTE_WITH_CUBLASMP=1.");
+  _with_cublasmp = true;
+  _cublasmp_ctx = nvte_comm_gemm_ctx_create(nccl_comm_ptr, tp_size, tp_rank);
+
+  _tp_id = tp_rank;
+  _tp_size = tp_size;
+  _num_comm_sm = num_comm_sm;
+  _is_p2p = is_p2p;
+  _atomic_gemm = atomic_gemm;
+  if (transformer_engine::getenv<bool>("UB_SKIPMC") ||
+      !transformer_engine::cuda::supports_multicast()) {
+    _algo_type = kNVTECommGemmAlgoDefault;  // default algo includes fallback to non-multicast
+  } else {
+    if (_is_p2p) {
+      if (_atomic_gemm) {
+        _algo_type = kNVTECommGemmAlgoAtomicP2P;
+      } else {
+        _algo_type = kNVTECommGemmAlgoSplitP2P;
+      }
+    } else {
+      if (_atomic_gemm) {
+        _algo_type = kNVTECommGemmAlgoAtomicMulticast;
+      } else {
+        _algo_type = kNVTECommGemmAlgoSplitMulticast;
+      }
+    }
+  }
 }
 
 void CommOverlapCore::initialize(int tp_size, int num_splits, int num_max_streams,
@@ -123,6 +171,10 @@ void CommOverlapCore::initialize(int tp_size, int num_splits, int num_max_stream
     The event is used to schedule the communication kernel before the GEMM.
     This is needed only for Hopper, which uses persistent CTA execution.
   */
+#ifdef __HIP_PLATFORM_AMD__
+  // No HIP equivalent
+  _comm_launch_event = 0;
+#else
   int max_connection = transformer_engine::getenv<int>("CUDA_DEVICE_MAX_CONNECTIONS", 8);
   int runtime_version = 0;
   NVTE_CHECK_CUDA(cudaRuntimeGetVersion(&runtime_version));
@@ -133,42 +185,47 @@ void CommOverlapCore::initialize(int tp_size, int num_splits, int num_max_stream
   } else {
     _comm_launch_event = 0;
   }
+#endif
 }
 
 CommOverlapCore::~CommOverlapCore() {
-  cudaEventDestroy(_stop_comm);
-  cudaEventDestroy(_start_comm);
-  cudaEventDestroy(_stop_compute);
-  cudaEventDestroy(_start_compute);
-  if (_comm_launch_event) {
-    cudaEventDestroy(_comm_launch_event);
-  }
-
-  if (_atomic_gemm) {
-    cudaFree(_counter.dptr());
-  }
-
-  for (size_t i = 0; i < _stream_compute.size(); i++) {
-    cudaStreamSynchronize(_stream_compute[i]);
-    cudaStreamDestroy(_stream_compute[i]);
-  }
-
-  auto error = cudaGetLastError();
-  if (error != cudaSuccess) {
-    NVTE_WARN("Error detected while destroying communicator: ", cudaGetErrorString(error));
-  }
-
-  if (_comm_created) {
-    try {
-#ifdef NVTE_UB_WITH_MPI
-      destroy_communicator_mpi(_ub_comm);
-#else
-      destroy_communicator(_ub_comm);
-#endif
-    } catch (const std::exception &e) {
-      NVTE_WARN("Error destroying communicator, cleanup may be incomplete:\n", e.what());
+  if (_with_cublasmp) {
+    nvte_comm_gemm_ctx_destroy(_cublasmp_ctx);
+  } else {
+    cudaEventDestroy(_stop_comm);
+    cudaEventDestroy(_start_comm);
+    cudaEventDestroy(_stop_compute);
+    cudaEventDestroy(_start_compute);
+    if (_comm_launch_event) {
+      cudaEventDestroy(_comm_launch_event);
     }
-    _comm_created = false;
+
+    if (_atomic_gemm) {
+      cudaFree(_counter.dptr());
+    }
+
+    for (size_t i = 0; i < _stream_compute.size(); i++) {
+      cudaStreamSynchronize(_stream_compute[i]);
+      cudaStreamDestroy(_stream_compute[i]);
+    }
+
+    auto error = cudaGetLastError();
+    if (error != cudaSuccess) {
+      NVTE_WARN("Error detected while destroying communicator: ", cudaGetErrorString(error));
+    }
+
+    if (_comm_created) {
+      try {
+#ifdef NVTE_UB_WITH_MPI
+        destroy_communicator_mpi(_ub_comm);
+#else
+        destroy_communicator(_ub_comm);
+#endif
+      } catch (const std::exception &e) {
+        NVTE_WARN("Error destroying communicator, cleanup may be incomplete:\n", e.what());
+      }
+      _comm_created = false;
+    }
   }
 }
 
@@ -226,6 +283,18 @@ TensorWrapper CommOverlapCore::get_tensor_chunk(const TensorWrapper &source, siz
   TensorWrapper chunk(scaling_mode);
   for (int param_id = 0; param_id < NVTETensorParam::kNVTENumTensorParams; param_id++) {
     auto param_type = static_cast<NVTETensorParam>(param_id);
+    if (param_type == NVTETensorParam::kNVTEWithGEMMSwizzledScales) {
+      chunk.set_with_gemm_swizzled_scales(source.get_with_gemm_swizzled_scales());
+      continue;
+    }
+    if (param_type == NVTETensorParam::kNVTERowScaledNVFP4) {
+      chunk.set_row_scaled_nvfp4(source.get_row_scaled_nvfp4());
+      continue;
+    }
+    if (param_type == NVTETensorParam::kNVTENVFP4E4M3Max) {
+      chunk.set_nvfp4_e4m3_max(source.get_nvfp4_e4m3_max());
+      continue;
+    }
     auto param = source.get_parameter(param_type);
     auto param_dptr = reinterpret_cast<char *>(param.data_ptr);
     auto param_dtype = static_cast<DType>(param.dtype);
@@ -286,10 +355,57 @@ TensorWrapper CommOverlapCore::get_buffer_chunk_like(const TensorWrapper &source
   return chunk;
 }
 
+namespace {
+
+struct CublasMpDims {
+  int64_t m, n, k;
+};
+
+// Resolve the global m/n/k for the three cuBLASMp communication patterns
+// from flattened operand shapes.
+CublasMpDims compute_ag_dims(const TensorWrapper &A, bool transa, const TensorWrapper &B,
+                             bool transb, int tp_size) {
+  auto A_tensor = convertNVTETensorCheck(A.data());
+  auto B_tensor = convertNVTETensorCheck(B.data());
+  int64_t A0 = A_tensor->flat_first_dim();
+  int64_t A1 = A_tensor->flat_last_dim();
+  int64_t B0 = B_tensor->flat_first_dim();
+  int64_t B1 = B_tensor->flat_last_dim();
+
+  // col-major A: (M/P, K) -- tensor-parallel in the non-contracting dimension
+  int64_t m = (transa ? A0 : A1) * tp_size;
+  // col-major B: (K, N/P) -- sequence-parallel in the non-contracting dimension
+  int64_t n = (transb ? B1 : B0) * tp_size;
+  // contracting dimension not distributed
+  int64_t k = transa ? A1 : A0;
+  return {m, n, k};
+}
+
+CublasMpDims compute_rs_dims(const TensorWrapper &A, bool transa, const TensorWrapper &B,
+                             bool transb, int tp_size) {
+  auto A_tensor = convertNVTETensorCheck(A.data());
+  auto B_tensor = convertNVTETensorCheck(B.data());
+  int64_t A0 = A_tensor->flat_first_dim();
+  int64_t A1 = A_tensor->flat_last_dim();
+  int64_t B0 = B_tensor->flat_first_dim();
+  int64_t B1 = B_tensor->flat_last_dim();
+
+  // col-major A: (M, K/P) -- tensor-parallel in the contracting dimension
+  int64_t m = transa ? A0 : A1;
+  // col-major B: (K/P, N) -- tensor-parallel in the contracting dimension
+  int64_t n = transb ? B1 : B0;
+  // contracting dimension is distributed
+  int64_t k = (transa ? A1 : A0) * tp_size;
+  return {m, n, k};
+}
+
+}  // namespace
+
 /***************************************************************************************************
  * Comm+GEMM Overlap Base (Pipelined / Collective)
  **************************************************************************************************/
 
+// Constructor for Userbuffers backend
 CommOverlapBase::CommOverlapBase(const std::vector<size_t> &buffer_shape, DType buffer_dtype,
                                  int myrank, int numranks, int mylocal, int numlocal, int mynode,
                                  int numnodes, int tp_size, ExtAllgatherOp allgather_handle,
@@ -327,9 +443,11 @@ void CommOverlapBase::initialize(const std::vector<size_t> &buffer_shape, DType 
 }
 
 CommOverlapBase::~CommOverlapBase() {
-  cudaEventDestroy(_start_d2dcopy);
-  cudaStreamSynchronize(_stream_comm);
-  cudaStreamDestroy(_stream_comm);
+  if (!_with_cublasmp) {
+    cudaEventDestroy(_start_d2dcopy);
+    cudaStreamSynchronize(_stream_comm);
+    cudaStreamDestroy(_stream_comm);
+  }
 }
 
 /*
@@ -342,6 +460,8 @@ void CommOverlapBase::bulk_overlap(const TensorWrapper &A, bool transa, const Te
                                    bool accumulate, bool use_split_accumulator,
                                    CommOverlapType comm_type, TensorWrapper &rs_output,
                                    cudaStream_t stream_main) {
+  NVTE_CHECK(!_with_cublasmp, "Bulk overlap is not supported with cuBlasMp");
+
   int ori_sms = _ub_comm->sms;
   _ub_comm->use_ce = _use_ce;
   _ub_comm->sms = _num_comm_sm;
@@ -361,9 +481,15 @@ void CommOverlapBase::bulk_overlap(const TensorWrapper &A, bool transa, const Te
     if (_ubuf.element_size() == 1) {
       assert(_ubuf_scale_inv_initialized);
       comm_elements *= 2;
-      assert(rs_output.numel() == _ubuf.numel() / _tp_size);
-      assert(rs_output.size(0) == _ubuf.size(0) / _tp_size);
-      assert(rs_output.element_size() == 2);
+      NVTE_CHECK(rs_output.numel() == _ubuf.numel() / _tp_size,
+                 "Reduce-scatter output has an invalid element count (expected ",
+                 _ubuf.numel() / _tp_size, ", got ", rs_output.numel(), ")");
+      NVTE_CHECK(convertNVTETensor(rs_output.data())->flat_first_dim() == _ubuf.size(0) / _tp_size,
+                 "Reduce-scatter output has an invalid flattened first dimension (expected ",
+                 _ubuf.size(0) / _tp_size, ", got ",
+                 convertNVTETensor(rs_output.data())->flat_first_dim(), ")");
+      NVTE_CHECK(rs_output.element_size() == 2,
+                 "FP8 reduce-scatter output must have 2-byte elements");
       char *rs_output_ptr = reinterpret_cast<char *>(rs_output.dptr());
       reducescatter2_userbuff_fp8<__nv_fp8_e5m2>(rs_output_ptr, _ubuf.scale_inv(), _ub_reg, 0,
                                                  comm_elements, _ub_comm, _stream_comm,
@@ -399,10 +525,21 @@ void CommOverlapBase::atomic_gemm_overlap_rs(const TensorWrapper &A, bool transa
                                              TensorWrapper &workspace, bool grad, bool accumulate,
                                              bool use_split_accumulator, TensorWrapper &rs_output,
                                              cudaStream_t stream_main) {
+  if (_with_cublasmp) {
+    auto [m, n, k] = compute_rs_dims(A, transa, B, transb, _tp_size);
+    // col-major GEMM compute overlapped with reduce-scatter on the output
+    // (M, K/P) x (K/P, N) = (M, N) -(RS)-> (M, N/P)
+    nvte_gemm_reduce_scatter(_cublasmp_ctx, m, n, k, A.data(), B.data(), D.data(), bias.data(),
+                             pre_gelu_out.data(), transa, transb, grad, accumulate, _num_comm_sm,
+                             stream_main, _algo_type);
+    return;
+  }
+
   int ori_sms = _ub_comm->sms;
   _ub_comm->use_ce = _use_ce;
   _ub_comm->sms = _num_comm_sm;
   _ub_comm->cga_size = _cga_size;
+
   // Get GEMM dimensions
   size_t m = transa ? A.size(0) : A.size(1);
   size_t k = transa ? A.size(1) : A.size(0);
@@ -495,6 +632,16 @@ void CommOverlapBase::split_overlap_rs(const TensorWrapper &A, bool transa, cons
                                        TensorWrapper &pre_gelu_out, TensorWrapper &workspace,
                                        bool grad, bool accumulate, bool use_split_accumulator,
                                        TensorWrapper &rs_output, cudaStream_t stream_main) {
+  if (_with_cublasmp) {
+    auto [m, n, k] = compute_rs_dims(A, transa, B, transb, _tp_size);
+    // col-major GEMM compute overlapped with reduce-scatter on the output
+    // (M, K/P) x (K/P, N) = (M, N) -(RS)-> (M, N/P)
+    nvte_gemm_reduce_scatter(_cublasmp_ctx, m, n, k, A.data(), B.data(), D.data(), bias.data(),
+                             pre_gelu_out.data(), transa, transb, grad, accumulate, _num_comm_sm,
+                             stream_main, _algo_type);
+    return;
+  }
+
   // Get GEMM dimensions
   int ori_sms = _ub_comm->sms;
   _ub_comm->use_ce = _use_ce;
@@ -659,6 +806,7 @@ void CommOverlapBase::bulk_overlap_external_ag(cudaStream_t send_stream, cudaStr
  * Comm+GEMM Overlap P2P Base (Ring-Exchange)
  **************************************************************************************************/
 
+// Constructor for Userbuffers backend
 CommOverlapP2PBase::CommOverlapP2PBase(const std::vector<size_t> &buffer_shape, DType buffer_dtype,
                                        int myrank, int numranks, int mylocal, int numlocal,
                                        int mynode, int numnodes, int tp_size,
@@ -666,11 +814,12 @@ CommOverlapP2PBase::CommOverlapP2PBase(const std::vector<size_t> &buffer_shape, 
                                        CommOverlapType comm_type, int num_max_streams,
                                        int comm_cga_size, int gemm_priority, int comm_priority,
                                        int num_comm_sm, bool set_sm_margin, bool use_ce,
-                                       bool atomic_gemm, bool aggregate)
+                                       bool atomic_gemm, bool aggregate, bool fused)
     : CommOverlapCore(myrank, numranks, mylocal, numlocal, mynode, numnodes, tp_size,
                       allgather_handle, barrier_handle, tp_size, num_max_streams, comm_cga_size,
                       gemm_priority, comm_priority, num_comm_sm, set_sm_margin, use_ce,
-                      atomic_gemm) {
+                      atomic_gemm),
+      _fused(fused) {
   initialize(buffer_shape, buffer_dtype, comm_type, aggregate);
 }
 
@@ -685,19 +834,38 @@ void CommOverlapP2PBase::initialize(const std::vector<size_t> &buffer_shape, DTy
   size_t buffer_bytes = get_buffer_size_bytes(buffer_shape[0], buffer_shape[1], buffer_dtype);
   int buffer_chunk_bytes = buffer_bytes / _tp_size;
   _num_ubuf_chunks = _tp_size;
+  int num_ubuf_view_chunks = _tp_size;
   if (_is_reduce_scatter) {
-    // GEMM + RS overlap: Allocate `2 x tp_size - 1` buffers to hold recieved GEMM chunk
-    // outputs for reduction at the end of the pipelining.
-    buffer_bytes = buffer_bytes / _tp_size * (_tp_size * 2 - 1);
-    _num_ubuf_chunks = _tp_size * 2 - 1;
+#ifdef USE_HIPKITTENS_GEMM
+    if (_fused) {
+      // Fused RS holds two stage halves, alternating on epoch parity.
+      _num_ubuf_chunks = _tp_size * 2;
+      buffer_bytes = kittens_fused_rs_region_bytes(buffer_chunk_bytes, _tp_size);
+    } else
+#endif
+    {
+      // GEMM + RS overlap: Allocate `2 x tp_size - 1` buffers to hold recieved GEMM chunk
+      // outputs for reduction at the end of the pipelining.
+      buffer_bytes = buffer_bytes / _tp_size * (_tp_size * 2 - 1);
+      _num_ubuf_chunks = _tp_size * 2 - 1;
+      num_ubuf_view_chunks = _num_ubuf_chunks;
+    }
   }
+
+#ifdef USE_HIPKITTENS_GEMM
+  if (_fused && buffer_dtype == DType::kByte && comm_type == CommOverlapType::AG) {
+    _scale_chunk_bytes = buffer_chunk_bytes / 32;
+    _scale_base_offset = buffer_bytes;
+    buffer_bytes += _scale_chunk_bytes * _tp_size;
+  }
+#endif
 
   void *buffer_ptr;
   _ub_reg = register_user_buffer_collective(&buffer_ptr, buffer_bytes, _ub_comm, true);
   if (_rank == 0) printf("!!! [UBP2P] UBuf %d\n", _ub_reg);
   _ubuf = TensorWrapper(
       buffer_ptr,
-      std::vector<size_t>{buffer_shape[0] / _tp_size * _num_ubuf_chunks, buffer_shape[1]},
+      std::vector<size_t>{buffer_shape[0] / _tp_size * num_ubuf_view_chunks, buffer_shape[1]},
       buffer_dtype);
 
   // Create tensor chunks for easy management
@@ -755,11 +923,13 @@ void CommOverlapP2PBase::initialize(const std::vector<size_t> &buffer_shape, DTy
 }
 
 CommOverlapP2PBase::~CommOverlapP2PBase() {
-  cudaEventDestroy(_stop_recv);
-  cudaEventDestroy(_stop_send);
-  cudaStreamDestroy(_stream_recv);
-  for (size_t i = 0; i < _stream_send.size(); i++) {
-    cudaStreamDestroy(_stream_send[i]);
+  if (!_with_cublasmp) {
+    cudaEventDestroy(_stop_recv);
+    cudaEventDestroy(_stop_send);
+    cudaStreamDestroy(_stream_recv);
+    for (size_t i = 0; i < _stream_send.size(); i++) {
+      cudaStreamDestroy(_stream_send[i]);
+    }
   }
 #ifdef __HIP_PLATFORM_AMD__
   for (int i = 0; i < NVTE_ROCM_MAX_RINGS; i++) {
@@ -771,6 +941,8 @@ CommOverlapP2PBase::~CommOverlapP2PBase() {
 
 void CommOverlapP2PBase::copy_into_buffer(cudaStream_t stream, const TensorWrapper &source,
                                           bool local_chunk, bool rowwise) {
+  if (_with_cublasmp) return;  // cuBlasMp executes its own copy-into-buffer op
+
   // Check element size
   const size_t element_size = source.element_size();
   NVTE_CHECK(_ubuf.element_size() == element_size,
@@ -825,6 +997,16 @@ void CommOverlapP2PBase::atomic_gemm_overlap_ag(
     const TensorWrapper &A, bool transa, const TensorWrapper &B, bool transb, TensorWrapper &D,
     TensorWrapper &bias, TensorWrapper &pre_gelu_out, TensorWrapper &workspace, bool grad,
     bool accumulate, bool use_split_accumulator, TensorWrapper &B_copy, cudaStream_t stream_main) {
+  if (_with_cublasmp) {
+    auto [m, n, k] = compute_ag_dims(A, transa, B, transb, _tp_size);
+    // col-major GEMM compute overlapped with all-gather on input B
+    // (M/P, K) x [(K, N/P) -(AG)-> (K, N)] = (M/P, N)
+    nvte_all_gather_gemm(_cublasmp_ctx, m, n, k, A.data(), B.data(), D.data(), bias.data(),
+                         pre_gelu_out.data(), transa, transb, grad, accumulate, _num_comm_sm,
+                         stream_main, _algo_type);
+    return;
+  }
+
   int ori_sms = _ub_comm->sms;
   _ub_comm->use_ce = _use_ce;
   _ub_comm->sms = _num_comm_sm;
@@ -927,6 +1109,16 @@ void CommOverlapP2PBase::split_overlap_ag(const TensorWrapper &A, bool transa,
                                           TensorWrapper &workspace, bool grad, bool accumulate,
                                           bool use_split_accumulator, TensorWrapper &B_copy,
                                           cudaStream_t stream_main) {
+  if (_with_cublasmp) {
+    auto [m, n, k] = compute_ag_dims(A, transa, B, transb, _tp_size);
+    // col-major GEMM compute overlapped with all-gather on input B
+    // (M/P, K) x [(K, N/P) -(AG)-> (K, N)] = (M/P, N)
+    nvte_all_gather_gemm(_cublasmp_ctx, m, n, k, A.data(), B.data(), D.data(), bias.data(),
+                         pre_gelu_out.data(), transa, transb, grad, accumulate, _num_comm_sm,
+                         stream_main, _algo_type);
+    return;
+  }
+
   int ori_sms = _ub_comm->sms;
   _ub_comm->use_ce = _use_ce;
   _ub_comm->sms = _num_comm_sm;
@@ -1094,6 +1286,16 @@ void CommOverlapP2PBase::atomic_gemm_overlap_rs(
     TensorWrapper &bias, TensorWrapper &pre_gelu_out, TensorWrapper &workspace, bool grad,
     bool accumulate, bool use_split_accumulator, TensorWrapper &rs_output,
     cudaStream_t stream_main) {
+  if (_with_cublasmp) {
+    auto [m, n, k] = compute_rs_dims(A, transa, B, transb, _tp_size);
+    // col-major GEMM compute overlapped with reduce-scatter on the output
+    // (M, K/P) x (K/P, N) = (M, N) -(RS)-> (M, N/P)
+    nvte_gemm_reduce_scatter(_cublasmp_ctx, m, n, k, A.data(), B.data(), D.data(), bias.data(),
+                             pre_gelu_out.data(), transa, transb, grad, accumulate, _num_comm_sm,
+                             stream_main, _algo_type);
+    return;
+  }
+
   int ori_sms = _ub_comm->sms;
   _ub_comm->use_ce = _use_ce;
   _ub_comm->sms = _num_comm_sm;
@@ -1158,6 +1360,16 @@ void CommOverlapP2PBase::split_overlap_rs(const TensorWrapper &A, bool transa,
                                           TensorWrapper &workspace, bool grad, bool accumulate,
                                           bool use_split_accumulator, TensorWrapper &rs_output,
                                           cudaStream_t stream_main) {
+  if (_with_cublasmp) {
+    auto [m, n, k] = compute_rs_dims(A, transa, B, transb, _tp_size);
+    // col-major GEMM compute overlapped with reduce-scatter on the output
+    // (M, K/P) x (K/P, N) = (M, N) -(RS)-> (M, N/P)
+    nvte_gemm_reduce_scatter(_cublasmp_ctx, m, n, k, A.data(), B.data(), D.data(), bias.data(),
+                             pre_gelu_out.data(), transa, transb, grad, accumulate, _num_comm_sm,
+                             stream_main, _algo_type);
+    return;
+  }
+
   int ori_sms = _ub_comm->sms;
   _ub_comm->use_ce = _use_ce;
   _ub_comm->sms = _num_comm_sm;
@@ -1184,6 +1396,10 @@ void CommOverlapP2PBase::split_overlap_rs(const TensorWrapper &A, bool transa,
     NVTE_CHECK_CUDA(cudaStreamWaitEvent(_stream_compute[i], _start_compute, 0));
   }
 
+  // Launch the tiny delay kernel
+  userbuffers_tiny_delay(_stream_send[0]);
+  NVTE_CHECK_CUDA(cudaEventRecord(_start_compute, _stream_send[0]));
+
   // GEMM and send/recv chunks
   for (int i = 0; i < _tp_size; i++) {
     // GEMM chunk
@@ -1196,6 +1412,13 @@ void CommOverlapP2PBase::split_overlap_rs(const TensorWrapper &A, bool transa,
     auto workspace_chunk =
         get_tensor_chunk(workspace, stream_id * workspace_size_chunk, {workspace_size_chunk});
 
+    if (i == 1) {
+      NVTE_CHECK_CUDA(cudaStreamWaitEvent(_stream_compute[stream_id], _start_compute));
+    } else if (i > 1) {
+      NVTE_CHECK_CUDA(
+          cudaEventRecord(_start_compute, _stream_compute[(i - 2) % _stream_compute.size()]));
+      NVTE_CHECK_CUDA(cudaStreamWaitEvent(_stream_compute[stream_id], _start_compute));
+    }
     nvte_cublas_gemm(A.data(), input_b_chunk.data(), output_chunk.data(), bias.data(),
                      pre_gelu_out.data(), transa, transb, grad, workspace_chunk.data(), accumulate,
                      use_split_accumulator, _math_sms, _stream_compute[stream_id]);

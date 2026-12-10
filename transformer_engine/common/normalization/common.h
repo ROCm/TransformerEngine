@@ -23,6 +23,7 @@
 #include <tuple>
 #include <typeindex>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include "../common.h"
@@ -32,6 +33,7 @@
 #include "../cast/mxfp8/quantize_mxfp8.cuh"
 #endif
 #include "../util/system.h"
+#include "kernel_params.h"
 
 namespace transformer_engine {
 
@@ -54,6 +56,8 @@ struct LaunchParams {
   // TE MXFP8 quantization parameters
   Tensor *z_tensor;
   bool training;
+  // Whether the kernel also wrote the FP8 transpose of a tensor-scaled z
+  bool z_transpose_written = false;
 #endif
 
   KernelParamsType params;
@@ -74,105 +78,6 @@ struct LaunchParams {
 #endif
   }
 };
-
-struct KernelParamsBase {
-  KernelParamsBase()
-      : ctas_per_col(0),
-        rows(0),
-        cols(0),
-        x(nullptr),
-        mu(nullptr),
-        rs(nullptr),
-        gamma(nullptr),
-        workspace(nullptr),
-        barrier(nullptr),
-        zero_centered_gamma(false) {}
-
-  // For Multi-CTA, number of different CTA groups. Otherwise same as gridDim.x.
-  int ctas_per_col;
-  // Size of CTA group.
-  int ctas_per_row;
-
-  // Input is interpreted as matrix. We normalize across columns.
-  int rows;
-  int cols;
-
-  // Common data pointers.
-  void* x;
-  void* mu;
-  void* rs;
-  void* gamma;
-
-  // Multi-CTA workspace in gmem.
-  void* workspace;
-
-  // Multi-CTA sync barriers in gmem.
-  int* barrier;
-
-  // Whether gamma is centered around 0
-  bool zero_centered_gamma;
-};
-
-struct ForwardKernelParams : public KernelParamsBase {
-  ForwardKernelParams()
-#ifdef __HIP_PLATFORM_AMD__
-      : KernelParamsBase(), z(nullptr), beta(nullptr), epsilon(0.f), fp8_out(false), mxfp8_out(false) {}
-#else
-      : KernelParamsBase(), z(nullptr), beta(nullptr), epsilon(0.f), fp8_out(false) {}
-#endif
-
-  // Output of LN FWD.
-  void* z;
-  void* beta;
-  float epsilon;
-
-  // Scaling factor
-  void* scale;
-  int scale_byte_size;
-
-  // Inverse of scaling factor
-  void* scale_inv;
-
-  // AMax output
-  void* amax;
-  int amax_byte_size;
-
-  // Whether to compute scale and amax
-  bool fp8_out;
-
-#ifdef __HIP_PLATFORM_AMD__
-  bool mxfp8_out;
-#endif
-};
-
-struct BackwardKernelParams : public KernelParamsBase {
-  BackwardKernelParams()
-      : KernelParamsBase(),
-        dz(nullptr),
-        dbeta_part(nullptr),
-        dgamma_part(nullptr),
-        dx(nullptr),
-        dbeta(nullptr),
-        dgamma(nullptr) {}
-
-  // Input: gradient wrt. LN FWD output.
-  void* dz;
-
-  // Input: extra tensor to add for fused backward+add
-  void* add;
-
-  // Workspace for Wgrad pre-reduction.
-  void* dbeta_part;
-  void* dgamma_part;
-
-  // Output: Dgrad.
-  void* dx;
-  // Output: Wgrad.
-  void* dbeta;
-  void* dgamma;
-};
-
-using BackwardAddKernelParams = BackwardKernelParams;
 
 #ifdef __HIP_PLATFORM_AMD__
 enum class NVTE_Norm_Backend { Te };
@@ -202,6 +107,60 @@ TupleKeyType get_key(NVTE_Norm_Backend NormBackend, NVTE_Norm_Type NormType,
                      bool is_tuned, NVTEScalingMode mode = NVTE_DELAYED_TENSOR_SCALING,
                      bool training = true, bool gamma_in_weight_dtype = false);
 
+// These decode helpers assume the same general_key bit layout used by get_key()
+// in common.cpp. If get_key() changes, update these shifts/masks accordingly.
+inline DType decode_itype(uint64_t general_key) {
+  return static_cast<DType>(general_key & 0x1F);
+}
+
+inline DType decode_otype(uint64_t general_key) {
+  return static_cast<DType>((general_key >> 5) & 0x1F);
+}
+
+inline DType decode_ctype(uint64_t general_key) {
+  return static_cast<DType>((general_key >> 10) & 0x1F);
+}
+
+inline DType decode_wtype(uint64_t general_key) {
+  return static_cast<DType>((general_key >> 15) & 0x1F);
+}
+
+inline NVTE_Norm_Type decode_norm_type(uint64_t general_key) {
+  return static_cast<NVTE_Norm_Type>((general_key >> 20) & 0x3);
+}
+
+inline const char* dtype_to_string(DType dtype) {
+  switch (dtype) {
+    case DType::kFloat32:
+      return "fp32";
+    case DType::kFloat16:
+      return "fp16";
+    case DType::kBFloat16:
+      return "bf16";
+    case DType::kFloat8E4M3:
+      return "fp8e4m3";
+    case DType::kFloat8E5M2:
+      return "fp8e5m2";
+    case DType::kByte:
+      return "byte";
+    case DType::kInt32:
+      return "int32";
+    default:
+      return "unknown";
+  }
+}
+
+inline const char* norm_type_to_string(NVTE_Norm_Type norm_type) {
+  switch (norm_type) {
+    case NVTE_Norm_Type::LayerNorm:
+      return "LayerNorm";
+    case NVTE_Norm_Type::RMSNorm:
+      return "RMSNorm";
+    default:
+      return "unknown";
+  }
+}
+
 template <typename KernelParamsType>
 class TeNormalizationRegistry {
  private:
@@ -227,13 +186,40 @@ class TeNormalizationRegistry {
     return 0;
   }
 
+  // Overload for capturing-callable dispatchers (e.g. NVRTC closures).
+  static int registerFunction(TupleKeyType key, Function func) {
+    auto [general_key, batch_size, hidden_size, is_tuned] = key;
+    if (is_tuned)
+      getInstance().tuned_function_map.emplace(key, std::move(func));
+    else
+      getInstance().general_function_map[general_key].emplace(hidden_size, std::move(func));
+    return 0;
+  }
+
   static Function getKernel(TupleKeyType key) {
     auto& instance = getInstance();
     auto [general_key, batch_size, hidden_size, is_tuned] = key;
     if (is_tuned) {
       auto it = instance.tuned_function_map.find(key);
       if (it != instance.tuned_function_map.end()) return it->second;
-    }
+
+      static thread_local std::unordered_set<TupleKeyType, TupleHash> warned_keys;
+      if (warned_keys.insert(key).second) {
+        NVTE_WARN("Falling back to general normalization kernel because no tuned kernel "
+                  "is available for this config. norm_type=",
+                  norm_type_to_string(decode_norm_type(general_key)),
+                  ", hidden_size=",
+                  hidden_size,
+                  ", wtype=",
+                  dtype_to_string(decode_wtype(general_key)),
+                  ", itype=",
+                  dtype_to_string(decode_itype(general_key)),
+                  ", otype=",
+                  dtype_to_string(decode_otype(general_key)),
+                  ", ctype=",
+                  dtype_to_string(decode_ctype(general_key)));
+      }
+    } 
     if (instance.general_function_map.count(general_key) == 0) {
       NVTE_ERROR("Unavailable kernel for this normalization config.");
     }
@@ -246,6 +232,13 @@ class TeNormalizationRegistry {
     }
   }
 
+#ifdef __HIP_PLATFORM_AMD__
+  // Whether getKernel returns a tuned kernel for key, rather than a general one.
+  static bool hasTunedKernel(TupleKeyType key) {
+    return std::get<3>(key) && getInstance().tuned_function_map.count(key) != 0;
+  }
+#endif
+
   TeNormalizationRegistry(const TeNormalizationRegistry&) = delete;
   TeNormalizationRegistry& operator=(const TeNormalizationRegistry&) = delete;
   TeNormalizationRegistry(TeNormalizationRegistry&&) = delete;
@@ -255,7 +248,7 @@ class TeNormalizationRegistry {
 class NormalizationPlanBase {
  public:
   virtual ~NormalizationPlanBase() = default;
-  virtual std::vector<size_t> getWorkspaceShape() const = 0;
+  virtual Shape getWorkspaceShape() const = 0;
 
   virtual void execute(Tensor* z, void* x_dptr, void* gamma_dptr, void* beta_dptr, void* mean_dptr,
                        void* eps_dptr, void* rsigma_dptr, void* workspace_dptr,
@@ -264,6 +257,11 @@ class NormalizationPlanBase {
   virtual void execute(void* x_dptr, void* gamma_dptr, void* mean_dptr, void* rsigma_dptr,
                        void* dx_dptr, void* dz_dptr, void* add_dptr, void* dbeta_dptr,
                        void* dgamma_dptr, void* workspace_dptr, cudaStream_t stream) = 0;
+
+#ifdef __HIP_PLATFORM_AMD__
+  // Whether the last forward execute also wrote the FP8 transpose of a tensor-scaled z
+  virtual bool wrote_z_transpose() const { return false; }
+#endif
 
  private:
   virtual void _build() = 0;
@@ -276,10 +274,10 @@ class TeNormalizationPlan : public NormalizationPlanBase {
                       DType otype, DType ctype, const size_t batch_size, const size_t hidden_size,
                       const size_t sm_count, const bool zero_centered_gamma, const bool is_tuned
 #ifdef __HIP_PLATFORM_AMD__
-                      , const NVTEScalingMode mode, const bool training
+                      , const NVTEScalingMode mode, const bool training, const bool is_aligned
 #endif
                     );
-  std::vector<size_t> getWorkspaceShape() const override;
+  Shape getWorkspaceShape() const override;
 
   void execute(Tensor* z, void* x_dptr, void* gamma_dptr, void* beta_dptr, void* mean_dptr,
                void* eps_dptr, void* rsigma_dptr, void* workspace_dptr,
@@ -288,6 +286,10 @@ class TeNormalizationPlan : public NormalizationPlanBase {
   void execute(void* x_dptr, void* gamma_dptr, void* mean_dptr, void* rsigma_dptr, void* dx_dptr,
                void* dz_dptr, void* add_dptr, void* dbeta_dptr, void* dgamma_dptr,
                void* workspace_dptr, cudaStream_t stream) override;
+
+#ifdef __HIP_PLATFORM_AMD__
+  bool wrote_z_transpose() const override { return _launch_params.z_transpose_written; }
+#endif
 
  private:
   void _set_workspace();
@@ -309,7 +311,7 @@ class CudnnNormalizationPlan : public NormalizationPlanBase {
                          const bool zero_centered_gamma, const NVTEScalingMode mode,
                          const bool training);
 
-  std::vector<size_t> getWorkspaceShape() const override;
+  Shape getWorkspaceShape() const override;
 
   void execute(Tensor* z, void* x_dptr, void* gamma_dptr, void* beta_dptr, void* mean_dptr,
                void* eps_dptr, void* rsigma_dptr, void* workspace_dptr,
@@ -335,7 +337,7 @@ class CudnnNormalizationPlan : public NormalizationPlanBase {
   std::shared_ptr<fe::graph::Tensor_attributes> _z_mx_row, _z_mx_col, _sf_row, _sf_col;
   const bool _training;
   // BWD
-  std::shared_ptr<fe::graph::Tensor_attributes> _dz, _dx, _dgamma, _dbeta;
+  std::shared_ptr<fe::graph::Tensor_attributes> _dz, _dx, _dgamma, _dbeta, _add;
 
   fe::graph::Graph _graph;
   std::unordered_map<std::shared_ptr<fe::graph::Tensor_attributes>, void*> _variant_pack;
@@ -437,11 +439,23 @@ bool use_cudnn_norm_fwd();
 bool use_cudnn_norm_bwd();
 
 bool& use_zero_centered_gamma_in_weight_dtype();
+bool use_cudnn_mxfp8_norm_output_in_input_dtype();
 #endif
 
 #ifdef __HIP_PLATFORM_AMD__
 template <typename compute_t = float>
 void rocm_norm_mxfp8_quantize(LaunchParams<ForwardKernelParams> &launch_params) {
+  // The kernel writes compact scales.
+  Tensor *const z = launch_params.z_tensor;
+  if (dispatch::mxfp8::preswizzled_scales(*z)) {
+    dispatch::mxfp8::quantize_preswizzled(z, nullptr, launch_params.stream, [&](Tensor *compact) {
+      launch_params.z_tensor = compact;
+      rocm_norm_mxfp8_quantize<compute_t>(launch_params);
+      launch_params.z_tensor = z;
+    });
+    return;
+  }
+
   const size_t rows = launch_params.params.rows;
   const size_t cols = launch_params.params.cols;
   const size_t scale_dim_X_rowwise = 32;
@@ -475,12 +489,19 @@ void rocm_norm_mxfp8_quantize(LaunchParams<ForwardKernelParams> &launch_params) 
                 reinterpret_cast<OType *>(launch_params.z_tensor->columnwise_data.dptr),
                 scales_rowwise_ptr, scales_colwise_ptr,
                 nullptr, nullptr, nullptr,
-                rows, cols, scale_stride_rowwise, scale_stride_colwise);
+                rows, cols, scale_stride_rowwise, scale_stride_colwise, 0, 0);
           );
       );
   );
 }
-#endif 
+#endif
+
+// RMSNorm forward with MXFP8 output by Transformer Engine's fused kernel
+// (rmsnorm/rmsnorm_fwd_mxfp8.cu), which also writes GEMM-swizzled scaling factors.
+bool is_supported_by_te_rmsnorm_fwd_mxfp8(const Tensor& x, const Tensor& gamma, const Tensor& z);
+void rmsnorm_fwd_mxfp8(const Tensor& x, const Tensor& gamma, float epsilon, Tensor* z,
+                       Tensor* rsigma, int multiprocessorCount, bool zero_centered_gamma,
+                       cudaStream_t stream);
 
 }  // namespace normalization
 }  // namespace transformer_engine

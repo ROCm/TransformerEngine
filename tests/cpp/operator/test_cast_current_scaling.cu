@@ -126,6 +126,7 @@ void performTest(const std::vector<size_t>& shape) {
     nvte_compute_amax(input.data(), output_c.data(), 0);
     QuantizationConfigWrapper config;
     nvte_compute_scale_from_amax(output_c.data(), config, 0);
+
     // avoid atomic amax update in cuda cast kernels because of current per-tensor scaling
     amax_to_check = output_c.amax();
     output_c.set_tensor_amax_nullptr();
@@ -133,7 +134,7 @@ void performTest(const std::vector<size_t>& shape) {
   nvte_quantize(input.data(), output_c.data(), 0);
 
   float ref_amax;
-  float ref_scale;
+  float ref_scale = 1.0;
   float ref_scale_inv;
   if (is_out_fp8){
     compute_amax_scale_ref<InputType, OutputType>(input.rowwise_cpu_dptr<InputType>(),
@@ -141,13 +142,13 @@ void performTest(const std::vector<size_t>& shape) {
   }
 
   compute_ref<InputType, OutputType>(input.rowwise_cpu_dptr<InputType>(), ref_output_c.get(),
-                                    full_size, nullptr, is_out_fp8 ? output_c.scale() : 1.0f );
+                                    full_size, nullptr, ref_scale);
 
   cudaDeviceSynchronize();
 
   auto err = cudaGetLastError();
   ASSERT_EQ(err, cudaSuccess) << cudaGetErrorString(err);
-  if (isFp8Type(otype)) {
+  if (is_out_fp8) {
     auto [atol_fp32, rtol_fp32] = getTolerances(DType::kFloat32);
     compareResults("amax", amax_to_check, ref_amax, 0.0f, rtol_fp32);
     compareResults("scale", output_c.scale(), ref_scale, 0.0f, rtol_fp32);
@@ -230,6 +231,45 @@ TEST(AmaxConsistencyTest, AtomicVsWorkspace) {
   float amax_ws     = out_ws.amax();
 
   compareResults("amax_consistency", amax_atomic, amax_ws, /*atol=*/0.0f, /*rtol=*/0.0f);
+}
+
+// With the noop flag set, amax must stay as it was, whatever the workspace held before.
+TEST(AmaxConsistencyTest, WorkspaceNoopKeepsAmax) {
+  using namespace transformer_engine;
+  using namespace test;
+
+  std::vector<size_t> shape{256, 1024};
+  const size_t N = product(shape);
+
+  Tensor input("input", shape, DType::kFloat32);
+  Tensor out_ws("out_ws", shape, DType::kFloat8E4M3, true, false);
+  fillUniform(&input);
+
+  const float amax_before = 3.0f;
+  NVTE_CHECK_CUDA(cudaMemcpy(out_ws.amax_dptr(), &amax_before, sizeof(float),
+                             cudaMemcpyHostToDevice));
+
+  // Stale workspace values, larger than any input value.
+  std::vector<size_t> ws_shape{N};
+  Tensor workspace("workspace", ws_shape, DType::kFloat32);
+  std::vector<float> stale(N, 1.0e30f);
+  NVTE_CHECK_CUDA(cudaMemcpy(workspace.rowwise_dptr(), stale.data(), N * sizeof(float),
+                             cudaMemcpyHostToDevice));
+
+  Tensor noop("noop", std::vector<size_t>{1}, DType::kFloat32);
+  const float noop_set = 1.0f;
+  NVTE_CHECK_CUDA(cudaMemcpy(noop.rowwise_dptr(), &noop_set, sizeof(float),
+                             cudaMemcpyHostToDevice));
+  QuantizationConfigWrapper quant_config;
+  quant_config.set_noop_tensor(noop.data());
+
+  nvte_compute_amax_with_workspace(input.data(), out_ws.data(), workspace.data(), quant_config, 0);
+
+  cudaDeviceSynchronize();
+  auto err = cudaGetLastError();
+  ASSERT_EQ(err, cudaSuccess) << cudaGetErrorString(err);
+
+  EXPECT_EQ(out_ws.amax(), amax_before);
 }
 
 #endif

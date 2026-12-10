@@ -1,3 +1,5 @@
+# This file was modified for portability to AMDGPU
+# Copyright (c) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2022-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 #
 # See LICENSE for license information.
@@ -13,151 +15,41 @@
 import transformer_engine.pytorch as te
 import transformer_engine_torch as tex
 from transformer_engine.pytorch import NVFP4Quantizer
-from transformer_engine.pytorch.custom_recipes.quantization_nvfp4 import NVFP4QuantizerRef
-from transformer_engine.pytorch.custom_recipes import utils
-from transformer_engine.pytorch.constants import TE_DType
+from transformer_engine.pytorch.custom_recipes.reference_nvfp4 import NVFP4QuantizerRef
+from transformer_engine.pytorch.custom_recipes import reference_utils
 from transformer_engine.common.recipe import NVFP4BlockScaling
 
 import pytest
 import torch
+from torch.utils.cpp_extension import IS_HIP_EXTENSION
 import random
 import math
 
+from nvfp4_utils import (
+    get_nvfp4_scale_shape_no_padding,
+    generate_split_sections,
+    assert_same_shape_and_dtype,
+    reference_group_quantize,
+    swizzle_nvfp4_scale,
+)
+
 recipe_available, reason_for_no_recipe = te.is_nvfp4_available(return_reason=True)
-
-
-def generate_random_multiples_sum(total=8192, n=4, multiple=64):
-    if total % multiple != 0:
-        raise ValueError(f"Total ({total}) must be a multiple of {multiple}")
-    if (total // multiple) < n:
-        raise ValueError("Total too small for given n and multiple.")
-
-    # Work in units of multiples
-    total_units = total // multiple
-
-    # choose n−1 random cut points in [1, total_units−1)
-    cuts = sorted(random.sample(range(1, total_units), n - 1))
-
-    # convert to segment lengths
-    parts = (
-        [cuts[0]] + [cuts[i] - cuts[i - 1] for i in range(1, len(cuts))] + [total_units - cuts[-1]]
-    )
-
-    # convert back to multiples
-    return [p * multiple for p in parts]
-
-
-def generate_split_sections(M: int, N: int, edge_cases: str) -> list[int]:
-    least_multiple = 64
-    num_chunks = 4
-    split_sections = None
-
-    avg_split = M // num_chunks
-
-    if M == 0 or N == 0:
-        # all zeros
-        return [0] * num_chunks
-    if edge_cases == "regular":
-        split_sections = [avg_split] * num_chunks
-    elif edge_cases == "zero_tokens_front":
-        split_sections = [0] + [avg_split] * (num_chunks - 2) + [avg_split * 2]
-    elif edge_cases == "zero_tokens_end":
-        split_sections = [avg_split * 2] + [avg_split] * (num_chunks - 2) + [0]
-    elif edge_cases == "zero_tokens_middle":
-        split_sections = [avg_split] * (num_chunks - 2) + [0] + [avg_split * 2]
-    elif edge_cases == "random_uneven_split":
-        split_sections = generate_random_multiples_sum(M, num_chunks, least_multiple)
-    else:
-        raise ValueError(f"Invalid edge case: {edge_cases}")
-
-    # adds up the split_sections to make it M
-    assert sum(split_sections) == M, "The split_sections do not add up to M"
-
-    # make sure every split_section is a multiple of least_multiple
-    for split_section in split_sections:
-        assert (
-            split_section % least_multiple == 0
-        ), "The split_sections are not multiples of least_multiple"
-
-    return split_sections
-
-
-# Calculate the shape of the scaling tensor for NVFP4 1D blockwise quantization without padding
-def get_nvfp4_scale_shape_no_padding(shape, columnwise):
-    M, K = 1, 1
-    M = math.prod(shape[:-1])
-    K = shape[-1]
-
-    if columnwise:
-        outer = K
-        inner = math.ceil(M / 16)
-        return (outer, inner)
-    # rowwise
-    outer = M
-    inner = math.ceil(K / 16)
-    return (outer, inner)
-
-
-def reference_group_quantize(
-    x: torch.Tensor,
-    quantizers: list[NVFP4Quantizer],
-    split_sections: list[int],
-    return_identity: bool,
-    return_transpose: bool,
-) -> torch.Tensor:
-    x_view = x.reshape(-1, x.size(-1))
-    x_chunks = torch.split(x, split_sections)
-
-    # rowwise quantization
-    x_qx = []
-    x_sx = []
-    x_amax_rowwise = []
-    # columnwise quantization
-    x_qx_t = []
-    x_sx_t = []
-    x_amax_colwise = []
-
-    for i in range(len(x_chunks)):
-        x_chunk = x_chunks[i]
-        x_nvfp4_res = quantizers[i](x_chunk)
-        if return_identity:
-            x_qx.append(x_nvfp4_res._rowwise_data.view(dtype=torch.uint8))
-            x_sx.append(x_nvfp4_res._rowwise_scale_inv)
-            x_amax_rowwise.append(x_nvfp4_res._amax_rowwise)
-        else:
-            x_qx.append(None)
-            x_sx.append(None)
-            x_amax_rowwise.append(None)
-        if return_transpose:
-            x_qx_t.append(x_nvfp4_res._columnwise_data.view(dtype=torch.uint8))
-            x_sx_t.append(x_nvfp4_res._columnwise_scale_inv)
-            x_amax_colwise.append(x_nvfp4_res._amax_columnwise)
-        else:
-            x_qx_t.append(None)
-            x_sx_t.append(None)
-            x_amax_colwise.append(None)
-
-    return x_qx, x_sx, x_amax_rowwise, x_qx_t, x_sx_t, x_amax_colwise
-
-
-def assert_same_shape_and_dtype(x: torch.Tensor, y: torch.Tensor) -> None:
-    assert x.shape == y.shape
-    assert x.dtype == y.dtype
 
 
 def check_group_quantization_nvfp4_versus_reference(
     x_dtype: torch.dtype,
     M: int,
     N: int,
-    return_identity: bool,
+    return_rowwise: bool,
     return_transpose: bool,
     split_sections: list[int],
     with_rht: bool = True,
     with_post_rht_amax: bool = True,
     with_random_sign_mask: bool = True,
+    optimize_for_gemm: bool = False,
 ) -> None:
 
-    te_dtype = tex.DType.kFloat4E2M1
+    te_dtype = te.DType.kFloat4E2M1
 
     # Setup device and random seed
     device = "cuda"
@@ -171,11 +63,11 @@ def check_group_quantization_nvfp4_versus_reference(
 
     x_splits = torch.split(x, split_sections)
 
-    # Quantize
+    # Reference quantizers (compact SF, default optimize_for_gemm=False).
     quantizers = [
         NVFP4Quantizer(
             fp4_dtype=te_dtype,
-            rowwise=return_identity,
+            rowwise=return_rowwise,
             columnwise=return_transpose,
             with_amax_reduction=False,
             amax_reduction_group=None,
@@ -186,12 +78,18 @@ def check_group_quantization_nvfp4_versus_reference(
         for _ in range(len(split_sections))
     ]
     x_qx_ref, x_sx_ref, x_amax_rowwise_ref, x_qx_t_ref, x_sx_t_ref, x_amax_colwise_ref = (
-        reference_group_quantize(x, quantizers, split_sections, return_identity, return_transpose)
+        reference_group_quantize(x, quantizers, split_sections, return_rowwise, return_transpose)
     )
 
-    split_quantize_outputs = tex.split_quantize(x, split_sections, quantizers)
+    # SUT quantizers: same as reference, but with optimize_for_gemm toggled to
+    # request direct swizzled SF emission from the RHT cast-fusion kernel.
+    sut_quantizers = [q.copy() for q in quantizers]
+    for q in sut_quantizers:
+        q.optimize_for_gemm = optimize_for_gemm
 
-    if return_identity:
+    split_quantize_outputs = tex.split_quantize(x, split_sections, sut_quantizers)
+
+    if return_rowwise:
         x_qx = [output._rowwise_data.view(dtype=torch.uint8) for output in split_quantize_outputs]
         x_sx = [output._rowwise_scale_inv for output in split_quantize_outputs]
         x_amax_rowwise = [output._amax_rowwise for output in split_quantize_outputs]
@@ -210,6 +108,12 @@ def check_group_quantization_nvfp4_versus_reference(
                 valid_scale_shape = get_nvfp4_scale_shape_no_padding(x_splits[i].shape, False)
                 x_sx_valid = x_sx[i][: valid_scale_shape[0], : valid_scale_shape[1]]
                 x_sx_ref_valid = x_sx_ref[i][: valid_scale_shape[0], : valid_scale_shape[1]]
+                if optimize_for_gemm:
+                    # SUT emits SF in the GEMM-swizzled layout directly; swizzle
+                    # the reference compact SF for byte-equal comparison.
+                    x_sx_ref_valid = swizzle_nvfp4_scale(
+                        split_sections[i], N, x_sx_ref_valid, columnwise=False
+                    )
                 torch.testing.assert_close(x_sx_valid, x_sx_ref_valid, atol=0.0, rtol=0.0)
 
     if return_transpose:
@@ -233,6 +137,10 @@ def check_group_quantization_nvfp4_versus_reference(
                 valid_scale_shape = get_nvfp4_scale_shape_no_padding(x_splits[i].shape, True)
                 x_sx_t_valid = x_sx_t[i][: valid_scale_shape[0], : valid_scale_shape[1]]
                 x_sx_t_ref_valid = x_sx_t_ref[i][: valid_scale_shape[0], : valid_scale_shape[1]]
+                if optimize_for_gemm:
+                    x_sx_t_ref_valid = swizzle_nvfp4_scale(
+                        split_sections[i], N, x_sx_t_ref_valid, columnwise=True
+                    )
                 torch.testing.assert_close(x_sx_t_valid, x_sx_t_ref_valid, atol=0.0, rtol=0.0)
 
 
@@ -242,6 +150,8 @@ def check_group_quantization_nvfp4_versus_reference(
     [
         # edge case, zero tokens for all
         (0, 512),
+        # edge case, not 128 multiple hidden dimension
+        (1024, 320),
         # full tile cases
         (256, 1024),
         (1024, 256),
@@ -262,13 +172,16 @@ def check_group_quantization_nvfp4_versus_reference(
         "random_uneven_split",
     ],
 )
-@pytest.mark.parametrize(
-    "quantize_mode", ["quantize", "quantize_transpose", "quantize_colwise_only"]
-)
+@pytest.mark.parametrize("quantize_mode", ["rowwise_only", "both_directions", "columnwise_only"])
 @pytest.mark.parametrize(
     "with_random_sign_mask", [True, False], ids=["with_random_sign_mask", "no_random_sign_mask"]
 )
 @pytest.mark.parametrize("with_rht", [True, False], ids=["with_rht", "no_rht"])
+@pytest.mark.parametrize(
+    "optimize_for_gemm",
+    [False, True],
+    ids=["compact_sf", "swizzled_sf"],
+)
 def test_rht_with_quantization_block_tiling_versus_reference(
     x_dtype: torch.dtype,
     M: int,
@@ -277,21 +190,59 @@ def test_rht_with_quantization_block_tiling_versus_reference(
     quantize_mode: str,
     with_random_sign_mask: bool,
     with_rht: bool,
+    optimize_for_gemm: bool,
 ) -> None:
 
-    split_sections = generate_split_sections(M, N, edge_cases)
+    # The "quantize writes swizzled SF" fast-path is gated in the C++ framework
+    # on ``optimize_for_gemm && with_rht`` (see NVFP4Quantizer::create_tensor and
+    # bulk_allocate_nvfp4_tensors in transformer_engine/pytorch/csrc). Without
+    # ``with_rht=True`` the flag is silently dropped, so the swizzled_sf row
+    # would just duplicate the compact_sf row — skip it instead of flooding the
+    # matrix with redundant cases.
+    if optimize_for_gemm and not with_rht:
+        pytest.skip("optimize_for_gemm requires with_rht=True (framework gate)")
+
+    # Swizzled SF is emitted only by the Blackwell RHT cast-fusion kernel; no fusion path on ROCm.
+    if IS_HIP_EXTENSION and optimize_for_gemm:
+        pytest.skip("RHT cast-fusion swizzled SF is not supported on ROCm")
+
+    # The grouped RHT cast-fusion kernel that honors with_gemm_swizzled_scales
+    # (group_row_cast_col_hadamard_transform_cast_fusion.cu) is only dispatched
+    # when:
+    #   - cols are a 128 multiple (RHT cast-fusion eligibility), AND
+    #   - every split section is a 128 multiple (all_aligned_token_dim path in
+    #     split_quantize_nvfp4_impl_with_rht_helper).
+    # For other shapes the C++ side falls back to the unfused row/col split,
+    # which does NOT (yet) emit swizzled SF; we'd hit either an NVTE_CHECK or
+    # silent SF-layout corruption. Restrict the swizzled coverage to the fused
+    # path; the unfused fallback is covered by the optimize_for_gemm=False
+    # baseline already exercised above.
+    if optimize_for_gemm and N % 128 != 0:
+        pytest.skip("RHT cast-fusion requires N % 128 == 0")
+
+    # generate_split_sections hard-codes num_chunks=4 and requires every chunk
+    # to be a least_multiple multiple. When optimize_for_gemm forces
+    # least_multiple from 64 to 128, the test needs M >= 4*128 = 512 (and a
+    # multiple of 512 for the regular/zero_tokens patterns, which the existing
+    # M shapes already satisfy: 0, 1024, 8192, 16384). The small M=256 shape
+    # cannot satisfy this and is exercised by the optimize_for_gemm=False rows.
+    if optimize_for_gemm and 0 < M < 4 * 128:
+        pytest.skip("optimize_for_gemm requires M==0 or M>=512 for 4-chunk 128-aligned split")
+
+    least_multiple = 128 if optimize_for_gemm else 64
+    split_sections = generate_split_sections(M, N, edge_cases, least_multiple=least_multiple)
 
     # currently disable pre-RHT amax
     with_post_rht_amax = with_rht
 
-    if quantize_mode == "quantize":
-        return_identity = True
+    if quantize_mode == "rowwise_only":
+        return_rowwise = True
         return_transpose = False
-    elif quantize_mode == "quantize_transpose":
-        return_identity = True
+    elif quantize_mode == "both_directions":
+        return_rowwise = True
         return_transpose = True
-    elif quantize_mode == "quantize_colwise_only":
-        return_identity = False
+    elif quantize_mode == "columnwise_only":
+        return_rowwise = False
         return_transpose = True
     else:
         raise ValueError(f"Invalid quantize mode: {quantize_mode}")
@@ -300,10 +251,33 @@ def test_rht_with_quantization_block_tiling_versus_reference(
         x_dtype=x_dtype,
         M=M,
         N=N,
-        return_identity=return_identity,
+        return_rowwise=return_rowwise,
         return_transpose=return_transpose,
         split_sections=split_sections,
         with_rht=with_rht,
         with_post_rht_amax=with_post_rht_amax,
         with_random_sign_mask=with_random_sign_mask,
+        optimize_for_gemm=optimize_for_gemm,
+    )
+
+
+@pytest.mark.skipif(not recipe_available, reason=reason_for_no_recipe)
+@pytest.mark.parametrize("quantize_mode", ["rowwise_only", "both_directions", "columnwise_only"])
+def test_rht_split_quantize_matches_per_tensor_reference(quantize_mode: str) -> None:
+    # split_quantize sends RHT-enabled NVFP4 quantizers to the grouped Hadamard
+    # transform kernels, which are implemented for the SM100 family only. On
+    # other architectures it falls back to quantizing each split on its own.
+    # Both routes have to give the same result as per-tensor quantization.
+    split_sections = [128, 128, 128, 128]
+    return_rowwise = quantize_mode in ("rowwise_only", "both_directions")
+    return_transpose = quantize_mode in ("columnwise_only", "both_directions")
+
+    check_group_quantization_nvfp4_versus_reference(
+        x_dtype=torch.bfloat16,
+        M=sum(split_sections),
+        N=256,
+        return_rowwise=return_rowwise,
+        return_transpose=return_transpose,
+        split_sections=split_sections,
+        with_rht=True,
     )

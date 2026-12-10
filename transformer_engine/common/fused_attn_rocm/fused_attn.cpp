@@ -11,6 +11,9 @@
 #include "fused_attn_aotriton.h"
 #include "fused_attn_ck.h"
 #include "../common.h"
+#include "../fused_attn/config_and_params.h"
+#include "../util/cuda_runtime.h" //cuda::sm_arch
+#include "../util/system.h" //getenv
 #include "utils.h"
 
 // map NVTE_QKV_Layout to NVTE_QKV_Layout_Group
@@ -140,13 +143,10 @@ NVTE_QKV_Format nvte_get_kv_format(NVTE_QKV_Layout qkv_layout) {
 //    causal_bottom_right, padding_causal_bottom_right | (-1,  0) or (>=0, 0)
 std::pair<int64_t, int64_t> check_set_window_size(NVTE_Mask_Type attn_mask_type, std::pair<int64_t, int64_t> window_size){
   //mask_type contain causal
-  bool nvte_log_fused_attn_config = false;
-  if (const char* env_p = std::getenv("NVTE_LOG_FUSED_ATTN_CONFIG") ) {
-    if (env_p != nullptr && std::string(env_p) == "1")
-      nvte_log_fused_attn_config = true;
-  }
-  if(attn_mask_type==NVTE_CAUSAL_MASK || attn_mask_type==NVTE_PADDING_CAUSAL_MASK || attn_mask_type==NVTE_CAUSAL_BOTTOM_RIGHT_MASK || attn_mask_type==NVTE_PADDING_CAUSAL_BOTTOM_RIGHT_MASK){
-    if(window_size==std::pair<int64_t, int64_t>(-1, -1) || (window_size.first >=0 && window_size.second!=0)){
+  const bool nvte_log_fused_attn_config =
+      transformer_engine::getenv<bool>("NVTE_LOG_FUSED_ATTN_CONFIG");
+  if(transformer_engine::fused_attn_rocm::is_causal_mask(attn_mask_type)){
+    if(window_size==std::make_pair<int64_t, int64_t>(-1, -1) || (window_size.first >=0 && window_size.second!=0)){
       //TODO: better INFO logging
       if(nvte_log_fused_attn_config){
         std::cout<<"window_size should be (-1, 0) or (>=0, 0) for attn_mask_type="<<attn_mask_type<<std::endl;
@@ -208,6 +208,7 @@ const std::unordered_map<NVTE_QKV_Layout, std::string> mNVTEQKVLayoutStr = {
   {NVTE_QKV_Layout::NVTE_BSHD_SBHD_SBHD, "BSHD_SBHD_SBHD"},
   {NVTE_QKV_Layout::NVTE_THD_BSHD_BSHD, "THD_BSHD_BSHD"},
   {NVTE_QKV_Layout::NVTE_THD_SBHD_SBHD, "THD_SBHD_SBHD"},
+  {NVTE_QKV_Layout::NVTE_BHSD_BHSD_BHSD, "BHSD_BHSD_BHSD"},
 };
 
 // for printing bias_type in log_fused_attn_config
@@ -235,11 +236,8 @@ void log_fused_attn_config(
     size_t head_dim_qk, size_t head_dim_v, int64_t window_size_left, int64_t window_size_right) {
 
   //log the fused attn config at NVTE common level
-  bool nvte_log_fused_attn_config = false;
-  if (const char* env_p = std::getenv("NVTE_LOG_FUSED_ATTN_CONFIG") ) {
-    if (env_p != nullptr && std::string(env_p) == "1")
-      nvte_log_fused_attn_config = true;
-  }
+  const bool nvte_log_fused_attn_config =
+      transformer_engine::getenv<bool>("NVTE_LOG_FUSED_ATTN_CONFIG");
   if(!nvte_log_fused_attn_config){
     return;
   }
@@ -273,49 +271,41 @@ void log_fused_attn_config(
   std::cout<<std::endl;
 }
 
+#pragma GCC diagnostic push
+#pragma GCC diagnostic error "-Wmissing-prototypes"
+#pragma GCC diagnostic error "-Wmissing-declarations"
+
 // select a backend for fused attention
 NVTE_Fused_Attn_Backend nvte_get_fused_attn_backend(
     bool is_training, NVTEDType q_dtype, NVTEDType kv_dtype, NVTE_QKV_Layout qkv_layout,
     NVTE_Bias_Type bias_type, NVTE_Mask_Type attn_mask_type, NVTE_Softmax_Type softmax_type,
     float dropout, size_t num_attn_heads, size_t num_gqa_groups, size_t max_seqlen_q, 
     size_t max_seqlen_kv, size_t head_dim_qk, size_t head_dim_v, int64_t window_size_left, 
-    int64_t window_size_right, bool return_max_logit, bool cuda_graph) {
+    int64_t window_size_right, bool return_max_logit, bool /*cuda_graph*/, bool deterministic) {
   using namespace transformer_engine;
-  
+
   // TODO: Add return_max_logit support
   if (return_max_logit) return NVTE_Fused_Attn_Backend::NVTE_No_Backend;
 
   // by default, fused attn is enabled
-  bool nvte_fused_attn = true;
-  if (const char* env_p = std::getenv("NVTE_FUSED_ATTN") ) {
-    if (env_p != nullptr && std::string(env_p) == "0")
-      nvte_fused_attn = false;
-  }
+  const bool nvte_fused_attn = getenv<bool>("NVTE_FUSED_ATTN", true);
 
-  // by default, both ck and aotriton backends are enabled by nvte_fused_attn
-  bool nvte_fused_attn_ck = nvte_fused_attn;
-  bool nvte_fused_attn_aotriton = nvte_fused_attn;
-
-  if (const char* env_p = std::getenv("NVTE_FUSED_ATTN_CK") ) {
-    if (env_p != nullptr && std::string(env_p) == "0")
-      nvte_fused_attn_ck = false;
-  }
-  if (const char* env_p = std::getenv("NVTE_FUSED_ATTN_AOTRITON") ) {
-    if (env_p != nullptr && std::string(env_p) == "0")
-      nvte_fused_attn_aotriton = false;
-  }
+  // by default, both ck and aotriton backends inherit the master toggle
+  const bool nvte_fused_attn_ck = nvte_fused_attn && getenv<bool>("NVTE_FUSED_ATTN_CK", true);
+  const bool nvte_fused_attn_aotriton =
+      nvte_fused_attn && getenv<bool>("NVTE_FUSED_ATTN_AOTRITON", true);
 
   // fix the incompatible window size from upstream frameworks pytorch/jax
   std::tie(window_size_left, window_size_right) = check_set_window_size(attn_mask_type, std::make_pair(window_size_left, window_size_right));
 
   // first check whether ck can be used, then check aotriton
   if(nvte_fused_attn_ck && fused_attn_rocm::is_ck_backend_supported(
+        is_training,
         q_dtype,
         kv_dtype,
         qkv_layout,
         bias_type,
         attn_mask_type,
-        softmax_type,
         dropout,
         num_attn_heads, num_gqa_groups,
         max_seqlen_q, max_seqlen_kv,
@@ -344,370 +334,6 @@ NVTE_Fused_Attn_Backend nvte_get_fused_attn_backend(
 }
 
 
-// NVTE fused attention FWD with packed QKV
-void nvte_fused_attn_fwd_qkvpacked(const NVTETensor QKV, const NVTETensor Bias, 
-                                   const NVTETensor SoftmaxOffset, NVTETensor S, NVTETensor O, 
-                                   NVTETensorPack *Aux_CTX_Tensors, const NVTETensor cu_seqlens, 
-                                   const NVTETensor cu_seqlens_padded, const NVTETensor rng_state, 
-                                   size_t max_seqlen, bool is_training, bool return_max_logit,
-                                   float attn_scale, float dropout, NVTE_QKV_Layout qkv_layout,
-                                   bool cuda_graph, NVTE_Bias_Type bias_type, 
-                                   NVTE_Mask_Type attn_mask_type, NVTE_Softmax_Type softmax_type,
-                                   int64_t window_size_left, int64_t window_size_right,
-                                   NVTETensor workspace, cudaStream_t stream) {
-  NVTE_API_CALL(nvte_flash_attn_fwd_qkvpacked);
-  using namespace transformer_engine;
-
-  const Tensor *input_cu_seqlens = convertNVTETensorCheck(cu_seqlens);
-  const Tensor *input_cu_seqlens_padded = convertNVTETensorCheck(cu_seqlens_padded);
-  const Tensor *input_rng_state = convertNVTETensorCheck(rng_state);
-  const Tensor *input_QKV = convertNVTETensorCheck(QKV);
-  const Tensor *input_Bias = convertNVTETensorCheck(Bias);
-  Tensor *input_output_S = convertNVTETensorCheck(S);
-  Tensor *output_O = convertNVTETensorCheck(O);
-  Tensor *wkspace = convertNVTETensorCheck(workspace);
-
-  auto ndim = input_QKV->data.shape.size();
-  size_t b = input_cu_seqlens->data.shape[0] - 1;
-  size_t h = 0;
-  NVTE_QKV_Layout_Group layout_group = nvte_get_qkv_layout_group(qkv_layout);
-  if (layout_group == NVTE_QKV_Layout_Group::NVTE_3HD) {
-    h = input_QKV->data.shape[ndim - 2];
-  } else if (layout_group == NVTE_QKV_Layout_Group::NVTE_H3D) {
-    h = input_QKV->data.shape[ndim - 3];
-  } else {
-    NVTE_ERROR("nvte_fused_attn_fwd_qkvpacked only supports H3D and 3HD layouts!");
-  }
-  size_t d = input_QKV->data.shape[ndim - 1];
-
-  const NVTEDType QKV_type = static_cast<NVTEDType>(input_QKV->data.dtype);
-
-  //log the fused attn config at NVTE common level
-  log_fused_attn_config(
-    __FUNCTION__,
-    QKV_type, QKV_type, qkv_layout, bias_type, attn_mask_type, dropout, b, h, h, max_seqlen,
-    max_seqlen, d, d, window_size_left, window_size_right);
-
-  // fix the incompatible window size from upstream frameworks pytorch/jax
-  std::tie(window_size_left, window_size_right) = check_set_window_size(attn_mask_type, std::make_pair(window_size_left, window_size_right));
-
-  NVTE_Fused_Attn_Backend fused_attention_backend = nvte_get_fused_attn_backend(
-      is_training, QKV_type, QKV_type, qkv_layout, bias_type, attn_mask_type, softmax_type, dropout,
-      h, h, max_seqlen, max_seqlen, d, d, window_size_left, window_size_right, return_max_logit,
-      cuda_graph);
-
-  if (fused_attention_backend == NVTE_Fused_Attn_Backend::NVTE_CK) {
-    fused_attn_ck_fwd_qkvpacked(
-      b, h, max_seqlen, d,
-      is_training, attn_scale, dropout, qkv_layout, bias_type, attn_mask_type,
-      window_size_left, window_size_right,
-      input_QKV, input_Bias, 
-      output_O, Aux_CTX_Tensors,
-      input_cu_seqlens, input_cu_seqlens_padded,
-      input_rng_state,
-      wkspace,
-      stream);
-  } else if(fused_attention_backend == NVTE_Fused_Attn_Backend::NVTE_AOTriton){
-    fused_attn_aotriton_fwd_qkvpacked(
-      b, h, max_seqlen, d,
-      is_training, attn_scale, dropout,
-      window_size_left, window_size_right,
-      qkv_layout, bias_type, attn_mask_type,
-      input_QKV, 
-      output_O, Aux_CTX_Tensors,
-      input_cu_seqlens,
-      input_rng_state,
-      wkspace,
-      stream);
-  }else{
-    NVTE_ERROR("Invalid combination of data type and sequence length for rocm fused attention. \n");
-  }
-}
-
-// NVTE fused attention BWD with packed QKV
-void nvte_fused_attn_bwd_qkvpacked(
-    const NVTETensor QKV, const NVTETensor O, const NVTETensor dO, const NVTETensor S,
-    NVTETensor dP, const NVTETensorPack *Aux_CTX_Tensors, NVTETensor dQKV, NVTETensor dBias,
-    NVTETensor dSoftmaxOffset, const NVTETensor cu_seqlens, const NVTETensor cu_seqlens_padded,
-    size_t max_seqlen, float attn_scale, float dropout, NVTE_QKV_Layout qkv_layout,
-    NVTE_Bias_Type bias_type, NVTE_Mask_Type attn_mask_type, NVTE_Softmax_Type softmax_type,
-    int64_t window_size_left, int64_t window_size_right, bool deterministic, bool cuda_graph,
-    NVTETensor workspace, cudaStream_t stream) {
-  NVTE_API_CALL(nvte_flash_attn_bwd_qkvpacked);
-  using namespace transformer_engine;
-
-  const Tensor *input_cu_seqlens = convertNVTETensorCheck(cu_seqlens);
-  const Tensor *input_cu_seqlens_padded = convertNVTETensorCheck(cu_seqlens_padded);
-  const Tensor *input_QKV = convertNVTETensorCheck(QKV);
-  const Tensor *input_O = convertNVTETensorCheck(O);
-  const Tensor *input_dO = convertNVTETensorCheck(dO);
-  Tensor *output_dQKV = convertNVTETensorCheck(dQKV);
-  Tensor *output_dBias = convertNVTETensorCheck(dBias);
-  Tensor *wkspace = convertNVTETensorCheck(workspace);
-
-  // auxiliary tensors
-  const Tensor *output_S = convertNVTETensorCheck(Aux_CTX_Tensors->tensors[0]); //softmax lse
-  //extract the saved rng state from aux_ctx_tensor
-  const Tensor *input_rng_state = convertNVTETensorCheck(Aux_CTX_Tensors->tensors[1]);
-  Tensor *input_Bias = nullptr;
-
-  auto ndim = input_QKV->data.shape.size();
-  size_t b = input_cu_seqlens->data.shape[0] - 1;
-  size_t h = 0;
-  NVTE_QKV_Layout_Group layout_group = nvte_get_qkv_layout_group(qkv_layout);
-  if (layout_group == NVTE_QKV_Layout_Group::NVTE_3HD) {
-    h = input_QKV->data.shape[ndim - 2];
-  } else if (layout_group == NVTE_QKV_Layout_Group::NVTE_H3D) {
-    h = input_QKV->data.shape[ndim - 3];
-  } else {
-    NVTE_ERROR("nvte_fused_attn_fwd_qkvpacked only supports H3D and 3HD layouts!");
-  }
-  size_t d = input_QKV->data.shape[ndim - 1];
-
-  const NVTEDType QKV_type = static_cast<NVTEDType>(input_QKV->data.dtype);
-
-  //log the fused attn config at NVTE common level
-  log_fused_attn_config(
-    __FUNCTION__,
-    QKV_type, QKV_type, qkv_layout, bias_type, attn_mask_type, dropout, b, h, h, max_seqlen,
-    max_seqlen, d, d, window_size_left, window_size_right);
-
-  // fix the incompatible window size from upstream frameworks pytorch/jax
-  std::tie(window_size_left, window_size_right) = check_set_window_size(attn_mask_type, std::make_pair(window_size_left, window_size_right));
-
-  NVTE_Fused_Attn_Backend fused_attention_backend = nvte_get_fused_attn_backend(
-      true, QKV_type, QKV_type, qkv_layout, bias_type, attn_mask_type, softmax_type, dropout, h, h,
-      max_seqlen, max_seqlen, d, d, window_size_left, window_size_right, false, cuda_graph);
-
-  if (fused_attention_backend == NVTE_Fused_Attn_Backend::NVTE_CK) {
-    if((bias_type != NVTE_NO_BIAS) && (bias_type != NVTE_ALIBI)){
-      input_Bias = convertNVTETensorCheck(Aux_CTX_Tensors->tensors[2]);
-    }
-    fused_attn_ck_bwd_qkvpacked(
-      b, h, max_seqlen, d,
-      attn_scale, dropout, 
-      qkv_layout, bias_type, attn_mask_type,
-      window_size_left, window_size_right,
-      false, // TODO: enable deterministic after CK team show us how
-      input_QKV, input_O, input_dO, input_Bias, output_S,
-      output_dQKV, output_dBias,
-      input_cu_seqlens, input_cu_seqlens_padded,
-      input_rng_state,
-      wkspace,
-      stream);
-  } else if(fused_attention_backend == NVTE_Fused_Attn_Backend::NVTE_AOTriton){
-    //currently aotriton is deterministic
-    fused_attn_aotriton_bwd_qkvpacked(
-      b, h, max_seqlen, d,
-      attn_scale, dropout, 
-      window_size_left, window_size_right,
-      qkv_layout, bias_type, attn_mask_type,
-      input_QKV, input_O, input_dO, output_S,
-      output_dQKV,
-      input_cu_seqlens,
-      input_rng_state,
-      wkspace,
-      stream);
-  }else{
-    NVTE_ERROR("Invalid combination of data type and sequence length for rocm fused attention. \n");
-  }
-}
-
-// NVTE fused attention FWD with packed KV
-void nvte_fused_attn_fwd_kvpacked(
-    const NVTETensor Q, const NVTETensor KV, const NVTETensor Bias, const NVTETensor SoftmaxOffset,
-    NVTETensor S, NVTETensor O, NVTETensorPack *Aux_CTX_Tensors, const NVTETensor cu_seqlens_q,
-    const NVTETensor cu_seqlens_kv, const NVTETensor cu_seqlens_q_padded,
-    const NVTETensor cu_seqlens_kv_padded, const NVTETensor page_table_k,
-    const NVTETensor page_table_v, const NVTETensor rng_state, size_t max_seqlen_q,
-    size_t max_seqlen_kv, bool is_training, bool return_max_logit, bool cuda_graph,
-    float attn_scale, float dropout, NVTE_QKV_Layout qkv_layout, NVTE_Bias_Type bias_type,
-    NVTE_Mask_Type attn_mask_type, NVTE_Softmax_Type softmax_type, int64_t window_size_left,
-    int64_t window_size_right, NVTETensor workspace, cudaStream_t stream) {
- 
-  NVTE_API_CALL(nvte_flash_attn_fwd_kvpacked);
-  using namespace transformer_engine;
-  const Tensor *input_cu_seqlens_q = convertNVTETensorCheck(cu_seqlens_q);
-  const Tensor *input_cu_seqlens_kv = convertNVTETensorCheck(cu_seqlens_kv);
-  const Tensor *input_cu_seqlens_q_padded = convertNVTETensorCheck(cu_seqlens_q_padded);
-  const Tensor *input_cu_seqlens_kv_padded = convertNVTETensorCheck(cu_seqlens_kv_padded);
-  const Tensor *input_page_table_k = convertNVTETensorCheck(page_table_k);
-  const Tensor *input_page_table_v = convertNVTETensorCheck(page_table_v);
-  const Tensor *input_rng_state = convertNVTETensorCheck(rng_state);
-  const Tensor *input_Q = convertNVTETensorCheck(Q);
-  const Tensor *input_KV = convertNVTETensorCheck(KV);
-  const Tensor *input_Bias = convertNVTETensorCheck(Bias);
-  Tensor *output_O = convertNVTETensorCheck(O);
-  Tensor *wkspace = convertNVTETensorCheck(workspace);
-  
-  size_t b = input_cu_seqlens_q->data.shape[0] - 1;
-  auto ndim = input_Q->data.shape.size();
-  size_t h_q = input_Q->data.shape[ndim - 2];
-  size_t d = input_Q->data.shape[ndim - 1];
-  auto ndim_kv = input_KV->data.shape.size();
-  size_t h_kv = 0;
-  NVTE_QKV_Layout_Group layout_group = nvte_get_qkv_layout_group(qkv_layout);
-  if (layout_group == NVTE_QKV_Layout_Group::NVTE_HD_2HD) {
-    h_kv = input_KV->data.shape[ndim_kv - 2];
-  } else if (layout_group == NVTE_QKV_Layout_Group::NVTE_HD_H2D) {
-    h_kv = input_KV->data.shape[ndim_kv - 3];
-  } else {
-    NVTE_ERROR("nvte_fused_attn_fwd_kvpacked only supports HD_H2D and HD_2HD layouts!");
-  }
-  
-  const NVTEDType Q_type = static_cast<NVTEDType>(input_Q->data.dtype);
-  const NVTEDType KV_type = static_cast<NVTEDType>(input_KV->data.dtype);
-
-  //log the fused attn config at NVTE common level
-  log_fused_attn_config(
-    __FUNCTION__,
-    Q_type, KV_type, qkv_layout, bias_type, attn_mask_type, dropout, b, h_q, h_kv, max_seqlen_q,
-    max_seqlen_kv, d, d, window_size_left, window_size_right);
-
-  // fix the incompatible window size from upstream frameworks pytorch/jax
-  std::tie(window_size_left, window_size_right) = check_set_window_size(attn_mask_type, std::make_pair(window_size_left, window_size_right));
-
-  NVTE_Fused_Attn_Backend fused_attention_backend = nvte_get_fused_attn_backend(
-      is_training, Q_type, KV_type, qkv_layout, bias_type, attn_mask_type, softmax_type, dropout,
-      h_q, h_kv, max_seqlen_q, max_seqlen_kv, d, d, window_size_left, window_size_right,
-      return_max_logit, cuda_graph);
-
-  if (fused_attention_backend == NVTE_Fused_Attn_Backend::NVTE_CK) {
-    fused_attn_ck_fwd_kvpacked(
-      b, h_q, h_kv, max_seqlen_q, max_seqlen_kv, d,
-      is_training, attn_scale, dropout, 
-      qkv_layout, bias_type, attn_mask_type,
-      window_size_left, window_size_right,
-      input_Q, input_KV, input_Bias, 
-      output_O, Aux_CTX_Tensors,
-      input_cu_seqlens_q,
-      input_cu_seqlens_kv,
-      input_cu_seqlens_q_padded,
-      input_cu_seqlens_kv_padded,
-      input_rng_state,
-      wkspace,
-      stream);
-  } else if(fused_attention_backend == NVTE_Fused_Attn_Backend::NVTE_AOTriton){
-    fused_attn_aotriton_fwd_kvpacked(
-      b, h_q, h_kv, max_seqlen_q, max_seqlen_kv, d,
-      is_training, attn_scale, dropout, 
-      window_size_left, window_size_right,
-      qkv_layout, bias_type, attn_mask_type,
-      input_Q, input_KV, 
-      output_O, Aux_CTX_Tensors,
-      input_cu_seqlens_q,
-      input_cu_seqlens_kv,
-      input_rng_state,
-      wkspace,
-      stream);
-  }else{
-    NVTE_ERROR("Invalid combination of data type and sequence length for rocm fused attention. \n");
-  }
-}
-
-// NVTE fused attention BWD with packed KV
-void nvte_fused_attn_bwd_kvpacked(
-    const NVTETensor Q, const NVTETensor KV, const NVTETensor O, const NVTETensor dO,
-    const NVTETensor S, NVTETensor dP, const NVTETensorPack *Aux_CTX_Tensors, NVTETensor dQ,
-    NVTETensor dKV, NVTETensor dBias, NVTETensor dSoftmaxOffset, const NVTETensor cu_seqlens_q,
-    const NVTETensor cu_seqlens_kv, const NVTETensor cu_seqlens_q_padded,
-    const NVTETensor cu_seqlens_kv_padded, size_t max_seqlen_q, size_t max_seqlen_kv,
-    float attn_scale, float dropout, NVTE_QKV_Layout qkv_layout, NVTE_Bias_Type bias_type,
-    NVTE_Mask_Type attn_mask_type, NVTE_Softmax_Type softmax_type, int64_t window_size_left,
-    int64_t window_size_right, bool deterministic, bool cuda_graph, NVTETensor workspace,
-    cudaStream_t stream) {
-  NVTE_API_CALL(nvte_flash_attn_bwd_kvpacked);
-  using namespace transformer_engine;
-  const Tensor *input_cu_seqlens_q = convertNVTETensorCheck(cu_seqlens_q);
-  const Tensor *input_cu_seqlens_kv = convertNVTETensorCheck(cu_seqlens_kv);
-  const Tensor *input_cu_seqlens_q_padded = convertNVTETensorCheck(cu_seqlens_q_padded);
-  const Tensor *input_cu_seqlens_kv_padded = convertNVTETensorCheck(cu_seqlens_kv_padded);
-  const Tensor *input_Q = convertNVTETensorCheck(Q);
-  const Tensor *input_KV = convertNVTETensorCheck(KV);
-  const Tensor *input_O = convertNVTETensorCheck(O);
-  const Tensor *input_dO = convertNVTETensorCheck(dO);
-  Tensor *output_dQ = convertNVTETensorCheck(dQ);
-  Tensor *output_dKV = convertNVTETensorCheck(dKV);
-  Tensor *wkspace = convertNVTETensorCheck(workspace);
-  Tensor *output_dBias = convertNVTETensorCheck(dBias);
-
-  // auxiliary tensors (to be propagated to the backward pass later)
-  const Tensor *output_S = convertNVTETensorCheck(Aux_CTX_Tensors->tensors[0]); //softmax lse
-  const Tensor *input_rng_state = convertNVTETensorCheck(Aux_CTX_Tensors->tensors[1]);
-  Tensor *input_Bias = nullptr;
-
-  size_t b = input_cu_seqlens_q->data.shape[0] - 1;
-  auto ndim = input_Q->data.shape.size();
-  size_t h_q = input_Q->data.shape[ndim - 2];
-  size_t d = input_Q->data.shape[ndim - 1];
-  auto ndim_kv = input_KV->data.shape.size();
-  size_t h_kv = 0;
-  NVTE_QKV_Layout_Group layout_group = nvte_get_qkv_layout_group(qkv_layout);
-  if (layout_group == NVTE_QKV_Layout_Group::NVTE_HD_2HD) {
-    h_kv = input_KV->data.shape[ndim_kv - 2];
-  } else if (layout_group == NVTE_QKV_Layout_Group::NVTE_HD_H2D) {
-    h_kv = input_KV->data.shape[ndim_kv - 3];
-  } else {
-    NVTE_ERROR("nvte_fused_attn_bwd_kvpacked only supports HD_H2D and HD_2HD layouts!");
-  }
-
-  const NVTEDType Q_type = static_cast<NVTEDType>(input_Q->data.dtype);
-  const NVTEDType KV_type = static_cast<NVTEDType>(input_KV->data.dtype);
-
-  //log the fused attn config at NVTE common level
-  log_fused_attn_config(
-    __FUNCTION__,
-    Q_type, KV_type, qkv_layout, bias_type, attn_mask_type, dropout, b, h_q, h_kv, max_seqlen_q,
-    max_seqlen_kv, d, d, window_size_left, window_size_right);
-
-  // fix the incompatible window size from upstream frameworks pytorch/jax
-  std::tie(window_size_left, window_size_right) = check_set_window_size(attn_mask_type, std::make_pair(window_size_left, window_size_right));
-
-  NVTE_Fused_Attn_Backend fused_attention_backend =
-      nvte_get_fused_attn_backend(true, Q_type, KV_type, qkv_layout, bias_type, attn_mask_type,
-                                  softmax_type, dropout, h_q, h_kv, max_seqlen_q, max_seqlen_kv, d,
-                                  d, window_size_left, window_size_right, false, cuda_graph);
-
-  if (fused_attention_backend == NVTE_Fused_Attn_Backend::NVTE_CK) {
-    if ((bias_type != NVTE_NO_BIAS) && (bias_type != NVTE_ALIBI)) {
-      input_Bias = convertNVTETensorCheck(Aux_CTX_Tensors->tensors[2]);
-    }
-    fused_attn_ck_bwd_kvpacked(
-      b, h_q, h_kv, max_seqlen_q, max_seqlen_kv, d,
-      attn_scale, dropout, 
-      qkv_layout, bias_type, attn_mask_type,
-      window_size_left, window_size_right,
-      false, // TODO: enable deterministic after CK team show us how
-      input_Q, input_KV, input_O, input_dO, input_Bias, 
-      output_S,
-      output_dQ, output_dKV, output_dBias,
-      input_cu_seqlens_q,
-      input_cu_seqlens_kv,
-      input_cu_seqlens_q_padded,
-      input_cu_seqlens_kv_padded,
-      input_rng_state,
-      wkspace,
-      stream);
-  } else if(fused_attention_backend == NVTE_Fused_Attn_Backend::NVTE_AOTriton){
-    // currently aotriton is deterministic
-    fused_attn_aotriton_bwd_kvpacked(
-      b, h_q, h_kv, max_seqlen_q, max_seqlen_kv, d,
-      attn_scale, dropout, 
-      window_size_left, window_size_right,
-      qkv_layout, bias_type, attn_mask_type,
-      input_Q, input_KV, input_O, input_dO, 
-      output_S,
-      output_dQ, output_dKV,
-      input_cu_seqlens_q,
-      input_cu_seqlens_kv,
-      input_rng_state,
-      wkspace,
-      stream);
-  }else{
-    NVTE_ERROR("Invalid combination of data type and sequence length for rocm fused attention. \n");
-  }
-}
-
 // NVTE fused attention FWD with separate Q, K and V
 void nvte_fused_attn_fwd(const NVTETensor Q, const NVTETensor K, const NVTETensor V,
                          const NVTETensor Bias, const NVTETensor SoftmaxOffset, NVTETensor S,
@@ -717,13 +343,18 @@ void nvte_fused_attn_fwd(const NVTETensor Q, const NVTETensor K, const NVTETenso
                          const NVTETensor cu_seqlens_kv_padded, const NVTETensor page_table_k,
                          const NVTETensor page_table_v, const NVTETensor rng_state,
                          size_t max_seqlen_q, size_t max_seqlen_kv, bool is_training,
-                         bool return_max_logit, bool cuda_graph, float attn_scale, float dropout,
-                         NVTE_QKV_Layout qkv_layout, NVTE_Bias_Type bias_type,
+                         bool return_max_logit, bool /*cuda_graph*/, float attn_scale, float dropout,
+                         NVTE_QKV_Layout qkv_layout, NVTE_QKV_Format o_format,
+                         NVTE_QKV_Format qkv_scale_inv_format, NVTE_Bias_Type bias_type,
                          NVTE_Mask_Type attn_mask_type, NVTE_Softmax_Type softmax_type,
-                         int64_t window_size_left, int64_t window_size_right, NVTETensor workspace,
-                         cudaStream_t stream) {
+                         int64_t window_size_left, int64_t window_size_right,
+                         bool bottom_right_diagonal, NVTETensor workspace, cudaStream_t stream) {
   NVTE_API_CALL(nvte_flash_attn_fwd);
   using namespace transformer_engine;
+  // ROCm output is always in the Q format; FP8 scale-inv formats are unused.
+  NVTE_CHECK(o_format == nvte_get_q_format(qkv_layout),
+             "ROCm fused attention: unsupported o_format.");
+  (void)qkv_scale_inv_format;
   const Tensor *input_cu_seqlens_q = convertNVTETensorCheck(cu_seqlens_q);
   const Tensor *input_cu_seqlens_kv = convertNVTETensorCheck(cu_seqlens_kv);
   const Tensor *input_cu_seqlens_q_padded = convertNVTETensorCheck(cu_seqlens_q_padded);
@@ -735,6 +366,7 @@ void nvte_fused_attn_fwd(const NVTETensor Q, const NVTETensor K, const NVTETenso
   const Tensor *input_K = convertNVTETensorCheck(K);
   const Tensor *input_V = convertNVTETensorCheck(V);
   const Tensor *input_Bias = convertNVTETensorCheck(Bias);
+  const Tensor *input_SoftmaxOffset = convertNVTETensorCheck(SoftmaxOffset);
   Tensor *output_O = convertNVTETensorCheck(O);
   Tensor *wkspace = convertNVTETensorCheck(workspace);
 
@@ -760,15 +392,15 @@ void nvte_fused_attn_fwd(const NVTETensor Q, const NVTETensor K, const NVTETenso
   NVTE_Fused_Attn_Backend fused_attention_backend = nvte_get_fused_attn_backend(
       is_training, Q_type, KV_type, qkv_layout, bias_type, attn_mask_type, softmax_type, dropout,
       h_q, h_kv, max_seqlen_q, max_seqlen_kv, d_qk, d_v, window_size_left, window_size_right,
-      return_max_logit, cuda_graph);
+      return_max_logit, false /*Ignored*/, false);
 
   if (fused_attention_backend == NVTE_Fused_Attn_Backend::NVTE_CK) {
     fused_attn_ck_fwd(
       b, h_q, h_kv, max_seqlen_q, max_seqlen_kv, d_qk, d_v,
       is_training, attn_scale, dropout, 
-      qkv_layout, bias_type, attn_mask_type,
-      window_size_left, window_size_right,
-      input_Q, input_K, input_V, input_Bias, 
+      qkv_layout, bias_type, attn_mask_type, softmax_type,
+      window_size_left, window_size_right, bottom_right_diagonal,
+      input_Q, input_K, input_V, input_Bias, input_SoftmaxOffset,
       output_O, Aux_CTX_Tensors,
       input_cu_seqlens_q,
       input_cu_seqlens_kv,
@@ -804,12 +436,22 @@ void nvte_fused_attn_bwd(const NVTETensor Q, const NVTETensor K, const NVTETenso
                          const NVTETensor cu_seqlens_q_padded,
                          const NVTETensor cu_seqlens_kv_padded, size_t max_seqlen_q,
                          size_t max_seqlen_kv, float attn_scale, float dropout,
-                         NVTE_QKV_Layout qkv_layout, NVTE_Bias_Type bias_type,
+                         NVTE_QKV_Layout qkv_layout, NVTE_QKV_Format o_format,
+                         NVTE_QKV_Format do_format, NVTE_QKV_Layout dqkv_layout,
+                         NVTE_QKV_Format qkv_scale_inv_format, NVTE_QKV_Format do_scale_inv_format,
+                         NVTE_Bias_Type bias_type,
                          NVTE_Mask_Type attn_mask_type, NVTE_Softmax_Type softmax_type,
-                         int64_t window_size_left, int64_t window_size_right, bool deterministic,
-                         bool cuda_graph, NVTETensor workspace, cudaStream_t stream) {
+                         int64_t window_size_left, int64_t window_size_right,
+                         bool bottom_right_diagonal, bool deterministic, bool /*cuda_graph*/,
+                         NVTETensor workspace, cudaStream_t stream) {
   NVTE_API_CALL(nvte_flash_attn_bwd);
   using namespace transformer_engine;
+  // ROCm output/grads follow the Q format / qkv_layout; FP8 scale-inv formats are unused.
+  NVTE_CHECK(o_format == nvte_get_q_format(qkv_layout) &&
+                 do_format == nvte_get_q_format(qkv_layout) && dqkv_layout == qkv_layout,
+             "ROCm fused attention: unsupported output/grad format.");
+  (void)qkv_scale_inv_format;
+  (void)do_scale_inv_format;
   const Tensor *input_cu_seqlens_q = convertNVTETensorCheck(cu_seqlens_q);
   const Tensor *input_cu_seqlens_kv = convertNVTETensorCheck(cu_seqlens_kv);
   const Tensor *input_cu_seqlens_q_padded = convertNVTETensorCheck(cu_seqlens_q_padded);
@@ -829,6 +471,8 @@ void nvte_fused_attn_bwd(const NVTETensor Q, const NVTETensor K, const NVTETenso
   const Tensor *output_S = convertNVTETensorCheck(Aux_CTX_Tensors->tensors[0]); //softmax lse
   const Tensor *input_rng_state = convertNVTETensorCheck(Aux_CTX_Tensors->tensors[1]);
   Tensor *input_Bias = nullptr;
+  Tensor *input_SoftmaxOffset = nullptr;
+  Tensor *output_dSoftmaxOffset = convertNVTETensorCheck(dSoftmaxOffset);
 
   auto ndim = input_Q->data.shape.size();
   size_t b = input_cu_seqlens_q->data.shape[0] - 1;
@@ -851,22 +495,30 @@ void nvte_fused_attn_bwd(const NVTETensor Q, const NVTETensor K, const NVTETenso
 
   NVTE_Fused_Attn_Backend fused_attention_backend = nvte_get_fused_attn_backend(
       true, Q_type, KV_type, qkv_layout, bias_type, attn_mask_type, softmax_type, dropout, h_q,
-      h_kv, max_seqlen_q, max_seqlen_kv, d_qk, d_v, window_size_left, window_size_right, false,
-      cuda_graph);
+      h_kv, max_seqlen_q, max_seqlen_kv, d_qk, d_v, window_size_left, window_size_right, false /*Ignored*/,
+      false, deterministic);
 
   if (fused_attention_backend == NVTE_Fused_Attn_Backend::NVTE_CK) {
+    size_t ctx_next_id = 2;
     if ((bias_type != NVTE_NO_BIAS) && (bias_type != NVTE_ALIBI)) {
-      input_Bias = convertNVTETensorCheck(Aux_CTX_Tensors->tensors[2]);
+      input_Bias = convertNVTETensorCheck(Aux_CTX_Tensors->tensors[ctx_next_id++]);
+    }
+    if (softmax_type != NVTE_VANILLA_SOFTMAX) {
+      input_SoftmaxOffset =
+          convertNVTETensorCheck(Aux_CTX_Tensors->tensors[ctx_next_id++]);
     }
     fused_attn_ck_bwd(
       b, h_q, h_kv, max_seqlen_q, max_seqlen_kv, d_qk, d_v,
       attn_scale, dropout, 
       qkv_layout, bias_type, attn_mask_type,
-      window_size_left, window_size_right,
-      false, // TODO: enable deterministic after CK team show us how
+      softmax_type,
+      window_size_left, window_size_right, bottom_right_diagonal,
+      deterministic,
       input_Q, input_K, input_V, input_O, input_dO, input_Bias, 
+      input_SoftmaxOffset,
       output_S,
       output_dQ, output_dK, output_dV, output_dBias,
+      output_dSoftmaxOffset,
       input_cu_seqlens_q,
       input_cu_seqlens_kv,
       input_cu_seqlens_q_padded,
@@ -894,6 +546,50 @@ void nvte_fused_attn_bwd(const NVTETensor Q, const NVTETensor K, const NVTETenso
   }
 }
 
+// Parameter-object entry points: unpack and dispatch to the ROCm implementations above
+NVTE_Fused_Attn_Backend nvte_get_fused_attn_backend_v2(NVTEFusedAttnConfig config,
+                                                       const char **message) {
+  NVTE_API_CALL(nvte_get_fused_attn_backend_v2);
+  const auto &cfg = *transformer_engine::fused_attn::get_fused_attn_config(config);
+  const NVTE_Fused_Attn_Backend backend = nvte_get_fused_attn_backend(
+      cfg.is_training, cfg.qkv_dtype, cfg.qkv_dtype, cfg.qkv_layout, cfg.bias_type,
+      cfg.attn_mask_type, cfg.softmax_type, cfg.dropout, cfg.num_attn_heads, cfg.num_gqa_groups,
+      cfg.max_seqlen_q, cfg.max_seqlen_kv, cfg.head_dim_qk, cfg.head_dim_v, cfg.window_size_left,
+      cfg.window_size_right, cfg.return_max_logit, cfg.cuda_graph, cfg.deterministic);
+  if (message != nullptr) {
+    *message = (backend == NVTE_Fused_Attn_Backend::NVTE_No_Backend)
+                   ? "No ROCm fused attention backend (CK, AOTriton) supports this configuration."
+                   : "";
+  }
+  return backend;
+}
+
+void nvte_fused_attn_fwd_v2(NVTEFusedAttnFwdParams params) {
+  NVTE_API_CALL(nvte_fused_attn_fwd_v2);
+  const auto &p = *transformer_engine::fused_attn::get_fused_attn_fwd_params(params);
+  nvte_fused_attn_fwd(p.Q, p.K, p.V, p.Bias, p.SoftmaxOffset, p.S, p.O, p.Aux_CTX_Tensors,
+                      p.cu_seqlens_q, p.cu_seqlens_kv, p.cu_seqlens_q_padded,
+                      p.cu_seqlens_kv_padded, p.page_table_k, p.page_table_v, p.rng_state,
+                      p.max_seqlen_q, p.max_seqlen_kv, p.is_training, p.return_max_logit,
+                      p.cuda_graph, p.attn_scale, p.dropout, p.qkv_layout, p.o_format,
+                      p.qkv_scale_inv_format, p.bias_type, p.attn_mask_type, p.softmax_type,
+                      p.window_size_left, p.window_size_right, p.bottom_right_diagonal,
+                      p.workspace, p.stream);
+}
+
+void nvte_fused_attn_bwd_v2(NVTEFusedAttnBwdParams params) {
+  NVTE_API_CALL(nvte_fused_attn_bwd_v2);
+  const auto &p = *transformer_engine::fused_attn::get_fused_attn_bwd_params(params);
+  nvte_fused_attn_bwd(p.Q, p.K, p.V, p.O, p.dO, p.S, p.dP, p.Aux_CTX_Tensors, p.dQ, p.dK, p.dV,
+                      p.dBias, p.dSoftmaxOffset, p.cu_seqlens_q, p.cu_seqlens_kv,
+                      p.cu_seqlens_q_padded, p.cu_seqlens_kv_padded, p.max_seqlen_q,
+                      p.max_seqlen_kv, p.attn_scale, p.dropout, p.qkv_layout, p.o_format,
+                      p.do_format, p.dqkv_layout, p.qkv_scale_inv_format, p.do_scale_inv_format,
+                      p.bias_type, p.attn_mask_type, p.softmax_type, p.window_size_left,
+                      p.window_size_right, p.bottom_right_diagonal, p.deterministic,
+                      p.cuda_graph, p.workspace, p.stream);
+}
+
 uint32_t nvte_get_runtime_num_segments(NVTETensor cu_seqlen, NVTETensor workspace, size_t max_batch_size,
                                        cudaStream_t stream) {
   NVTE_API_CALL(nvte_get_runtime_num_segments);
@@ -907,3 +603,5 @@ void nvte_populate_rng_state_async(NVTETensor rng_state_dst, const NVTETensor se
   using namespace transformer_engine::fused_attn_rocm;
   PopulateRngStateAsync(rng_state_dst, seed, q_max_seqlen, kv_max_seqlen, backend, stream);
 }
+
+#pragma GCC diagnostic pop

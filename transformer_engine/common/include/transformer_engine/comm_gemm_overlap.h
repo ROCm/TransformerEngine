@@ -11,6 +11,8 @@
 
 #include <cuda.h>
 #include <cuda_fp8.h>
+#include <nccl.h>
+#include <transformer_engine/comm_gemm.h>
 #include <transformer_engine/transformer_engine.h>
 
 #include <functional>
@@ -23,6 +25,12 @@
 #define NVTE_COMM_OVERLAP_MAX_STREAMS 3
 #endif
 
+
+/* \brief Check if TE is built with cuBLASMp.
+ *
+ * \return True if TE is built with cuBLASMp.
+ */
+bool nvte_built_with_cublasmp();
 
 namespace transformer_engine {
 
@@ -66,6 +74,10 @@ class CommOverlapCore {
   bool _atomic_gemm{false};
   bool _is_p2p{false};
 
+  bool _with_cublasmp{false};
+  NVTECommGemmCtx *_cublasmp_ctx{nullptr};
+  NVTECommGemmAlgoType _algo_type = kNVTECommGemmAlgoDefault;
+
   TensorWrapper _ubuf;
   TensorWrapper _counter;
   float *_ubuf_scale_inv;
@@ -82,10 +94,15 @@ class CommOverlapCore {
  public:
   CommOverlapCore() {}  // dummy constructor for exposing type to Python
 
+  // Constructor for Userbuffers backend
   CommOverlapCore(int myrank, int numranks, int mylocal, int numlocal, int mynode, int numnodes,
                   int tp_size, ExtAllgatherOp allgather_handle, ExtBarrierOp barrier_handle,
                   int num_splits, int num_max_streams, int comm_cga_size, int gemm_priority,
                   int comm_priority, int num_comm_sm, bool set_sm_margin, bool use_ce,
+                  bool atomic_gemm);
+
+  // Constructor for cuBLASMp backend
+  CommOverlapCore(ncclComm_t nccl_comm_ptr, int tp_rank, int tp_size, int num_comm_sm, bool is_p2p,
                   bool atomic_gemm);
 
   virtual ~CommOverlapCore();
@@ -117,9 +134,9 @@ class CommOverlapCore {
 
   bool is_fp8_ubuf() { return _ubuf.element_size() == 1; }
 
-  virtual bool is_aggregate() {
-    NVTE_ERROR("Operation is not implemented.");
-  }
+  virtual bool is_fused() { return false; }
+
+  bool with_cublasmp() { return _with_cublasmp; }
 
   virtual void bulk_overlap(const TensorWrapper &A, bool transa, const TensorWrapper &B,
                             bool transb, TensorWrapper &D, TensorWrapper &bias,
@@ -181,6 +198,38 @@ class CommOverlapCore {
                                 cudaStream_t stream_main) {
     NVTE_ERROR("Operation is not implemented.");
   }
+
+  virtual void fused_overlap_ag(const TensorWrapper &A, bool transa, const TensorWrapper &B,
+                                bool transb, TensorWrapper &D, TensorWrapper &bias,
+                                TensorWrapper &pre_gelu_out, TensorWrapper &workspace, bool grad,
+                                bool accumulate, bool use_split_accumulator, TensorWrapper &B_copy,
+                                cudaStream_t stream_main) {
+    NVTE_ERROR("Operation is not implemented.");
+  }
+
+  virtual void fused_overlap_bulk_ag(const TensorWrapper &A, bool transa, const TensorWrapper &B,
+                                     bool transb, TensorWrapper &D, TensorWrapper &bias,
+                                     TensorWrapper &pre_gelu_out, TensorWrapper &workspace, bool grad,
+                                     bool accumulate, bool use_split_accumulator,
+                                     cudaStream_t stream_main) {
+    NVTE_ERROR("Operation is not implemented.");
+  }
+
+  virtual void fused_overlap_bulk_rs(const TensorWrapper &A, bool transa, const TensorWrapper &B,
+                                     bool transb, TensorWrapper &D, TensorWrapper &bias,
+                                     TensorWrapper &pre_gelu_out, TensorWrapper &workspace,
+                                     bool grad, bool accumulate, bool use_split_accumulator,
+                                     TensorWrapper &rs_output, cudaStream_t stream_main) {
+    NVTE_ERROR("Operation is not implemented.");
+  }
+
+  virtual void fused_overlap_rs(const TensorWrapper &A, bool transa, const TensorWrapper &B,
+                                bool transb, TensorWrapper &D, TensorWrapper &bias,
+                                TensorWrapper &pre_gelu_out, TensorWrapper &workspace, bool grad,
+                                bool accumulate, bool use_split_accumulator,
+                                TensorWrapper &rs_output, cudaStream_t stream_main) {
+    NVTE_ERROR("Operation is not implemented.");
+  }
 };  // CommOverlapCore
 
 class CommOverlapBase : public CommOverlapCore {
@@ -197,6 +246,7 @@ class CommOverlapBase : public CommOverlapCore {
  public:
   CommOverlapBase() {}  // dummy constructor for exposing type to Python
 
+  // Constructor for Userbuffers backend
   CommOverlapBase(const std::vector<size_t> &buffer_shape, DType buffer_dtype, int myrank,
                   int numranks, int mylocal, int numlocal, int mynode, int numnodes, int tp_size,
                   ExtAllgatherOp allgather_handle, ExtBarrierOp barrier_handle, int num_splits = 3,
@@ -204,6 +254,11 @@ class CommOverlapBase : public CommOverlapCore {
                   int gemm_priority = 0, int comm_priority = 0, int num_comm_sm = 16,
                   bool set_sm_margin = true, bool atomic_gemm = false,
                   bool rs_overlap_first_gemm = false);
+
+  // Constructor for cuBLASMp backend
+  CommOverlapBase(ncclComm_t nccl_comm_ptr, int tp_rank, int tp_size, int num_comm_sm = 16,
+                  bool atomic_gemm = false)
+      : CommOverlapCore(nccl_comm_ptr, tp_rank, tp_size, num_comm_sm, false, atomic_gemm) {}
 
   virtual ~CommOverlapBase();
 
@@ -216,6 +271,7 @@ class CommOverlapBase : public CommOverlapCore {
                     TensorWrapper &workspace, bool grad, bool accumulate,
                     bool use_split_accumulator, CommOverlapType comm_type, TensorWrapper &rs_output,
                     cudaStream_t stream_main) override;
+
 
   void atomic_gemm_overlap_ag(const TensorWrapper &A, bool transa, const TensorWrapper &B,
                               bool transb, TensorWrapper &D, TensorWrapper &bias,
@@ -280,6 +336,13 @@ class CommOverlapP2PBase : public CommOverlapCore {
   int _prev_rank;
   int _rank_round_tp;
   int _num_ubuf_chunks;
+#ifdef __HIP_PLATFORM_AMD__
+  // ROCm fused AG+GEMM: the MXFP8 scale region carved from the tail of the Userbuffers
+  // allocation, and the second all-gather region armed by arm_aux_ag_region() below.
+  size_t _scale_chunk_bytes{0};
+  size_t _scale_base_offset{0};
+  CommOverlapP2PBase *_aux_ag_comm{nullptr};
+#endif
   int _self_chunk_id;
   std::vector<TensorWrapper> _ubufs;
   std::vector<cudaStream_t> _stream_send;
@@ -291,6 +354,7 @@ class CommOverlapP2PBase : public CommOverlapCore {
 
   uint64_t _ag_signal_base = 0;
   uint64_t _rs_signal_base = 0;
+  bool _fused{false};
 
  private:
   void initialize(const std::vector<size_t> &buffer_shape, DType buffer_dtype,
@@ -299,13 +363,19 @@ class CommOverlapP2PBase : public CommOverlapCore {
  public:
   CommOverlapP2PBase() {}  // dummy constructor for exposing type to Python
 
+  // Constructor for Userbuffers backend
   CommOverlapP2PBase(const std::vector<size_t> &buffer_shape, DType buffer_dtype, int myrank,
                      int numranks, int mylocal, int numlocal, int mynode, int numnodes, int tp_size,
                      ExtAllgatherOp allgather_handle, ExtBarrierOp barrier_handle,
                      CommOverlapType comm_type, int num_max_streams = NVTE_COMM_OVERLAP_MAX_STREAMS,
                      int comm_cga_size = 1, int gemm_priority = 0, int comm_priority = 0,
                      int num_comm_sm = 1, bool set_sm_margin = false, bool use_ce = true,
-                     bool atomic_gemm = false, bool aggregate = false);
+                     bool atomic_gemm = false, bool aggregate = false, bool fused = false);
+
+  // Constructor for cuBLASMp backend
+  CommOverlapP2PBase(ncclComm_t nccl_comm_ptr, int tp_rank, int tp_size, int num_comm_sm = 1,
+                     bool atomic_gemm = false)
+      : CommOverlapCore(nccl_comm_ptr, tp_rank, tp_size, num_comm_sm, true, atomic_gemm) {}
 
   virtual ~CommOverlapP2PBase();
 
@@ -379,7 +449,89 @@ class CommOverlapP2PBase : public CommOverlapCore {
                         bool use_split_accumulator, TensorWrapper &B_copy,
                         cudaStream_t stream_main) override;
 
-  bool is_aggregate() { return _aggregate; } // needed for rocm pathing
+  /*
+  ** ROCm fused AllGather + GEMM implemented with hipKittens
+  */
+  void fused_overlap_ag(const TensorWrapper &A, bool transa, const TensorWrapper &B, bool transb,
+                        TensorWrapper &D, TensorWrapper &bias, TensorWrapper &pre_gelu_out,
+                        TensorWrapper &workspace, bool grad, bool accumulate,
+                        bool use_split_accumulator, TensorWrapper &B_copy,
+                        cudaStream_t stream_main) override;
+
+  /*
+  ** ROCm fused bulk AllGather implemented with hipKittens
+  */
+  void fused_overlap_bulk_ag(const TensorWrapper &A, bool transa, const TensorWrapper &B,
+                             bool transb, TensorWrapper &D, TensorWrapper &bias,
+                             TensorWrapper &pre_gelu_out, TensorWrapper &workspace, bool grad,
+                             bool accumulate, bool use_split_accumulator,
+                             cudaStream_t stream_main) override;
+
+  /*
+  ** ROCm fused bulk ReduceScatter implemented with hipKittens
+  */
+  void fused_overlap_bulk_rs(const TensorWrapper &A, bool transa, const TensorWrapper &B,
+                             bool transb, TensorWrapper &D, TensorWrapper &bias,
+                             TensorWrapper &pre_gelu_out, TensorWrapper &workspace, bool grad,
+                             bool accumulate, bool use_split_accumulator, TensorWrapper &rs_output,
+                             cudaStream_t stream_main) override;
+
+  /*
+  ** ROCm fused ReduceScatter + GEMM implemented with hipKittens
+  */
+  void fused_overlap_rs(const TensorWrapper &A, bool transa, const TensorWrapper &B, bool transb,
+                        TensorWrapper &D, TensorWrapper &bias, TensorWrapper &pre_gelu_out,
+                        TensorWrapper &workspace, bool grad, bool accumulate,
+                        bool use_split_accumulator, TensorWrapper &rs_output,
+                        cudaStream_t stream_main) override;
+
+  bool is_fused() override { return _fused; }
+
+#ifdef __HIP_PLATFORM_AMD__
+  bool has_scale_buffer() { return _scale_chunk_bytes != 0; }
+
+  /*
+  ** ROCm fused AG+GEMM only. Arms a second Userbuffers region whose all-gather rides in this
+  ** region's GEMM grid. No compute block waits on it, so it is pure data movement.
+  **
+  ** MXFP8 cannot derive column-wise scale-inverses from row-wise ones, so backward needs a
+  ** second, column-scaled copy of the gathered grad output for the wgrad GEMM. Upstream gathers
+  ** it with an external all-gather on borrowed dgrad streams (pytorch/module/linear.py); the
+  ** fused backend carries it instead.
+  **
+  ** Deliberately not a parameter on the shared gemm() entry point, which stays identical to
+  ** upstream. One-shot: fused_overlap_ag() takes and clears it on entry, and every other overlap
+  ** path rejects a leftover arming, so a gather can never be silently dropped. If something raises
+  ** between arming and that GEMM, the arming is left behind and the next use of this object fails.
+  */
+  void arm_aux_ag_region(CommOverlapP2PBase *aux) {
+    NVTE_CHECK(_fused, "A second all-gather region requires the fused overlap backend.");
+    NVTE_CHECK(aux != nullptr, "arm_aux_ag_region was given no region.");
+    NVTE_CHECK(aux->_fused, "The second all-gather region must itself be fused-backed.");
+    NVTE_CHECK(aux->has_scale_buffer(),
+               "The second all-gather region carries no MXFP8 scale region, so the wgrad GEMM "
+               "would have no column-wise scale-inverses for the gathered tensor.");
+    NVTE_CHECK(aux->_tp_size == _tp_size,
+               "The second all-gather region spans a different tensor-parallel group.");
+    NVTE_CHECK(_aux_ag_comm == nullptr,
+               "A second all-gather region is already armed on this Userbuffers object: the "
+               "previous one was armed but never consumed by a fused AG+GEMM.");
+    _aux_ag_comm = aux;
+  }
+
+  bool has_aux_ag_region() const { return _aux_ag_comm != nullptr; }
+
+ protected:
+  // Rejects a leftover arming on every overlap path that cannot carry one. Without this the
+  // gather is silently never issued and the wgrad GEMM reads an un-gathered buffer.
+  void check_no_aux_ag_region(const char *path) const {
+    NVTE_CHECK(_aux_ag_comm == nullptr, "A second all-gather region was armed on this "
+               "Userbuffers object, but ", path, " cannot carry one: the gather would silently "
+               "never happen.");
+  }
+
+ public:
+#endif
 
   /*
   ** This function overlaps the AG for the current communicator object with the GEMM for the overlap_gemm object.

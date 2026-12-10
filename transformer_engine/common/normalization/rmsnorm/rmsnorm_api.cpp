@@ -10,10 +10,12 @@
 #include <cstdlib>
 #include <iostream>
 #include <numeric>
-#include <vector>
 
 #include "../../common.h"
 #include "../common.h"
+#ifdef __HIP_PLATFORM_AMD__
+#include "../../util/cuda_runtime.h"
+#endif
 #include "transformer_engine/normalization.h"
 #include "transformer_engine/transformer_engine.h"
 #include "transformer_engine/transpose.h"
@@ -30,20 +32,17 @@ void rmsnorm_fwd(const Tensor &x, const Tensor &gamma, const float epsilon, Tens
       !is_mxfp8_scaling(z->scaling_mode)) {
     NVTE_ERROR("Not implemented scaling mode: " + to_string(z->scaling_mode) + ".");
   }
-  if (is_mxfp8_scaling(z->scaling_mode)) {
-    NVTE_CHECK(!z->with_gemm_swizzled_scales,
-               "MXFP8 output must have scales in compact format, not swizzled for GEMM.");
-  }
+  NVTE_CHECK(!x.data.shape.empty(), "x must have at least one dimension.");
+  const auto [rows, cols] = x.flat_2d_dims();
 
-  NVTE_CHECK(x.data.shape.size() == 2, "x must be 2D tensor.");
-
-  NVTE_CHECK(gamma.data.shape[0] == x.data.shape[1], "Gamma must have the same hidden size.");
+  NVTE_CHECK(gamma.data.shape == Shape{cols}, "Gamma has invalid shape (expected ", Shape{cols},
+             ", got ", gamma.data.shape, ").");
   NVTE_CHECK(epsilon >= 0.f, "Epsilon must be non-negative.");
 
   NVTE_CHECK(z->data.shape == x.data.shape, "Output tensor must have the same shape as x.");
 
-  NVTE_CHECK(rsigma->data.shape == std::vector<size_t>{x.data.shape[0]},
-             "RSigma must be 1D tensor with shape (x.shape[0],).");
+  NVTE_CHECK(rsigma->data.shape == Shape{rows}, "RSigma has invalid shape (expected ", Shape{rows},
+             ", got ", rsigma->data.shape, ").");
   NVTE_CHECK(rsigma->data.dtype == DType::kFloat32, "RSigma must be a float32 tensor.");
 
   if (workspace->data.numel() != 0) {
@@ -54,7 +53,37 @@ void rmsnorm_fwd(const Tensor &x, const Tensor &gamma, const float epsilon, Tens
     CheckOutputTensor(*rsigma, "rsigma");
   }
 
-  NVTE_Norm_Backend norm_backend = NVTE_Norm_Backend::Te;
+  // MXFP8 output: Transformer Engine's fused kernel, which alone writes GEMM-swizzled scales,
+  // unless cuDNN is requested or the kernel does not support the tensors.
+#ifdef __HIP_PLATFORM_AMD__
+  // gfx1250 quantizes in its TDM normalization kernels, which also write the GEMM's pre-swizzled
+  // scales. Elsewhere there is no cuDNN on ROCm, and ROCm emits compact scales only.
+  if (is_mxfp8_scaling(z->scaling_mode) && cuda::sm_arch() != 125) {
+    NVTE_CHECK(!z->with_gemm_swizzled_scales,
+               "MXFP8 output must have scales in compact format, not swizzled for GEMM.");
+    const bool use_cudnn = false;
+#else
+  if (is_mxfp8_scaling(z->scaling_mode)) {
+    const bool use_cudnn = use_cudnn_norm_fwd();
+#endif
+    const bool te_supported = is_supported_by_te_rmsnorm_fwd_mxfp8(x, gamma, *z);
+    if (z->with_gemm_swizzled_scales || (!use_cudnn && te_supported)) {
+      NVTE_CHECK(te_supported,
+                 "RMSNorm forward with GEMM-swizzled MXFP8 scales requires FP32, BF16 or FP16 "
+                 "input and weight, and rows and columns that are multiples of 128.");
+      if (workspace->data.numel() == 0) {
+        // The fused kernel needs no workspace, but a zero size denotes a workspace query.
+        workspace->data.shape = {1};
+        workspace->data.dtype = DType::kByte;
+        return;
+      }
+      rmsnorm_fwd_mxfp8(x, gamma, epsilon, z, rsigma, multiprocessorCount, zero_centered_gamma,
+                        stream);
+      return;
+    }
+  }
+
+  NVTE_Norm_Backend norm_backend;
   bool is_aligned = true;
 #ifndef __HIP_PLATFORM_AMD__
   bool cudnn_backend = use_cudnn_norm_fwd() || is_mxfp8_scaling(z->scaling_mode);
@@ -76,10 +105,16 @@ void rmsnorm_fwd(const Tensor &x, const Tensor &gamma, const float epsilon, Tens
     // TODO: add check for GPU ARCH
     norm_backend = NVTE_Norm_Backend::Cudnn;
     gamma_in_weight_dtype = use_zero_centered_gamma_in_weight_dtype();
-  }
+  } else
 #endif
-  if (norm_backend == NVTE_Norm_Backend::Te) {
+  {
+    norm_backend = NVTE_Norm_Backend::Te;
+#ifdef __HIP_PLATFORM_AMD__
+    is_aligned = is_ptr_aligned(z->data.dptr, z->columnwise_data.dptr, x.data.dptr,
+                                gamma.data.dptr, rsigma->data.dptr);
+#else
     is_aligned = is_ptr_aligned(z->data.dptr, x.data.dptr, gamma.data.dptr, rsigma->data.dptr);
+#endif
   }
 
   auto plan = NormalizationPlanRegistry::getInstance().getNormalizationPlan(
@@ -87,8 +122,8 @@ void rmsnorm_fwd(const Tensor &x, const Tensor &gamma, const float epsilon, Tens
       gamma.data.dtype,  // wtype
       x.data.dtype,      // itype
       z->data.dtype,     // otype
-      x.data.shape[0],   // batch_size
-      x.data.shape[1],   // hidden_size
+      rows,              // batch_size
+      cols,              // hidden_size
       multiprocessorCount, zero_centered_gamma, is_aligned, z->scaling_mode, training,
       gamma_in_weight_dtype);
 
@@ -107,7 +142,12 @@ void rmsnorm_fwd(const Tensor &x, const Tensor &gamma, const float epsilon, Tens
                 workspace->data.dptr, stream);
 
   // Compute FP8 transpose if required
+#ifdef __HIP_PLATFORM_AMD__
+  if (z->has_columnwise_data() && is_tensor_scaling(z->scaling_mode) &&
+      !plan->wrote_z_transpose()) {
+#else
   if (z->has_columnwise_data() && is_tensor_scaling(z->scaling_mode)) {
+#endif
     NVTETensor transpose_data = nvte_create_tensor(z->scaling_mode);
     auto *t = convertNVTETensor(transpose_data);
     t->data = z->columnwise_data;
@@ -127,10 +167,14 @@ void rmsnorm_bwd(const Tensor &dz, const Tensor &x, const Tensor &rsigma, const 
   NVTE_CHECK(dz.data.dtype == gamma.data.dtype);
   NVTE_CHECK(rsigma.data.dtype == DType::kFloat32);
 
-  NVTE_CHECK(x.data.shape.size() == 2);
+  NVTE_CHECK(!x.data.shape.empty(), "x must have at least one dimension.");
+  const auto [rows, cols] = x.flat_2d_dims();
   NVTE_CHECK(dz.data.shape == x.data.shape);
+  NVTE_CHECK(rsigma.data.shape == Shape{rows}, "RSigma has invalid shape (expected ", Shape{rows},
+             ", got ", rsigma.data.shape, ").");
 
-  NVTE_CHECK(gamma.data.shape[0] == x.data.shape[1]);
+  NVTE_CHECK(gamma.data.shape == Shape{cols}, "Gamma has invalid shape (expected ", Shape{cols},
+             ", got ", gamma.data.shape, ").");
 
   NVTE_CHECK(dx->data.shape == x.data.shape);
   NVTE_CHECK(dx->data.dtype == x.data.dtype);
@@ -147,7 +191,7 @@ void rmsnorm_bwd(const Tensor &dz, const Tensor &x, const Tensor &rsigma, const 
     CheckOutputTensor(*dgamma, "dgamma");
   }
 
-  NVTE_Norm_Backend norm_backend = NVTE_Norm_Backend::Te;
+  NVTE_Norm_Backend norm_backend;
   bool is_aligned = true;
   bool gamma_in_weight_dtype = false;
 #ifndef __HIP_PLATFORM_AMD__
@@ -155,9 +199,10 @@ void rmsnorm_bwd(const Tensor &dz, const Tensor &x, const Tensor &rsigma, const 
     // TODO: add check for GPU ARCH
     norm_backend = NVTE_Norm_Backend::Cudnn;
     gamma_in_weight_dtype = use_zero_centered_gamma_in_weight_dtype();
-  }
+  } else
 #endif
-  if (norm_backend == NVTE_Norm_Backend::Te) {
+  {
+    norm_backend = NVTE_Norm_Backend::Te;
     is_aligned = is_ptr_aligned(x.data.dptr, gamma.data.dptr, rsigma.data.dptr, dx->data.dptr,
                                 dz.data.dptr, dgamma->data.dptr);
   }
@@ -166,8 +211,8 @@ void rmsnorm_bwd(const Tensor &dz, const Tensor &x, const Tensor &rsigma, const 
       gamma.data.dtype,  // wtype
       x.data.dtype,      // itype
       gamma.data.dtype,  // otype
-      x.data.shape[0],   // batch_size
-      x.data.shape[1],   // hidden_size
+      rows,              // batch_size
+      cols,              // hidden_size
       multiprocessorCount, zero_centered_gamma, is_aligned, NVTE_DELAYED_TENSOR_SCALING, true,
       gamma_in_weight_dtype);
 
@@ -194,11 +239,15 @@ void rmsnorm_bwd_add(const Tensor &dz, const Tensor &x, const Tensor &add, const
   NVTE_CHECK(add.data.dtype == gamma.data.dtype);
   NVTE_CHECK(rsigma.data.dtype == DType::kFloat32);
 
-  NVTE_CHECK(x.data.shape.size() == 2);
+  NVTE_CHECK(!x.data.shape.empty(), "x must have at least one dimension.");
+  const auto [rows, cols] = x.flat_2d_dims();
   NVTE_CHECK(dz.data.shape == x.data.shape);
+  NVTE_CHECK(rsigma.data.shape == Shape{rows}, "RSigma has invalid shape (expected ", Shape{rows},
+             ", got ", rsigma.data.shape, ").");
   NVTE_CHECK(add.data.shape == x.data.shape);
 
-  NVTE_CHECK(gamma.data.shape[0] == x.data.shape[1]);
+  NVTE_CHECK(gamma.data.shape == Shape{cols}, "Gamma has invalid shape (expected ", Shape{cols},
+             ", got ", gamma.data.shape, ").");
 
   NVTE_CHECK(dx->data.shape == x.data.shape);
   NVTE_CHECK(dx->data.dtype == x.data.dtype);
@@ -228,14 +277,28 @@ void rmsnorm_bwd_add(const Tensor &dz, const Tensor &x, const Tensor &add, const
   bool is_aligned = is_ptr_aligned(x.data.dptr, gamma.data.dptr, rsigma.data.dptr, dx->data.dptr,
                                    dz.data.dptr, dgamma->data.dptr, add.data.dptr);
   bool gamma_in_weight_dtype = false;
+#ifndef __HIP_PLATFORM_AMD__
+  if (use_cudnn_norm_bwd()) {
+    norm_backend = NVTE_Norm_Backend::Cudnn;
+    gamma_in_weight_dtype = use_zero_centered_gamma_in_weight_dtype();
+  } else {
+    norm_backend = NVTE_Norm_Backend::Te;
+    // TE backend does not currently support zero_centered_gamma_in_weight_dtype
+    NVTE_CHECK(!use_zero_centered_gamma_in_weight_dtype(),
+               "zero_centered_gamma_in_weight_dtype is currently not supported "
+               "for rmsnorm_bwd_add with TE backend");
+    is_aligned = is_ptr_aligned(x.data.dptr, gamma.data.dptr, rsigma.data.dptr, dx->data.dptr,
+                                dz.data.dptr, dgamma->data.dptr, add.data.dptr);
+  }
+#endif
 
   auto plan = NormalizationPlanRegistry::getInstance().getNormalizationPlan(
       norm_backend, NVTE_Norm_Type::RMSNorm, NVTE_Norm_Stage::BackwardAdd,
       gamma.data.dtype,  // wtype
       x.data.dtype,      // itype
       gamma.data.dtype,  // otype
-      x.data.shape[0],   // batch_size
-      x.data.shape[1],   // hidden_size
+      rows,              // batch_size
+      cols,              // hidden_size
       multiprocessorCount, zero_centered_gamma, is_aligned, NVTE_DELAYED_TENSOR_SCALING, true,
       gamma_in_weight_dtype);
 

@@ -7,20 +7,40 @@
  ************************************************************************/
 
 /*! \file ptx.cuh
- *  \brief BW PTX
+*  \brief Helper functions with explicit PTX instructions
  */
 
 #ifndef TRANSFORMER_ENGINE_PTX_CUH_
 #define TRANSFORMER_ENGINE_PTX_CUH_
 
+#if !defined(__CUDACC_RTC__)
 #include <cuda.h>
 #include <cuda_runtime.h>
 
-#if CUDA_VERSION >= 12080
-#include <cuda_fp4.h>
-#endif  // CUDA_VERSION >= 12080
+#include "common/common.h"
+#else
+// NVRTC build: common.h drags in host-only headers (cuDNN etc.) and cannot be
+// compiled by NVRTC.
+#ifndef FP4_TYPE_SUPPORTED
+#define FP4_TYPE_SUPPORTED (CUDA_VERSION >= 12080)
+#endif
+#endif  // __CUDACC_RTC__
 
+#include <cuda_bf16.h>
+#if FP4_TYPE_SUPPORTED
+#include <cuda_fp4.h>
+#endif  // FP4_TYPE_SUPPORTED
+
+#if !defined(__CUDACC_RTC__)
 #include "common/utils.cuh"
+#else
+#include "utils.cuh"
+
+namespace transformer_engine {
+using fp16 = half;
+using bf16 = nv_bfloat16;
+}  // namespace transformer_engine
+#endif  // __CUDACC_RTC__
 
 namespace transformer_engine {
 
@@ -124,37 +144,26 @@ constexpr bool is_supported_arch() {
   NVTE_CUDA_ARCH_MATCHES(ptx::FamilySpecific<100>, ptx::FamilySpecific<110>, \
                          ptx::FamilySpecific<120>)
 #define ARCH_HAS_STOCHASTIC_ROUNDING \
-  NVTE_CUDA_ARCH_MATCHES(ptx::ArchSpecific<100>, ptx::ArchSpecific<103>)
-
-#else
-
-// Native FP4 stochastic rounding is available on gfx950 and later.
-#if defined(__gfx950__)
-#define ARCH_HAS_STOCHASTIC_ROUNDING (true)
-#else
-#define ARCH_HAS_STOCHASTIC_ROUNDING (false)
-#endif
-
-#endif //#ifndef __HIP_PLATFORM_AMD__
+  NVTE_CUDA_ARCH_MATCHES(ptx::ArchSpecific<100>, ptx::ArchSpecific<103>, ptx::ArchSpecific<107>)
 
 // https://docs.nvidia.com/cuda/parallel-thread-execution/index.html#parallel-synchronization-and-communication-instructions-mbarrier-init
 __device__ __forceinline__ void mbarrier_init(uint64_t *mbar, const uint32_t count) {
-#if (defined __CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000)
+#if (defined __CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
   uint32_t mbar_ptr = __cvta_generic_to_shared(mbar);
   asm volatile("mbarrier.init.shared.b64 [%0], %1;" ::"r"(mbar_ptr), "r"(count) : "memory");
 #else
-  NVTE_DEVICE_ERROR("mbarrier_init is only supported on SM 10.0+.");
-#endif  // #if (defined __CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000)
+  NVTE_DEVICE_ERROR("mbarrier_init is only supported on SM 9.0+.");
+#endif  // #if (defined __CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
 }
 
 // https://docs.nvidia.com/cuda/parallel-thread-execution/index.html#parallel-synchronization-and-communication-instructions-mbarrier-inval
 __device__ __forceinline__ void mbarrier_invalid(uint64_t *mbar) {
-#if (defined __CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000)
+#if (defined __CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
   uint32_t mbar_ptr = __cvta_generic_to_shared(mbar);
   asm volatile("mbarrier.inval.shared.b64 [%0];" ::"r"(mbar_ptr) : "memory");
 #else
-  NVTE_DEVICE_ERROR("mbarrier_invalid is only supported on SM 10.0+.");
-#endif  // #if (defined __CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000)
+  NVTE_DEVICE_ERROR("mbarrier_invalid is only supported on SM 9.0+.");
+#endif  // #if (defined __CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
 }
 
 // https://docs.nvidia.com/cuda/parallel-thread-execution/index.html#parallel-synchronization-and-communication-instructions-mbarrier-arrive
@@ -169,18 +178,30 @@ __device__ __forceinline__ void mbarrier_arrive(uint64_t *mbar) {
 
 // https://docs.nvidia.com/cuda/parallel-thread-execution/index.html#parallel-synchronization-and-communication-instructions-mbarrier-arrive
 __device__ __forceinline__ void mbarrier_arrive_expect_tx(uint64_t *mbar, const uint32_t tx_count) {
-#if (defined __CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000)
+#if (defined __CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
   uint32_t mbar_ptr = __cvta_generic_to_shared(mbar);
   asm volatile("mbarrier.arrive.expect_tx.shared.b64 _, [%0], %1;" ::"r"(mbar_ptr), "r"(tx_count)
                : "memory");
 #else
-  NVTE_DEVICE_ERROR("mbarrier_arrive_expect_tx is only supported on SM 10.0+.");
+  NVTE_DEVICE_ERROR("mbarrier_arrive_expect_tx is only supported on SM 9.0+.");
+#endif  // #if (defined __CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
+}
+
+__device__ __forceinline__ void mbarrier_arrive_expect_tx_cta_relaxed_shared_cta(
+    uint64_t *mbar, const uint32_t tx_count) {
+#if (defined __CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000)
+  uint32_t mbar_ptr = __cvta_generic_to_shared(mbar);
+  asm volatile("mbarrier.arrive.expect_tx.relaxed.cta.shared::cta.b64 _, [%0], %1;" ::"r"(mbar_ptr),
+               "r"(tx_count));
+#else
+  NVTE_DEVICE_ERROR(
+      "mbarrier_arrive_expect_tx_cta_relaxed_shared_cta is only supported on SM 10.0+.");
 #endif  // #if (defined __CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000)
 }
 
 __device__ __forceinline__ void fence_mbarrier_init_release_cluster() {
 #if (defined __CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000)
-  asm volatile("fence.mbarrier_init.release.cluster;");
+  asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
 #else
   NVTE_DEVICE_ERROR("fence_mbarrier_init_release_cluster is only supported on SM 10.0+.");
 #endif  // #if (defined __CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000)
@@ -229,8 +250,26 @@ __device__ __forceinline__ void cp_async_bulk_tensor_2d_global_to_shared(
 #endif  // #if (defined __CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000)
 }
 
+// global -> shared::cta (no cluster; valid on Hopper sm_90+ and Blackwell with
+// cluster size 1). Used by the FP8 block-scaling grouped quantize kernels.
+__device__ __forceinline__ void cp_async_bulk_tensor_2d_global_to_shared_cta(
+    uint64_t *dst_shmem, const uint64_t *tensor_map_ptr, const uint32_t offset_x,
+    const uint32_t offset_y, uint64_t *mbar) {
+#if (defined __CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
+  uint32_t dst_shmem_ptr = __cvta_generic_to_shared(dst_shmem);
+  uint32_t mbar_ptr = __cvta_generic_to_shared(mbar);
+  asm volatile(
+      "cp.async.bulk.tensor.2d.shared::cta.global.tile"
+      ".mbarrier::complete_tx::bytes [%0], [%1, {%2, %3}], [%4];" ::"r"(dst_shmem_ptr),
+      "l"(tensor_map_ptr), "r"(offset_x), "r"(offset_y), "r"(mbar_ptr)
+      : "memory");
+#else
+  NVTE_DEVICE_ERROR("cp_async_bulk_tensor_2d_global_to_shared_cta is only supported on SM 9.0+.");
+#endif  // #if (defined __CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
+}
+
 __device__ __forceinline__ bool mbarrier_try_wait_parity(uint32_t mbar_ptr, const uint32_t parity) {
-#if (defined __CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000)
+#if (defined __CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
   uint32_t waitComplete;
   asm volatile(
       "{\n\t .reg .pred P_OUT; \n\t"
@@ -242,72 +281,97 @@ __device__ __forceinline__ bool mbarrier_try_wait_parity(uint32_t mbar_ptr, cons
       : "memory");
   return static_cast<bool>(waitComplete);
 #else
-  NVTE_DEVICE_ERROR("mbarrier_try_wait_parity is only supported on SM 10.0+.");
-#endif  // #if (defined __CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000)
+  NVTE_DEVICE_ERROR("mbarrier_try_wait_parity is only supported on SM 9.0+.");
+#endif  // #if (defined __CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
   return true;
 }
 
 __device__ __forceinline__ void mbarrier_wait_parity(uint64_t *mbar, const uint32_t parity) {
-#if (defined __CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000)
+#if (defined __CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
   uint32_t mbar_ptr = __cvta_generic_to_shared(mbar);
   while (!mbarrier_try_wait_parity(mbar_ptr, parity)) {
   }
 #else
-  NVTE_DEVICE_ERROR("mbarrier_wait_parity is only supported on SM 10.0+.");
+  NVTE_DEVICE_ERROR("mbarrier_wait_parity is only supported on SM 9.0+.");
+#endif  // #if (defined __CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
+}
+
+__device__ __forceinline__ void mbarrier_wait_parity_acquire_cta_shared_cta(uint64_t *mbar,
+                                                                            uint32_t phase_parity) {
+#if (defined __CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000)
+  uint32_t mbar_ptr = __cvta_generic_to_shared(mbar);
+  asm volatile(
+      "{\n\t"
+      ".reg .b64 r1; \n\t"
+      ".reg .pred waitComplete; \n\t"  // predicate representing if barrier condition is met
+      "WAIT: \n\t"                     // loop around barrier wait
+      "mbarrier.try_wait.parity.acquire.cta.shared::cta.b64  waitComplete, [%0], %1; \n\t"
+      "@waitComplete bra DONE; \n\t"  // mbarrier conditions are met
+      "bra WAIT; \n\t"                // just a time-out, try again
+      "DONE: \n\t"
+      "}\n\t"
+      :
+      : "r"(mbar_ptr), "r"(phase_parity)
+      : "memory");
+#else
+  NVTE_DEVICE_ERROR("mbarrier_wait_parity_acquire_cta_shared_cta is only supported on SM 10.0+.");
 #endif  // #if (defined __CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000)
 }
 
+#else
+
+// Native FP4 stochastic rounding is available on gfx950 and later.
+#if defined(__gfx950__)
+#define ARCH_HAS_STOCHASTIC_ROUNDING (true)
+#else
+#define ARCH_HAS_STOCHASTIC_ROUNDING (false)
+#endif
+
+#endif  // __HIP_PLATFORM_AMD__
+
+constexpr uint32_t BF16_MANTISSA_BITS = 7;
 constexpr uint32_t FP32_MANTISSA_BITS = 23;
 constexpr uint32_t FP32_EXPONENT_BIAS = 127;
 
-__device__ __forceinline__ float exp2f_rcp(e8m0_t biased_exp) {
-  return (biased_exp == 0) ? 1
-                           : __int_as_float((254 - biased_exp)
-                                            << FP32_MANTISSA_BITS);  // 127 - (biased_exp - 127)
+template <typename T>
+__device__ __forceinline__ T exp2f_rcp(e8m0_t biased_exp);
+
+template <>
+__device__ __forceinline__ float exp2f_rcp<float>(e8m0_t biased_exp) {
+  // Handle the special case of NaN.
+  if (biased_exp == 255) return __int_as_float(0x7fffffff);
+  // Handle the special case where the unbiased exponent is 127, so the reciprocal is 2^-127 which needs the first bit of
+  // the mantissa to be 1, which can't be obtained by shifting `FP32_MANTISSA_BITS` bits to the left.
+  if (biased_exp == 254) return __int_as_float(0x00400000);
+  // Fast calculation when the unbiased exp is in [-126, 126], and only the exponent part is used to express the reciprocal.
+  return __int_as_float((254 - biased_exp) << FP32_MANTISSA_BITS);
+}
+
+template <>
+__device__ __forceinline__ bf16 exp2f_rcp<bf16>(e8m0_t biased_exp) {
+#if (defined __CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
+  // Handle the special case of NaN.
+  if (biased_exp == 255) return __ushort_as_bfloat16(0x7fff);
+  // Handle the special case where the unbiased exponent is 127, so the reciprocal is 2^-127 which needs the first bit of
+  // the mantissa to be 1, which can't be obtained by shifting `BF16_MANTISSA_BITS` bits to the left.
+  if (biased_exp == 254) return __ushort_as_bfloat16(0x0040);
+  // Fast calculation when the unbiased exp is in [-126, 126], and only the exponent part is used to express the reciprocal.
+  return __ushort_as_bfloat16((254 - biased_exp) << BF16_MANTISSA_BITS);
+#else
+  NVTE_DEVICE_ERROR("exp2f_rcp<bf16> is only supported on SM 9.0+.");
+  return static_cast<bf16>(0.0f);
+#endif  // #if (defined __CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
 }
 
 __device__ __forceinline__ float exp2f(e8m0_t biased_exp) {
+  // Handle the special case of NaN.
+  if (biased_exp == 255) return __int_as_float(0x7fffffff);
+  // 2^-127 is subnormal, so it cannot be built by shifting into the exponent field.
+  if (biased_exp == 0) return __int_as_float(0x00400000);
   return __int_as_float(biased_exp << FP32_MANTISSA_BITS);
 }
 
-__device__ __forceinline__ e8m0_t float_to_e8m0(float val) {
 #ifndef __HIP_PLATFORM_AMD__
-  constexpr bool is_blackwell = ARCH_BLACKWELL_FAMILY;
-  if constexpr (is_blackwell) {
-    uint16_t out;
-    asm volatile(
-        "{\n"
-        "cvt.rp.satfinite.ue8m0x2.f32  %0, 0.0, %1;\n"
-        "}"
-        : "=h"(out)
-        : "f"(val));
-    return *reinterpret_cast<e8m0_t *>(&out);
-  } else {
-#endif //#ifndef __HIP_PLATFORM_AMD__
-    // TODO: nan/inf needs to be set for any value
-    // of nan/inf in input not just amax.
-    if (isnan(val)) {
-      return 0xFF;
-    }
-    if (isinf(val)) {
-      return 0xFE;
-    }
-    if (val == 0.0f) {
-      return 0x00;
-    }
-    uint32_t val_u32 = *reinterpret_cast<uint32_t *>(&val);
-    e8m0_t exponent = (val_u32 >> FP32_MANTISSA_BITS);
-    uint32_t mantissa = val_u32 & 0x7FFFFF;
-    // Round up exponent and deal with satfinite.
-    if ((mantissa > 0 && exponent != 0xFE) && !(exponent == 0 && mantissa <= 0x400000)) {
-      ++exponent;
-    }
-    return exponent;
-#ifndef __HIP_PLATFORM_AMD__
-  }
-#endif //#ifndef __HIP_PLATFORM_AMD__
-}
-
 // https://docs.nvidia.com/cuda/parallel-thread-execution/index.html#data-movement-and-conversion-instructions-cp-async-bulk-tensor
 // shared::cta -> global
 __device__ __forceinline__ void cp_async_bulk_tensor_1d_shared_to_global(uint64_t *dst_global_ptr,
@@ -342,7 +406,7 @@ __device__ __forceinline__ void cp_async_bulk_tensor_2d_shared_to_global(
 // https://docs.nvidia.com/cuda/parallel-thread-execution/index.html#data-movement-and-conversion-instructions-cp-async-bulk-wait-group
 __device__ __forceinline__ void cp_async_bulk_wait_group() {
 #if (defined __CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
-  asm volatile("cp.async.bulk.wait_group 0;");
+  asm volatile("cp.async.bulk.wait_group 0;" ::: "memory");
 #else
   NVTE_DEVICE_ERROR("cp_async_bulk_wait_group is only supported on SM 9.0+.");
 #endif  // (defined __CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
@@ -352,7 +416,7 @@ __device__ __forceinline__ void cp_async_bulk_wait_group() {
 template <size_t W>
 __device__ __forceinline__ void cp_async_bulk_wait_group_read() {
 #if (defined __CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
-  asm volatile("cp.async.bulk.wait_group.read 0;");
+  asm volatile("cp.async.bulk.wait_group.read 0;" ::: "memory");
 #else
   NVTE_DEVICE_ERROR("cp_async_bulk_wait_group_read is only supported on SM 9.0+.");
 #endif  // (defined __CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
@@ -361,7 +425,7 @@ __device__ __forceinline__ void cp_async_bulk_wait_group_read() {
 template <>
 __device__ __forceinline__ void cp_async_bulk_wait_group_read<0>() {
 #if (defined __CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
-  asm volatile("cp.async.bulk.wait_group.read 0;");
+  asm volatile("cp.async.bulk.wait_group.read 0;" ::: "memory");
 #else
   NVTE_DEVICE_ERROR("cp_async_bulk_wait_group_read is only supported on SM 9.0+.");
 #endif  // (defined __CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
@@ -369,7 +433,7 @@ __device__ __forceinline__ void cp_async_bulk_wait_group_read<0>() {
 template <>
 __device__ __forceinline__ void cp_async_bulk_wait_group_read<1>() {
 #if (defined __CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
-  asm volatile("cp.async.bulk.wait_group.read 1;");
+  asm volatile("cp.async.bulk.wait_group.read 1;" ::: "memory");
 #else
   NVTE_DEVICE_ERROR("cp_async_bulk_wait_group_read is only supported on SM 9.0+.");
 #endif  // (defined __CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
@@ -377,7 +441,7 @@ __device__ __forceinline__ void cp_async_bulk_wait_group_read<1>() {
 template <>
 __device__ __forceinline__ void cp_async_bulk_wait_group_read<2>() {
 #if (defined __CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
-  asm volatile("cp.async.bulk.wait_group.read 2;");
+  asm volatile("cp.async.bulk.wait_group.read 2;" ::: "memory");
 #else
   NVTE_DEVICE_ERROR("cp_async_bulk_wait_group_read is only supported on SM 9.0+.");
 #endif  // (defined __CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
@@ -385,7 +449,7 @@ __device__ __forceinline__ void cp_async_bulk_wait_group_read<2>() {
 template <>
 __device__ __forceinline__ void cp_async_bulk_wait_group_read<4>() {
 #if (defined __CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
-  asm volatile("cp.async.bulk.wait_group.read 4;");
+  asm volatile("cp.async.bulk.wait_group.read 4;" ::: "memory");
 #else
   NVTE_DEVICE_ERROR("cp_async_bulk_wait_group_read is only supported on SM 9.0+.");
 #endif  // (defined __CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
@@ -394,7 +458,7 @@ __device__ __forceinline__ void cp_async_bulk_wait_group_read<4>() {
 // https://docs.nvidia.com/cuda/parallel-thread-execution/index.html#data-movement-and-conversion-instructions-cp-async-bulk-commit-group
 __device__ __forceinline__ void cp_async_bulk_commit_group() {
 #if (defined __CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
-  asm volatile("cp.async.bulk.commit_group;");
+  asm volatile("cp.async.bulk.commit_group;" ::: "memory");
 #else
   NVTE_DEVICE_ERROR("cp_async_bulk_commit_group is only supported on SM 9.0+.");
 #endif  // (defined __CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
@@ -403,7 +467,7 @@ __device__ __forceinline__ void cp_async_bulk_commit_group() {
 // Proxy fence (bi-directional):
 __device__ __forceinline__ void fence_proxy_async() {
 #if (defined __CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
-  asm volatile("fence.proxy.async;");
+  asm volatile("fence.proxy.async;" ::: "memory");
 #else
   NVTE_DEVICE_ERROR("fence_proxy_async is only supported on SM 9.0+.");
 #endif  // (defined __CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
@@ -411,11 +475,13 @@ __device__ __forceinline__ void fence_proxy_async() {
 
 __device__ __forceinline__ void fence_proxy_async_shared_cta() {
 #if (defined __CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
-  asm volatile("fence.proxy.async.shared::cta;");
+  asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
 #else
   NVTE_DEVICE_ERROR("fence_proxy_async_shared_cta is only supported on SM 9.0+.");
 #endif  // (defined __CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
 }
+
+#endif //!__HIP_PLATFORM_AMD__
 
 template <typename T>
 struct alignas(2 * sizeof(T)) FPx2 {
@@ -424,7 +490,7 @@ struct alignas(2 * sizeof(T)) FPx2 {
 };
 
 template <typename T>
-struct FPx4 {
+struct alignas(4 * sizeof(T)) FPx4 {
   T x1;
   T x2;
   T x3;
@@ -491,215 +557,32 @@ __device__ __forceinline__ void mul_cvt_4x(fp4e2m1x4 &out, const Tx2 &in01, cons
   out = fp4e2m1x4(make_float4(x0, x1, x2, x3));
 }
 
-__device__ __forceinline__ fp4e2m1x4 mul_cvt_bf16_to_fp4_4x_with_stochastic_rounding(
-    const uint64_t in_4x, const float2 scale, const uint32_t rbits) {
-  uint16_t out_4x = 0;
-#ifndef __HIP_PLATFORM_AMD__
-  constexpr bool has_rs = ARCH_HAS_STOCHASTIC_ROUNDING;
-  if constexpr (has_rs) {
-    asm volatile(
-        "{\n"
-        ".reg.b64 v01; \n\t"
-        ".reg.b64 v23; \n\t"
-        ".reg.b16 v0_bf16; \n\t"
-        ".reg.b16 v1_bf16; \n\t"
-        ".reg.b16 v2_bf16; \n\t"
-        ".reg.b16 v3_bf16; \n\t"
-        ".reg.b32 v0; \n\t"
-        ".reg.b32 v1; \n\t"
-        ".reg.b32 v2; \n\t"
-        ".reg.b32 v3; \n\t"
-        "mov.b64 {v0_bf16, v1_bf16, v2_bf16, v3_bf16} , %1; \n\t"
-        "cvt.f32.bf16 v0, v0_bf16; \n\t"
-        "cvt.f32.bf16 v1, v1_bf16; \n\t"
-        "cvt.f32.bf16 v2, v2_bf16; \n\t"
-        "cvt.f32.bf16 v3, v3_bf16; \n\t"
-        "mov.b64 v01, {v0, v1}; \n\t"
-        "mov.b64 v23, {v2, v3}; \n\t"
-        "mul.f32x2 v01, v01, %2; \n\t"  // mind the shuffled elements order
-        "mul.f32x2 v23, v23, %2; \n\t"  // mind the shuffled elements order
-        "mov.b64 {v1, v0}, v01; \n\t"
-        "mov.b64 {v3, v2}, v23; \n\t"
-        "cvt.rs.satfinite.e2m1x4.f32 %0, {v2, v3, v0, v1}, %3; \n\t"  // mind the shuffled elements order
-        "}"
-        : "=h"(out_4x)
-        : "l"(in_4x), "l"(reinterpret_cast<const uint64_t &>(scale)), "r"(rbits));
-  } else {
-    NVTE_DEVICE_ERROR(
-        "FP4 cvt PTX instructions are architecture-specific. "
-        "Try recompiling with sm_XXXa instead of sm_XXX.");
-  }
-#else
-  NVTE_DEVICE_ERROR(
-      "mul_cvt_bf16_to_fp4_4x_with_stochastic_rounding is not supported on AMDGPU.");
-#endif
-  return *reinterpret_cast<fp4e2m1x4 *>(&out_4x);
+// Software stochastic rounding onto the e2m1 grid, for architectures without
+// cvt.rs. Takes 8 random bits per element, which is what
+// cvt.rs.satfinite.e2m1x4.f32 takes from its rbits operand. Follows satfinite
+// for the edges: NaN becomes positive MAX_NORM and larger magnitudes clamp to
+// MAX_NORM with the sign kept. The result is exactly representable in e2m1, so
+// packing it is lossless.
+__device__ __forceinline__ float stochastic_round_fp4_e2m1(const float x, const uint32_t rbits8) {
+  constexpr float max_norm = 6.0f;
+  const float u = static_cast<float>(rbits8 & 0xFFu) * (1.0f / 256.0f);
+  const float a = fabsf(x);
+  // Grid step at |x|: 0.5 below 2, 1 in [2, 4), 2 in [4, 6].
+  const float step = (a >= 4.0f) ? 2.0f : ((a >= 2.0f) ? 1.0f : 0.5f);
+  const float t = fmaf(u, step, a);
+  // The jitter can carry t across one region boundary, so the rounding step
+  // derives from t. Flooring in units of that step lands on the e2m1 grid in
+  // every region, and the saturation also maps a NaN t to max_norm, which the
+  // sign select keeps positive.
+  const float step_t = (t >= 4.0f) ? 2.0f : ((t >= 2.0f) ? 1.0f : 0.5f);
+  const float inv_step_t = (t >= 4.0f) ? 0.5f : ((t >= 2.0f) ? 1.0f : 2.0f);
+  const float q = fminf(floorf(t * inv_step_t) * step_t, max_norm);
+  return copysignf(q, (x != x) ? 1.0f : x);
 }
 
-__device__ __forceinline__ fp4e2m1x4 mul_cvt_bf16_to_fp4_4x_with_rn(const uint64_t in_4x,
-                                                                    const float2 scale,
-                                                                    const uint32_t rbits) {
-#ifndef __HIP_PLATFORM_AMD__
-  constexpr bool is_blackwell = ARCH_BLACKWELL_FAMILY;
-#endif
-  uint32_t out_4x = 0;  // Only need 16 bit. Using 32 bit container for packing.
-#ifndef __HIP_PLATFORM_AMD__
-  if constexpr (is_blackwell) {
-    // NOTE: rbits unused for rn.
-    asm volatile(
-        "{\n"
-        ".reg.b64 v01; \n\t"
-        ".reg.b64 v23; \n\t"
-        ".reg.b16 v0_bf16; \n\t"
-        ".reg.b16 v1_bf16; \n\t"
-        ".reg.b16 v2_bf16; \n\t"
-        ".reg.b16 v3_bf16; \n\t"
-        ".reg.b32 v0; \n\t"
-        ".reg.b32 v1; \n\t"
-        ".reg.b32 v2; \n\t"
-        ".reg.b32 v3; \n\t"
-        ".reg.b8 f0; \n\t"
-        ".reg.b8 f1; \n\t"
-        "mov.b64 {v0_bf16, v1_bf16, v2_bf16, v3_bf16} , %1; \n\t"
-        "cvt.f32.bf16 v0, v0_bf16; \n\t"
-        "cvt.f32.bf16 v1, v1_bf16; \n\t"
-        "cvt.f32.bf16 v2, v2_bf16; \n\t"
-        "cvt.f32.bf16 v3, v3_bf16; \n\t"
-        "mov.b64 v01, {v0, v1}; \n\t"
-        "mov.b64 v23, {v2, v3}; \n\t"
-        "mul.f32x2 v01, v01, %2; \n\t"  // mind the shuffled elements order
-        "mul.f32x2 v23, v23, %2; \n\t"  // mind the shuffled elements order
-        "mov.b64 {v1, v0}, v01; \n\t"
-        "mov.b64 {v3, v2}, v23; \n\t"
-        "cvt.rn.satfinite.e2m1x2.f32 f0, v0, v1;\n\t"
-        "cvt.rn.satfinite.e2m1x2.f32 f1, v2, v3;\n\t"
-        "mov.b32 %0, {f0, f1, f0, f1};\n\t"
-        "}"
-        : "=r"(out_4x)
-        : "l"(in_4x), "l"(reinterpret_cast<const uint64_t &>(scale)));
-  } else {
-    NVTE_DEVICE_ERROR(
-        "FP4 cvt PTX instructions are architecture-specific. "
-        "Try recompiling with sm_XXXa instead of sm_XXX.");
-  }
-#else
-  NVTE_DEVICE_ERROR(
-      "mul_cvt_bf16_to_fp4_4x_with_rn is not supported on AMDGPU.");
-#endif
-  return reinterpret_cast<fp4e2m1x4 *>(&out_4x)[0];
-}
-
-template <bool USE_STOCHASTIC_ROUNDING>
-__device__ __forceinline__ fp4e2m1x4 mul_cvt_bf16_to_fp4_4x(const uint64_t in_4x,
-                                                            const float2 scale,
-                                                            const uint32_t rbits) {
-  if constexpr (USE_STOCHASTIC_ROUNDING) {
-    return mul_cvt_bf16_to_fp4_4x_with_stochastic_rounding(in_4x, scale, rbits);
-  } else {
-    return mul_cvt_bf16_to_fp4_4x_with_rn(in_4x, scale, rbits);
-  }
-}
-
-__device__ __forceinline__ fp4e2m1x4 mul_cvt_fp32_to_fp4_4x_with_stochastic_rounding(
-    const float2 in01, const float2 in23, const float2 scale, const uint32_t rbits) {
-  uint16_t out_4x = 0;
-#ifndef __HIP_PLATFORM_AMD__
-  constexpr bool has_rs = ARCH_HAS_STOCHASTIC_ROUNDING;
-  if constexpr (has_rs) {
-    asm volatile(
-        "{\n"
-        ".reg.b64 v01; \n\t"
-        ".reg.b64 v23; \n\t"
-        ".reg.b32 v0; \n\t"
-        ".reg.b32 v1; \n\t"
-        ".reg.b32 v2; \n\t"
-        ".reg.b32 v3; \n\t"
-        "mov.b64 {v0, v1} , %1; \n\t"
-        "mov.b64 {v2, v3} , %2; \n\t"
-        "mov.b64 v01, {v0, v1}; \n\t"
-        "mov.b64 v23, {v2, v3}; \n\t"
-        "mul.f32x2 v01, v01, %3; \n\t"  // mind the shuffled elements order
-        "mul.f32x2 v23, v23, %3; \n\t"  // mind the shuffled elements order
-        "mov.b64 {v1, v0}, v01; \n\t"
-        "mov.b64 {v3, v2}, v23; \n\t"
-        "cvt.rs.satfinite.e2m1x4.f32 %0, {v2, v3, v0, v1}, %4; \n\t"  // mind the shuffled elements order
-        "}"
-        : "=h"(out_4x)
-        : "l"(reinterpret_cast<const uint64_t &>(in01)),
-          "l"(reinterpret_cast<const uint64_t &>(in23)),
-          "l"(reinterpret_cast<const uint64_t &>(scale)), "r"(rbits));
-  } else {
-    NVTE_DEVICE_ERROR(
-        "FP4 cvt PTX instructions are architecture-specific. "
-        "Try recompiling with sm_XXXa instead of sm_XXX.");
-  }
-#else
-  NVTE_DEVICE_ERROR(
-      "mul_cvt_fp32_to_fp4_4x_with_stochastic_rounding is not supported on AMDGPU.");
-#endif
-  return *reinterpret_cast<fp4e2m1x4 *>(&out_4x);
-}
-
-__device__ __forceinline__ fp4e2m1x4 mul_cvt_fp32_to_fp4_4x_with_rn(const float2 in01,
-                                                                    const float2 in23,
-                                                                    const float2 scale,
-                                                                    const uint32_t rbits) {
-#ifndef __HIP_PLATFORM_AMD__
-  constexpr bool is_blackwell = ARCH_BLACKWELL_FAMILY;
-#endif
-  uint32_t out_4x = 0;  // Only need 16 bit. Using 32 bit container for packing.
-#ifndef __HIP_PLATFORM_AMD__
-  if constexpr (is_blackwell) {
-    // NOTE: rbits unused for rn.
-    asm volatile(
-        "{\n"
-        ".reg.b64 v01; \n\t"
-        ".reg.b64 v23; \n\t"
-        ".reg.b32 v0; \n\t"
-        ".reg.b32 v1; \n\t"
-        ".reg.b32 v2; \n\t"
-        ".reg.b32 v3; \n\t"
-        ".reg.b8 f0; \n\t"
-        ".reg.b8 f1; \n\t"
-        "mov.b64 {v0, v1} , %1; \n\t"
-        "mov.b64 {v2, v3} , %2; \n\t"
-        "mov.b64 v01, {v0, v1}; \n\t"
-        "mov.b64 v23, {v2, v3}; \n\t"
-        "mul.f32x2 v01, v01, %3; \n\t"  // mind the shuffled elements order
-        "mul.f32x2 v23, v23, %3; \n\t"  // mind the shuffled elements order
-        "mov.b64 {v1, v0}, v01; \n\t"
-        "mov.b64 {v3, v2}, v23; \n\t"
-        "cvt.rn.satfinite.e2m1x2.f32 f0, v0, v1;\n\t"
-        "cvt.rn.satfinite.e2m1x2.f32 f1, v2, v3;\n\t"
-        "mov.b32 %0, {f0, f1, f0, f1};\n\t"
-        "}"
-        : "=r"(out_4x)
-        : "l"(reinterpret_cast<const uint64_t &>(in01)),
-          "l"(reinterpret_cast<const uint64_t &>(in23)),
-          "l"(reinterpret_cast<const uint64_t &>(scale)));
-  } else {
-    NVTE_DEVICE_ERROR(
-        "FP4 cvt PTX instructions are architecture-specific. "
-        "Try recompiling with sm_XXXa instead of sm_XXX.");
-  }
-#else
-  NVTE_DEVICE_ERROR(
-      "mul_cvt_fp32_to_fp4_4x_with_rn is not supported on AMDGPU.");
-#endif
-  return reinterpret_cast<fp4e2m1x4 *>(&out_4x)[0];
-}
-
-template <bool USE_STOCHASTIC_ROUNDING>
-__device__ __forceinline__ fp4e2m1x4 mul_cvt_fp32_to_fp4_4x(const float2 in01, const float2 in23,
-                                                            const float2 scale,
-                                                            const uint32_t rbits) {
-  if constexpr (USE_STOCHASTIC_ROUNDING) {
-    return mul_cvt_fp32_to_fp4_4x_with_stochastic_rounding(in01, in23, scale, rbits);
-  } else {
-    return mul_cvt_fp32_to_fp4_4x_with_rn(in01, in23, scale, rbits);
-  }
-}
 #endif  // FP4_TYPE_SUPPORTED
+
+#ifndef __HIP_PLATFORM_AMD__
 
 // SIMD like "Fused" cast + multiplication (x2)
 __device__ __forceinline__ void mul_cvt_2x(fp8e4m3x2 &out, const floatx2 &in,
@@ -868,7 +751,6 @@ __device__ __forceinline__ void abs_max_2x(fp16x2 &dst, const fp16x2 &p1, const 
 #endif  // (defined __CUDA_ARCH__) && (__CUDA_ARCH__ >= 890)
 }
 
-#ifndef __HIP_PLATFORM_AMD__
 __device__ __forceinline__ int32_t elect_one_sync(uint32_t mask = 0xFFFFFFFFu) {
 #if (defined __CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000)
   int32_t pred = 0;
@@ -889,7 +771,7 @@ __device__ __forceinline__ int32_t elect_one_sync(uint32_t mask = 0xFFFFFFFFu) {
 
 __device__ __forceinline__ void numbered_barrier_sync(uint32_t num_threads,
                                                       uint32_t barrier_id = 1u) {
-  asm volatile("bar.sync %0, %1;\n" ::"r"(barrier_id), "r"(num_threads));
+  asm volatile("bar.sync %0, %1;\n" ::"r"(barrier_id), "r"(num_threads) : "memory");
 }
 
 __device__ __forceinline__ void fma_f32_f16(float &out, uint16_t const &a, uint16_t const &b,
@@ -908,22 +790,6 @@ __device__ __forceinline__ void fma_f32_bf16(float &out, uint16_t const &a, uint
 #else
   NVTE_DEVICE_ERROR("fma_f32_bf16 is only supported on SM 10.0+.");
 #endif  // (defined __CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000)
-}
-
-__device__ __forceinline__ void reduce_sync_max_abs_f32(float &out, float const &in) {
-  constexpr bool is_sm_100f = NVTE_CUDA_ARCH_MATCHES(ptx::FamilySpecific<100>);
-  if constexpr (is_sm_100f) {
-    asm volatile("redux.sync.max.abs.f32 %0, %1, 0xFFFFFFFF;" : "=f"(out) : "f"(in));
-  } else {
-    asm volatile(
-        "{\n\t"
-        ".reg.b32 val;\n"
-        "abs.f32 val, %1;\n"
-        "redux.sync.max.u32 %0, val, 0xFFFFFFFF;\n"
-        "}\n\t"
-        : "=r"(reinterpret_cast<uint32_t &>(out))
-        : "f"(in));
-  }
 }
 
 __device__ __forceinline__ bf16 get_amax(bf16 a, bf16 b) {
@@ -949,6 +815,286 @@ __device__ __forceinline__ fp16 get_amax(fp16 a, fp16 b) {
 #else
   NVTE_DEVICE_ERROR("get_amax is only supported on SM 10.0+.");
   return 0.f;
+#endif  // (defined __CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000)
+}
+
+// Reciprocal of an E8M0 scale, broadcast into both halves of a BF16 pair so a
+// packed multiply can scale two elements per instruction.
+//
+// A BF16 lane holds its exponent in bits 7..14, so subtracting biased_exp<<7
+// from the encoding of 2^127 yields 2^(127-biased_exp).  Applying that to both
+// lanes at once costs one multiply and one subtract, replacing a scalar
+// conversion followed by a broadcast.
+//
+// The subtraction only covers biased_exp <= 253, where the reciprocal is a
+// normal BF16 and lives entirely in the exponent field.  The two remaining
+// encodings have to be supplied directly, matching exp2f_rcp<bf16>:
+//   254 -- 2^-127, which is subnormal, so the exponent field is exhausted and
+//          the leading mantissa bit has to carry the value instead;
+//   255 -- NaN, which the subtraction cannot express at all, and which would
+//          additionally borrow out of the low lane into the high one.
+// The scale byte alone is not enough to make these correct: the reciprocal
+// here also produces the payload, so a block containing Inf or NaN would be
+// scaled by the wrong factor even though its stored E8M0 byte was right.
+__device__ __forceinline__ bf16x2 exp2f_rcp_2x(e8m0_t biased_exp) {
+  // Encoding of 2^127 in both BF16 lanes, and one exponent step in both lanes.
+  constexpr uint32_t kTwoPow127Pair = 0x7F007F00u;
+  constexpr uint32_t kExponentStepPair = 0x00800080u;
+  // Both lanes of 2^-127, and of BF16 NaN.
+  constexpr uint32_t kSubnormalPair = 0x00400040u;
+  constexpr uint32_t kNaNPair = 0x7FFF7FFFu;
+
+  uint32_t bits = kTwoPow127Pair - biased_exp * kExponentStepPair;
+  // Only amax of Inf or NaN reaches these, so the branch is uniformly not
+  // taken on real data and folds to a pair of selects.
+  if (__builtin_expect(biased_exp >= 254, 0)) {
+    bits = (biased_exp == 254) ? kSubnormalPair : kNaNPair;
+  }
+  bf16x2 result;
+  reinterpret_cast<uint32_t &>(result) = bits;
+  return result;
+}
+
+// Scale two BF16 pairs by independent scales and pack the four results into a
+// single FP8E4M3 word.  The mul_cvt_4x overload below shares one scale across
+// all four elements, which is what a rowwise MX block wants; a colwise block
+// gives every column pair its own scale, and this keeps that case to one
+// instruction sequence instead of two conversions and a merge.
+__device__ __forceinline__ void mul_cvt_4x(fp8e4m3x4 &out, const bf16x2 &in0, const bf16x2 &scale0,
+                                           const bf16x2 &in1, const bf16x2 &scale1) {
+#if (defined __CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000)
+#if (defined CUDA_VERSION) && (CUDA_VERSION >= 13010)
+  asm volatile(
+      "{\n\t"
+      ".reg.b32 y0, y1; \n\t"
+      ".reg.b16 z0, z1; \n\t"
+      "mul.rn.bf16x2 y0, %1, %2; \n\t"
+      "mul.rn.bf16x2 y1, %3, %4; \n\t"
+      "cvt.rn.satfinite.e4m3x2.bf16x2 z0, y0; \n\t"
+      "cvt.rn.satfinite.e4m3x2.bf16x2 z1, y1; \n\t"
+      "mov.b32 %0, {z0, z1}; \n"
+      "}\n"
+      : "=r"(reinterpret_cast<uint32_t &>(out))
+      : "r"(reinterpret_cast<const uint32_t &>(in0)),
+        "r"(reinterpret_cast<const uint32_t &>(scale0)),
+        "r"(reinterpret_cast<const uint32_t &>(in1)),
+        "r"(reinterpret_cast<const uint32_t &>(scale1)));
+#else
+  // ptxas before 13.1 rejects the bf16x2 form of this cvt, so go through F32.
+  // Each half keeps its own scale, which is the whole point of this overload.
+  asm volatile(
+      "{\n\t"
+      ".reg.b16 x0,x1,x2,x3; \n\t"
+      ".reg.b16 s0,s1,s2,s3; \n\t"
+      "mov.b32 {x0,x1}, %1; \n\t"
+      "mov.b32 {s0,s1}, %2; \n\t"
+      "mov.b32 {x2,x3}, %3; \n\t"
+      "mov.b32 {s2,s3}, %4; \n\t"
+      ".reg.f32 y0,y1,y2,y3; \n\t"
+      "fma.rn.f32.bf16 y0, x0, s0, 0f00000000; \n\t"
+      "fma.rn.f32.bf16 y1, x1, s1, 0f00000000; \n\t"
+      "fma.rn.f32.bf16 y2, x2, s2, 0f00000000; \n\t"
+      "fma.rn.f32.bf16 y3, x3, s3, 0f00000000; \n\t"
+      ".reg.b16 z0, z1; \n\t"
+      "cvt.rn.satfinite.e4m3x2.f32 z0, y1, y0; \n\t"
+      "cvt.rn.satfinite.e4m3x2.f32 z1, y3, y2; \n\t"
+      "mov.b32 %0, {z0, z1}; \n"
+      "}\n"
+      : "=r"(reinterpret_cast<uint32_t &>(out))
+      : "r"(reinterpret_cast<const uint32_t &>(in0)),
+        "r"(reinterpret_cast<const uint32_t &>(scale0)),
+        "r"(reinterpret_cast<const uint32_t &>(in1)),
+        "r"(reinterpret_cast<const uint32_t &>(scale1)));
+#endif
+#else
+  NVTE_DEVICE_ERROR("mul_cvt_4x is only supported on SM 10.0+.");
+#endif  // (defined __CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000)
+}
+
+__device__ __forceinline__ void mul_cvt_4x(fp8e5m2x4 &out, const bf16x2 &in0, const bf16x2 &scale0,
+                                           const bf16x2 &in1, const bf16x2 &scale1) {
+#if (defined __CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000)
+#if (defined CUDA_VERSION) && (CUDA_VERSION >= 13010)
+  asm volatile(
+      "{\n\t"
+      ".reg.b32 y0, y1; \n\t"
+      ".reg.b16 z0, z1; \n\t"
+      "mul.rn.bf16x2 y0, %1, %2; \n\t"
+      "mul.rn.bf16x2 y1, %3, %4; \n\t"
+      "cvt.rn.satfinite.e5m2x2.bf16x2 z0, y0; \n\t"
+      "cvt.rn.satfinite.e5m2x2.bf16x2 z1, y1; \n\t"
+      "mov.b32 %0, {z0, z1}; \n"
+      "}\n"
+      : "=r"(reinterpret_cast<uint32_t &>(out))
+      : "r"(reinterpret_cast<const uint32_t &>(in0)),
+        "r"(reinterpret_cast<const uint32_t &>(scale0)),
+        "r"(reinterpret_cast<const uint32_t &>(in1)),
+        "r"(reinterpret_cast<const uint32_t &>(scale1)));
+#else
+  // ptxas before 13.1 rejects the bf16x2 form of this cvt, so go through F32.
+  // Each half keeps its own scale, which is the whole point of this overload.
+  asm volatile(
+      "{\n\t"
+      ".reg.b16 x0,x1,x2,x3; \n\t"
+      ".reg.b16 s0,s1,s2,s3; \n\t"
+      "mov.b32 {x0,x1}, %1; \n\t"
+      "mov.b32 {s0,s1}, %2; \n\t"
+      "mov.b32 {x2,x3}, %3; \n\t"
+      "mov.b32 {s2,s3}, %4; \n\t"
+      ".reg.f32 y0,y1,y2,y3; \n\t"
+      "fma.rn.f32.bf16 y0, x0, s0, 0f00000000; \n\t"
+      "fma.rn.f32.bf16 y1, x1, s1, 0f00000000; \n\t"
+      "fma.rn.f32.bf16 y2, x2, s2, 0f00000000; \n\t"
+      "fma.rn.f32.bf16 y3, x3, s3, 0f00000000; \n\t"
+      ".reg.b16 z0, z1; \n\t"
+      "cvt.rn.satfinite.e5m2x2.f32 z0, y1, y0; \n\t"
+      "cvt.rn.satfinite.e5m2x2.f32 z1, y3, y2; \n\t"
+      "mov.b32 %0, {z0, z1}; \n"
+      "}\n"
+      : "=r"(reinterpret_cast<uint32_t &>(out))
+      : "r"(reinterpret_cast<const uint32_t &>(in0)),
+        "r"(reinterpret_cast<const uint32_t &>(scale0)),
+        "r"(reinterpret_cast<const uint32_t &>(in1)),
+        "r"(reinterpret_cast<const uint32_t &>(scale1)));
+#endif
+#else
+  NVTE_DEVICE_ERROR("mul_cvt_4x is only supported on SM 10.0+.");
+#endif  // (defined __CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000)
+}
+
+__device__ __forceinline__ void mul_cvt_4x(fp8e4m3x4 &out, const bf16x4 &in, const bf16x2 scale) {
+#if (defined __CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000)
+#if (defined CUDA_VERSION) && (CUDA_VERSION >= 13010)
+  asm volatile(
+      "{\n\t"
+      ".reg.b32 x01,x23; \n\t"
+      "mov.b64 {x01,x23}, %1; \n\t"
+      ".reg.b32 y01,y23; \n\t"
+      "mul.rn.bf16x2 y01, x01, %2; \n\t"
+      "mul.rn.bf16x2 y23, x23, %2; \n\t"
+      ".reg.b16 z01, z23; \n\t"
+      "cvt.rn.satfinite.e4m3x2.bf16x2 z01, y01; \n\t"
+      "cvt.rn.satfinite.e4m3x2.bf16x2 z23, y23; \n\t"
+      "mov.b32 %0, {z01, z23}; \n"
+      "}\n"
+      : "=r"(reinterpret_cast<uint32_t &>(out))
+      : "l"(reinterpret_cast<const uint64_t &>(in)),
+        "r"(reinterpret_cast<const uint32_t &>(scale)));
+#else
+  asm volatile(
+      "{\n\t"
+      ".reg.b16 scale, scale_flush; \n\t"
+      "mov.b32 {scale, scale_flush}, %2; \n\t"
+      ".reg.b16 x0,x1,x2,x3; \n\t"
+      "mov.b64 {x0,x1,x2,x3}, %1; \n\t"
+      ".reg.f32 y0,y1,y2,y3; \n\t"
+      "fma.rn.f32.bf16 y0, x0, scale, 0f00000000; \n\t"
+      "fma.rn.f32.bf16 y1, x1, scale, 0f00000000; \n\t"
+      "fma.rn.f32.bf16 y2, x2, scale, 0f00000000; \n\t"
+      "fma.rn.f32.bf16 y3, x3, scale, 0f00000000; \n\t"
+      ".reg.b16 z01, z23; \n\t"
+      "cvt.rn.satfinite.e4m3x2.f32 z01, y1, y0; \n\t"
+      "cvt.rn.satfinite.e4m3x2.f32 z23, y3, y2; \n\t"
+      "mov.b32 %0, {z01, z23}; \n"
+      "}\n"
+      : "=r"(reinterpret_cast<uint32_t &>(out))
+      : "l"(reinterpret_cast<const uint64_t &>(in)),
+        "r"(reinterpret_cast<const uint32_t &>(scale)));
+#endif
+#else
+  NVTE_DEVICE_ERROR("mul_cvt_4x is only supported on SM 10.0+.");
+#endif  // (defined __CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000)
+}
+
+__device__ __forceinline__ void mul_cvt_4x(fp8e5m2x4 &out, const bf16x4 &in, const bf16x2 scale) {
+#if (defined __CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000)
+#if (defined CUDA_VERSION) && (CUDA_VERSION >= 13010)
+  asm volatile(
+      "{\n\t"
+      ".reg.b32 x01,x23; \n\t"
+      "mov.b64 {x01,x23}, %1; \n\t"
+      ".reg.b32 y01,y23; \n\t"
+      "mul.rn.bf16x2 y01, x01, %2; \n\t"
+      "mul.rn.bf16x2 y23, x23, %2; \n\t"
+      ".reg.b16 z01, z23; \n\t"
+      "cvt.rn.satfinite.e5m2x2.bf16x2 z01, y01; \n\t"
+      "cvt.rn.satfinite.e5m2x2.bf16x2 z23, y23; \n\t"
+      "mov.b32 %0, {z01, z23}; \n"
+      "}\n"
+      : "=r"(reinterpret_cast<uint32_t &>(out))
+      : "l"(reinterpret_cast<const uint64_t &>(in)),
+        "r"(reinterpret_cast<const uint32_t &>(scale)));
+#else
+  asm volatile(
+      "{\n\t"
+      ".reg.b16 scale, scale_flush; \n\t"
+      "mov.b32 {scale, scale_flush}, %2; \n\t"
+      ".reg.b16 x0,x1,x2,x3; \n\t"
+      "mov.b64 {x0,x1,x2,x3}, %1; \n\t"
+      ".reg.f32 y0,y1,y2,y3; \n\t"
+      "fma.rn.f32.bf16 y0, x0, scale, 0f00000000; \n\t"
+      "fma.rn.f32.bf16 y1, x1, scale, 0f00000000; \n\t"
+      "fma.rn.f32.bf16 y2, x2, scale, 0f00000000; \n\t"
+      "fma.rn.f32.bf16 y3, x3, scale, 0f00000000; \n\t"
+      ".reg.b16 z01, z23; \n\t"
+      "cvt.rn.satfinite.e5m2x2.f32 z01, y1, y0; \n\t"
+      "cvt.rn.satfinite.e5m2x2.f32 z23, y3, y2; \n\t"
+      "mov.b32 %0, {z01, z23}; \n"
+      "}\n"
+      : "=r"(reinterpret_cast<uint32_t &>(out))
+      : "l"(reinterpret_cast<const uint64_t &>(in)),
+        "r"(reinterpret_cast<const uint32_t &>(scale)));
+#endif
+#else
+  NVTE_DEVICE_ERROR("mul_cvt_4x is only supported on SM 10.0+.");
+#endif  // (defined __CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000)
+}
+
+__device__ __forceinline__ void mul_cvt_4x(fp8e4m3x4 &out, const fp16x4 &in, const fp16 scale) {
+#if (defined __CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000)
+  asm volatile(
+      "{\n\t"
+      ".reg.b16 x0,x1,x2,x3; \n\t"
+      "mov.b64 {x0,x1,x2,x3}, %1; \n\t"
+      ".reg.f32 y0,y1,y2,y3; \n\t"
+      "fma.rn.f32.f16 y0, x0, %2, 0f00000000; \n\t"
+      "fma.rn.f32.f16 y1, x1, %2, 0f00000000; \n\t"
+      "fma.rn.f32.f16 y2, x2, %2, 0f00000000; \n\t"
+      "fma.rn.f32.f16 y3, x3, %2, 0f00000000; \n\t"
+      ".reg.b16 z01, z23; \n\t"
+      "cvt.rn.satfinite.e4m3x2.f32 z01, y1, y0; \n\t"
+      "cvt.rn.satfinite.e4m3x2.f32 z23, y3, y2; \n\t"
+      "mov.b32 %0, {z01, z23}; \n"
+      "}\n"
+      : "=r"(reinterpret_cast<uint32_t &>(out))
+      : "l"(reinterpret_cast<const uint64_t &>(in)),
+        "h"(reinterpret_cast<const uint16_t &>(scale)));
+#else
+  NVTE_DEVICE_ERROR("mul_cvt_4x is only supported on SM 10.0+.");
+#endif  // (defined __CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000)
+}
+
+__device__ __forceinline__ void mul_cvt_4x(fp8e5m2x4 &out, const fp16x4 &in, const fp16 scale) {
+#if (defined __CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000)
+  asm volatile(
+      "{\n\t"
+      ".reg.b16 x0,x1,x2,x3; \n\t"
+      "mov.b64 {x0,x1,x2,x3}, %1; \n\t"
+      ".reg.f32 y0,y1,y2,y3; \n\t"
+      "fma.rn.f32.f16 y0, x0, %2, 0f00000000; \n\t"
+      "fma.rn.f32.f16 y1, x1, %2, 0f00000000; \n\t"
+      "fma.rn.f32.f16 y2, x2, %2, 0f00000000; \n\t"
+      "fma.rn.f32.f16 y3, x3, %2, 0f00000000; \n\t"
+      ".reg.b16 z01, z23; \n\t"
+      "cvt.rn.satfinite.e5m2x2.f32 z01, y1, y0; \n\t"
+      "cvt.rn.satfinite.e5m2x2.f32 z23, y3, y2; \n\t"
+      "mov.b32 %0, {z01, z23}; \n"
+      "}\n"
+      : "=r"(reinterpret_cast<uint32_t &>(out))
+      : "l"(reinterpret_cast<const uint64_t &>(in)),
+        "h"(reinterpret_cast<const uint16_t &>(scale)));
+#else
+  NVTE_DEVICE_ERROR("mul_cvt_4x is only supported on SM 10.0+.");
 #endif  // (defined __CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000)
 }
 
@@ -1550,8 +1696,244 @@ __device__ __forceinline__ floatx4 up_cast(const bf16x4 &in) {
       : "r"(in2[0]), "r"(in2[1]));
   return out;
 }
-#endif //#ifndef __HIP_PLATFORM_AMD__
 
+// Loads single BF16/FP16 element from shared memory state space
+__device__ __forceinline__ bf16 ld_shared_b16(const bf16 *__restrict__ src_smem) {
+  const uint32_t src_smem_ptr = __cvta_generic_to_shared(src_smem);
+  bf16 dst;
+  asm volatile("ld.shared.b16 %0, [%1];"
+               : "=h"(reinterpret_cast<uint16_t &>(dst))
+               : "r"(src_smem_ptr));
+  return dst;
+}
+
+// Loads pair of BF16/FP16 values from shared memory state space
+__device__ __forceinline__ bf16x2 ld_shared_b32(const bf16x2 *__restrict__ src_smem) {
+  const uint32_t src_smem_ptr = __cvta_generic_to_shared(src_smem);
+  bf16x2 dst;
+  asm volatile("ld.shared.b32 %0, [%1];"
+               : "=r"(reinterpret_cast<uint32_t &>(dst))
+               : "r"(src_smem_ptr));
+  return dst;
+}
+
+// Loads 8x BF16 values from shared memory state space
+__device__ __forceinline__ __uint128_t ld_shared_b128(const bf16 *__restrict__ src_smem) {
+  uint64_t elts03, elts47;
+  const uint32_t src_smem_ptr = __cvta_generic_to_shared(src_smem);
+  asm volatile(
+      "{\n\t"
+      ".reg.b128 xy; \n\t"
+      "ld.shared.b128 xy, [%2]; \n\t"
+      "mov.b128 {%0, %1}, xy; \n"
+      "}\n"
+      : "=l"(elts03), "=l"(elts47)
+      : "r"(src_smem_ptr));
+  return (static_cast<__uint128_t>(elts47) << 64) | static_cast<__uint128_t>(elts03);
+}
+
+#if FP4_TYPE_SUPPORTED
+// Vectorized store of x8 FP4 elements into shared memory state space
+__device__ __forceinline__ void st_shared_b32(fp4e2m1x2 *__restrict__ dst_smem,
+                                              uint32_t fp4_pack_x8) {
+  const uint32_t dst_smem_ptr = __cvta_generic_to_shared(dst_smem);
+  asm volatile("st.shared.b32 [%0], %1;" : : "r"(dst_smem_ptr), "r"(fp4_pack_x8));
+}
+#endif
+
+// Vectorized store of x16 FP4 elements into shared memory state space
+#if FP4_TYPE_SUPPORTED
+__device__ __forceinline__ void st_shared_b64(fp4e2m1x2 *__restrict__ dst_smem,
+                                              uint64_t fp4_pack_x16) {
+  const uint32_t dst_smem_ptr = __cvta_generic_to_shared(dst_smem);
+  asm volatile("st.shared.b64 [%0], %1;" : : "r"(dst_smem_ptr), "l"(fp4_pack_x16));
+}
+#endif
+
+//
+// L2 cache-eviction policies for global memory accesses.
+//
+// A cache policy is an opaque 64-bit token produced by `createpolicy` and
+// consumed by the `.L2::cache_hint` variants of `ld`/`st`.  It lets a kernel
+// tell L2 how to prioritise one access stream relative to another, which is
+// what makes the difference for bandwidth-bound kernels that move far more
+// data than L2 can hold.
+//
+
+// Keep the accessed lines resident in L2 in preference to others.  Use for
+// data that will be re-read soon, and for stores whose write-back coalesces
+// better when the line lingers in L2.
+__device__ __forceinline__ uint64_t create_l2_policy_evict_last() {
+#if (defined __CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+  uint64_t policy;
+  asm volatile("createpolicy.fractional.L2::evict_last.b64 %0, 1.0;" : "=l"(policy));
+  return policy;
+#else
+  NVTE_DEVICE_ERROR("L2 cache policies are only supported on SM 8.0+.");
+  return 0;
+#endif  // (defined __CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+}
+
+// Stream `fraction` of the accessed lines past L2 without displacing resident
+// data.  Use for data that is read exactly once.  `fraction` is in [0, 1];
+// 0.0 leaves the access with default caching behaviour, letting a kernel dial
+// in how much of its input is allowed to occupy L2.
+__device__ __forceinline__ uint64_t create_l2_policy_evict_first(float fraction) {
+#if (defined __CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+  uint64_t policy;
+  asm volatile("createpolicy.fractional.L2::evict_first.b64 %0, %1;"
+               : "=l"(policy)
+               : "f"(fraction));
+  return policy;
+#else
+  NVTE_DEVICE_ERROR("L2 cache policies are only supported on SM 8.0+.");
+  return 0;
+#endif  // (defined __CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+}
+
+// Non-coherent (read-only / `__ldg`-style) 256-bit global load.  This is the
+// widest load the ISA offers and keeps the number of in-flight requests, and
+// hence the latency that must be hidden, as low as possible.
+//
+// `ld.global.nc.v8.b32` needs sm_100 or later and PTX ISA 8.8 (CUDA 12.9).
+// Everywhere else these fall back to a pair of 128-bit loads, which is
+// semantically identical and costs only the extra request.  The 256-bit form
+// additionally requires the address to be 32-byte aligned; the fallback needs
+// only 16.
+__device__ __forceinline__ void ld_global_nc_b32x8(uint32_t (&dst)[8], const void *src) {
+#if (defined __CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000) && (defined CUDA_VERSION) && \
+    (CUDA_VERSION >= 12090)
+  asm volatile("ld.global.nc.v8.b32 {%0,%1,%2,%3,%4,%5,%6,%7}, [%8];"
+               : "=r"(dst[0]), "=r"(dst[1]), "=r"(dst[2]), "=r"(dst[3]), "=r"(dst[4]), "=r"(dst[5]),
+                 "=r"(dst[6]), "=r"(dst[7])
+               : "l"(src));
+#elif (defined __CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+  const uint8_t *bytes = reinterpret_cast<const uint8_t *>(src);
+  asm volatile("ld.global.nc.v4.b32 {%0,%1,%2,%3}, [%4];"
+               : "=r"(dst[0]), "=r"(dst[1]), "=r"(dst[2]), "=r"(dst[3])
+               : "l"(bytes));
+  asm volatile("ld.global.nc.v4.b32 {%0,%1,%2,%3}, [%4];"
+               : "=r"(dst[4]), "=r"(dst[5]), "=r"(dst[6]), "=r"(dst[7])
+               : "l"(bytes + 16));
+#else
+  NVTE_DEVICE_ERROR("ld_global_nc_b32x8 is only supported on SM 8.0+.");
+#endif
+}
+
+// As above, but streaming the lines past L2 rather than letting them displace
+// resident data.  Equivalent to tagging the load with a `create_l2_policy_
+// evict_first(1.0)` hint; the 256-bit form does so without needing to
+// materialise the policy token.
+__device__ __forceinline__ void ld_global_nc_evict_first_b32x8(uint32_t (&dst)[8],
+                                                               const void *src) {
+#if (defined __CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000) && (defined CUDA_VERSION) && \
+    (CUDA_VERSION >= 12090)
+  asm volatile("ld.global.nc.L2::evict_first.v8.b32 {%0,%1,%2,%3,%4,%5,%6,%7}, [%8];"
+               : "=r"(dst[0]), "=r"(dst[1]), "=r"(dst[2]), "=r"(dst[3]), "=r"(dst[4]), "=r"(dst[5]),
+                 "=r"(dst[6]), "=r"(dst[7])
+               : "l"(src));
+#elif (defined __CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+  // The `.L2::evict_first` load qualifier is only valid on 256-bit accesses,
+  // so the 128-bit fallback expresses the same hint through an L2 policy.
+  const uint64_t policy = create_l2_policy_evict_first(1.0f);
+  const uint8_t *bytes = reinterpret_cast<const uint8_t *>(src);
+  asm volatile("ld.global.nc.L2::cache_hint.v4.b32 {%0,%1,%2,%3}, [%4], %5;"
+               : "=r"(dst[0]), "=r"(dst[1]), "=r"(dst[2]), "=r"(dst[3])
+               : "l"(bytes), "l"(policy));
+  asm volatile("ld.global.nc.L2::cache_hint.v4.b32 {%0,%1,%2,%3}, [%4], %5;"
+               : "=r"(dst[4]), "=r"(dst[5]), "=r"(dst[6]), "=r"(dst[7])
+               : "l"(bytes + 16), "l"(policy));
+#else
+  NVTE_DEVICE_ERROR("ld_global_nc_evict_first_b32x8 is only supported on SM 8.0+.");
+#endif
+}
+
+// As above, tagged with an L2 cache policy from `create_l2_policy_*`.
+__device__ __forceinline__ void ld_global_nc_b32x8(uint32_t (&dst)[8], const void *src,
+                                                   uint64_t l2_policy) {
+#if (defined __CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000) && (defined CUDA_VERSION) && \
+    (CUDA_VERSION >= 12090)
+  asm volatile("ld.global.nc.L2::cache_hint.v8.b32 {%0,%1,%2,%3,%4,%5,%6,%7}, [%8], %9;"
+               : "=r"(dst[0]), "=r"(dst[1]), "=r"(dst[2]), "=r"(dst[3]), "=r"(dst[4]), "=r"(dst[5]),
+                 "=r"(dst[6]), "=r"(dst[7])
+               : "l"(src), "l"(l2_policy));
+#elif (defined __CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+  const uint8_t *bytes = reinterpret_cast<const uint8_t *>(src);
+  asm volatile("ld.global.nc.L2::cache_hint.v4.b32 {%0,%1,%2,%3}, [%4], %5;"
+               : "=r"(dst[0]), "=r"(dst[1]), "=r"(dst[2]), "=r"(dst[3])
+               : "l"(bytes), "l"(l2_policy));
+  asm volatile("ld.global.nc.L2::cache_hint.v4.b32 {%0,%1,%2,%3}, [%4], %5;"
+               : "=r"(dst[4]), "=r"(dst[5]), "=r"(dst[6]), "=r"(dst[7])
+               : "l"(bytes + 16), "l"(l2_policy));
+#else
+  NVTE_DEVICE_ERROR("ld_global_nc_b32x8 is only supported on SM 8.0+.");
+#endif
+}
+
+// 128-bit global store tagged with an L2 cache policy.
+__device__ __forceinline__ void st_global_b32x4(void *dst, const uint32_t (&src)[4],
+                                                uint64_t l2_policy) {
+#if (defined __CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
+  asm volatile("st.global.L2::cache_hint.v4.b32 [%0], {%1,%2,%3,%4}, %5;"
+               :
+               : "l"(dst), "r"(src[0]), "r"(src[1]), "r"(src[2]), "r"(src[3]), "l"(l2_policy)
+               : "memory");
+#else
+  NVTE_DEVICE_ERROR("st_global_b32x4 is only supported on SM 9.0+.");
+#endif  // (defined __CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
+}
+
+// Non-coherent 128-bit global load tagged with an L2 cache policy.
+__device__ __forceinline__ void ld_global_nc_b32x4(uint32_t (&dst)[4], const void *src,
+                                                   uint64_t l2_policy) {
+#if (defined __CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
+  asm volatile("ld.global.nc.L2::cache_hint.v4.b32 {%0,%1,%2,%3}, [%4], %5;"
+               : "=r"(dst[0]), "=r"(dst[1]), "=r"(dst[2]), "=r"(dst[3])
+               : "l"(src), "l"(l2_policy));
+#else
+  NVTE_DEVICE_ERROR("ld_global_nc_b32x4 is only supported on SM 9.0+.");
+#endif  // (defined __CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
+}
+
+// 64-bit global store tagged with an L2 cache policy.
+__device__ __forceinline__ void st_global_b32x2(void *dst, const uint32_t (&src)[2],
+                                                uint64_t l2_policy) {
+#if (defined __CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
+  asm volatile("st.global.L2::cache_hint.v2.b32 [%0], {%1,%2}, %3;"
+               :
+               : "l"(dst), "r"(src[0]), "r"(src[1]), "l"(l2_policy)
+               : "memory");
+#else
+  NVTE_DEVICE_ERROR("st_global_b32x2 is only supported on SM 9.0+.");
+#endif  // (defined __CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
+}
+
+// Single-byte global store tagged with an L2 cache policy.  Scale bytes are
+// written one at a time by a subset of lanes, and tagging them with the same
+// policy as the bulk streams keeps every access from this kernel consistent.
+__device__ __forceinline__ void st_global_b8(void *dst, uint8_t value, uint64_t l2_policy) {
+#if (defined __CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
+  const uint16_t widened = value;
+  asm volatile("st.global.L2::cache_hint.b8 [%0], %1, %2;"
+               :
+               : "l"(dst), "h"(widened), "l"(l2_policy)
+               : "memory");
+#else
+  NVTE_DEVICE_ERROR("st_global_b8 is only supported on SM 9.0+.");
+#endif  // (defined __CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
+}
+
+// Bring one global cache line into L2 ahead of the demand load that needs it,
+// marked evict_last so it matches the policy the demand load will use.
+__device__ __forceinline__ void prefetch_l2_evict_last(const void *addr) {
+#if (defined __CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+  asm volatile("prefetch.global.L2::evict_last [%0];" : : "l"(addr));
+#else
+  NVTE_DEVICE_ERROR("prefetch_l2_evict_last is only supported on SM 8.0+.");
+#endif  // (defined __CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+}
+
+#endif //!__HIP_PLATFORM_AMD__
 }  // namespace ptx
 
 namespace {

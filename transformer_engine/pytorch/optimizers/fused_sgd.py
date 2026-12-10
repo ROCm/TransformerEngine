@@ -123,7 +123,7 @@ class FusedSGD(Optimizer):
         self.set_grad_none = set_grad_none
         if self.set_grad_none is not None:
             warnings.warn(
-                "set_grad_none kwarg in FusedAdam constructor is deprecated. "
+                "set_grad_none kwarg in FusedSGD constructor is deprecated. "
                 "Use set_to_none kwarg in zero_grad instead.",
                 DeprecationWarning,
             )
@@ -147,7 +147,7 @@ class FusedSGD(Optimizer):
             if set_to_none is not None and set_to_none != self.set_grad_none:
                 raise ValueError(
                     f"Called zero_grad with set_to_none={set_to_none}, "
-                    f"but FusedAdam was initialized with set_grad_none={self.set_grad_none}"
+                    f"but FusedSGD was initialized with set_grad_none={self.set_grad_none}"
                 )
             set_to_none = self.set_grad_none
         if set_to_none is None:
@@ -159,7 +159,7 @@ class FusedSGD(Optimizer):
                 for p in group["params"]:
                     p.grad = None
         else:
-            super().zero_grad()
+            super().zero_grad(set_to_none=False)
 
     def get_momentums(self, params):
         """Get momentum buffers of parameters. Create if needed.
@@ -295,20 +295,19 @@ class FusedSGD(Optimizer):
             for _, (launch_set, first_run) in enumerate(zip(launch_sets, first_runs)):
                 assert len(launch_set[0]) == len(launch_set[1])
                 assert len(launch_set[0]) == len(launch_set[2])
-                if len(launch_set[0]) > 0:
-                    multi_tensor_applier(
-                        self.multi_tensor_sgd,
-                        self._dummy_overflow_buf,
-                        launch_set,
-                        weight_decay,
-                        momentum,
-                        dampening,
-                        group["lr"],
-                        nesterov,
-                        first_run,
-                        self.wd_after_momentum,
-                        1.0 / self.most_recent_scale,
-                    )
+                multi_tensor_applier(
+                    self.multi_tensor_sgd,
+                    self._dummy_overflow_buf,
+                    launch_set,
+                    weight_decay,
+                    momentum,
+                    dampening,
+                    group["lr"],
+                    nesterov,
+                    first_run,
+                    self.wd_after_momentum,
+                    1.0 / self.most_recent_scale,
+                )
 
         self.most_recent_scale = 1.0
         self.scale_set_by_backward = False

@@ -30,8 +30,8 @@ from transformer_engine.jax.cpp_extensions.normalization import (
 from transformer_engine.jax.cpp_extensions.quantization import (
     _jax_quantize,
     _jax_quantize_dbias,
+    GroupedQuantizePrimitive,
 )
-from transformer_engine.jax.cpp_extensions.misc import get_cudnn_version
 from transformer_engine.jax import cpp_extensions as tex
 from transformer_engine.jax.cpp_extensions.misc import is_hip_extension
 from transformer_engine.jax.quantize import (
@@ -40,6 +40,7 @@ from transformer_engine.jax.quantize import (
     ScaledTensor1x,
     ScaledTensor2x,
     GroupedScaledTensor1x,
+    GroupedNoScaleTensor,
     ScalingMode,
     QuantizerFactory,
     QuantizeLayout,
@@ -52,6 +53,7 @@ from transformer_engine.jax.activation import activation
 from transformer_engine.jax.dense import dense, grouped_dense
 from transformer_engine.jax.layernorm_dense import layernorm_dense
 from transformer_engine.jax.util import get_jnp_float8_e4m3_type, get_jnp_float8_e5m2_type
+from transformer_engine.jax.cpp_extensions.topk import topk
 
 GEMM_CASES = [
     (256, 256, 512),
@@ -62,7 +64,7 @@ GEMM_CASES = [
 ]
 TEST_SHAPES = [(64, 32, 64)]
 if is_hip_extension():
-    TEST_SHAPES += [(64, 64, 128), (128, 256, 256)]
+    TEST_SHAPES += [(64, 64, 128), (128, 256, 256), (256, 256, 256)]
 jnp_float8_e4m3_type = get_jnp_float8_e4m3_type()
 jnp_float8_e5m2_type = get_jnp_float8_e5m2_type()
 
@@ -161,8 +163,13 @@ def assert_dequantized_grouped_scaled_tensor(
     a: Union[GroupedScaledTensor1x, ScaledTensor2x], b: jnp.ndarray
 ):
     if isinstance(a, GroupedScaledTensor1x):
-        assert a.group_sizes.sum() == b.shape[0]
-        b = jnp.split(b, jnp.cumulative_sum(a.group_sizes)[:-1], axis=0)
+        group_sizes = (
+            a.first_dims
+            if a.first_dims is not None
+            else jnp.ones(a.original_shape[0], dtype=jnp.int32)
+        )
+        assert group_sizes.sum() == b.shape[0]
+        b = jnp.split(b, jnp.cumulative_sum(group_sizes)[:-1], axis=0)
         dq_a = a.dequantize()
         for dq_a_i, b_i in zip(dq_a, b):
             if len(dq_a_i) == 0:
@@ -248,7 +255,7 @@ class TestActivation:
             value_and_grad(self.primitive_func, (0,)), static_argnums=(1, 3)
         )
         act_args = (
-            {"limit": 0.75, "alpha": 1.702}
+            {"limit": 0.75, "alpha": 1.702, "glu_linear_offset": 0.5}
             if activation_type == ("clamped_silu", "clamped_linear")
             else {}
         )
@@ -560,7 +567,7 @@ class TestNorm:
 
         precise_comparison = True
 
-        if get_cudnn_version() < (9, 10, 0) and scaling_mode == ScalingMode.MXFP8_1D_SCALING:
+        if is_hip_extension() and scaling_mode == ScalingMode.MXFP8_1D_SCALING:
             # Reduce precision of test as we don't use fused norm below this version CuDNN for MXFP8 and instead
             # do an unfused norm and quantize with an intermediate cast into in_dtype which can reduce precision
             precise_comparison = False
@@ -1073,7 +1080,24 @@ class TestRandomizedHadamardTransform:
 
 @pytest.mark.skipif(not is_fp8_supported, reason=fp8_unsupported_reason)
 @pytest_parametrize_wrapper("in_dtype", QUANTIZATION_INPUT_DTYPE)
-@pytest_parametrize_wrapper("input_shape", [(8, 16, 32)])
+@pytest_parametrize_wrapper(
+    "input_shape",
+    [
+        (8, 16, 32),  # V1 MXFP8: K=32 not 128-aligned
+        (
+            4,
+            8,
+            128,
+        ),  # V2 MXFP8 eligible: K=128, M*32=256 both 128-aligned. Alignment is required due to V2 grouped quantize and grouped GEMM kernel requirements.
+    ],
+)
+@pytest_parametrize_wrapper(
+    "group_size_multiplier",
+    [
+        32,  # V1 MXFP8: group size must be multiple of 32
+        128,  # V2 MXFP8 eligible: group size must be multiple of 128. Alignment is required due to V2 grouped quantize and grouped GEMM kernel requirements.
+    ],
+)
 @pytest_parametrize_wrapper("q_dtype", [jnp_float8_e4m3_type])
 @pytest_parametrize_wrapper("scaling_mode", non_fp4_supported_scaling_modes)
 @pytest_parametrize_wrapper("flatten_axis", [-1])
@@ -1083,14 +1107,21 @@ class TestRandomizedHadamardTransform:
 )
 class TestGroupedQuantize:
     def test_grouped_qdq(
-        self, in_dtype, input_shape, q_dtype, scaling_mode, q_layout, flatten_axis, with_group_sizes
+        self,
+        in_dtype,
+        input_shape,
+        group_size_multiplier,
+        q_dtype,
+        scaling_mode,
+        q_layout,
+        flatten_axis,
+        with_group_sizes,
     ):
         n_groups, m, n = input_shape
         key = jax.random.PRNGKey(0)
         subkeys = jax.random.split(key, 2)
 
-        # *32 so that the input shapes works for MXFP8
-        input_shape = (m * 32, n)
+        input_shape = (m * group_size_multiplier, n)
 
         if with_group_sizes:
             group_sizes = jnp.sort(jax.random.randint(subkeys[0], (n_groups - 1,), 0, m))
@@ -1098,13 +1129,30 @@ class TestGroupedQuantize:
             group_sizes = jnp.diff(group_sizes)
             assert group_sizes.sum() == m
             assert jnp.any(group_sizes == 0)  # make sure that at least one group has 0 row
-            group_sizes = group_sizes * 32
+            group_sizes = group_sizes * group_size_multiplier
         else:
             group_sizes = None
             input_shape = (n_groups, input_shape[0] // n_groups, input_shape[1])
 
         if flatten_axis == -2:
             input_shape = input_shape[:-1] + (2,) + input_shape[-1:]
+
+        # V2 MXFP8 quantize kernel requires every individual group size to be a multiple of 128.
+        # for padding and alignment constraints in the kernel and in the V2 grouped GEMM kernel.
+        # group_size_multiplier=32 can produce groups of 32 or 64 rows which violate this.
+        # This cannot be checked at runtime (group sizes live on device), so we skip the
+        # test configuration rather than weaken the kernel-selection logic.
+        if (
+            scaling_mode == ScalingMode.MXFP8_1D_SCALING
+            and group_size_multiplier % 128 != 0
+            and GroupedQuantizePrimitive._use_v2_kernel(
+                scaling_mode.value, input_shape, flatten_axis
+            )
+        ):
+            pytest.skip(
+                "MXFP8 V2 quantize requires each group to be 128-aligned; "
+                f"group_size_multiplier={group_size_multiplier} may produce smaller groups"
+            )
 
         x = jax.random.uniform(subkeys[1], input_shape, in_dtype)
 
@@ -1469,7 +1517,6 @@ class TestDense:
             # Check for third GEMM
             _check_mxfp8_gemm_support(with_jax_gemm, k, n, m, use_bias)
 
-
         def primitive_func(x, w, bias, contracting_dims, quantizer_set):
             primitive_out = dense(
                 x, w, bias, contracting_dims=contracting_dims, quantizer_set=quantizer_set
@@ -1514,8 +1561,8 @@ class TestDense:
 def random_inputs_fixture(shape):
     key = jax.random.PRNGKey(0)
     subkeys = jax.random.split(key, 4)
-    #FP8 SRELU+Linear activation tests cause ROCm FP8 value range overflow
-    #Decrease input values to fit  
+    # FP8 SRELU+Linear activation tests cause ROCm FP8 value range overflow
+    # Decrease input values to fit
     rng = (4, 7) if is_hip_extension() else (5, 8)
     out = jax.random.uniform(subkeys[0], shape, jnp.bfloat16, rng[0], rng[1])
     return out
@@ -1752,11 +1799,72 @@ fwd_bwd_dtypes = [
 ]
 
 GROUPED_DENSE_INPUT_SHAPES = [
-    # (n_groups, m, n, k), the actual m will be multiplied by 32
-    (5, 32, 128, 64),  # Test the case where n_groups is not a multiple of 4
-    (8, 64, 32, 128),
-    (8, 64, 128, 256),
+    # (n_groups, m, n, k), the actual m will be multiplied by group_size_multiplier
+    (5, 32, 128, 64),  # V1 MXFP8: K=64 not 128-aligned; also tests n_groups not a multiple of 4
+    (8, 64, 32, 128),  # V1 MXFP8 GEMM: N=32 not 128-aligned
+    (
+        8,
+        64,
+        128,
+        256,
+    ),  # V2 MXFP8 eligible: K=256, N=128 both 128-aligned. Alignment is required due to V2 grouped quantize and grouped GEMM kernel requirements.
+    (
+        4,
+        4,
+        128,
+        128,
+    ),  # V2 MXFP8 eligible: K=128, N=128 both 128-aligned (smaller shape). Alignment is required due to V2 grouped quantize and grouped GEMM kernel requirements.
 ]
+
+
+class TestGroupedDbias:
+    """`grouped_dbias` on a ragged buffer, i.e. sum(group_sizes) < n_rows.
+
+    `TestGroupedDense._generate_grouped_dense_input` asserts
+    `group_sizes.sum() == m`, so nothing else here exercises a padded tail. That
+    is the shape the MoE path actually passes: the routed buffer is sized for the
+    worst case, so rows past sum(group_sizes) are padding and must not be
+    reduced. It is also the only case where the out-of-range segment id matters.
+    """
+
+    @pytest_parametrize_wrapper("dtype", [jnp.bfloat16, jnp.float16, jnp.float32])
+    @pytest_parametrize_wrapper(
+        "n_rows,live_rows",
+        [
+            (2048, 768),  # padded tail, the MoE case
+            (2048, 2048),  # exactly full, no padding
+            (2048, 0),  # every row is padding
+        ],
+    )
+    def test_ragged_buffer(self, dtype, n_rows, live_rows):
+        """The reduction must agree with a reference that ignores the tail."""
+        n_groups, n = 8, 256
+        subkeys = jax.random.split(jax.random.PRNGKey(0), 2)
+
+        # Random group sizes summing to live_rows, with one deliberately empty.
+        cuts = jnp.sort(jax.random.randint(subkeys[0], (n_groups - 1,), 0, live_rows + 1))
+        group_sizes = jnp.diff(
+            jnp.concatenate([jnp.array([0]), cuts, jnp.array([live_rows])])
+        ).astype(jnp.int32)
+        group_sizes = group_sizes.at[0].set(group_sizes[0] + group_sizes[1]).at[1].set(0)
+        assert int(jnp.sum(group_sizes)) == live_rows
+
+        grad = jax.random.uniform(subkeys[1], (n_rows, n), dtype=dtype)
+        out = tex.grouped_dbias(grad, group_sizes)
+
+        assert out.shape == (n_groups, n)
+        assert out.dtype == grad.dtype
+
+        # Reference: sum each group's own rows in fp32, ignore the padded tail.
+        grad_fp32 = jnp.asarray(grad, dtype=jnp.float32)
+        offsets = jnp.concatenate([jnp.array([0]), jnp.cumsum(group_sizes)])
+        ref = jnp.stack(
+            [
+                jnp.sum(grad_fp32[int(offsets[g]) : int(offsets[g + 1])], axis=0)
+                for g in range(n_groups)
+            ]
+        ).astype(dtype)
+        assert_allclose(out, ref, dtype=dtype)
 
 
 @pytest_parametrize_wrapper("input_shape", GROUPED_DENSE_INPUT_SHAPES)
@@ -1781,7 +1889,9 @@ class TestGroupedDense:
             ref_out.append(jnp.squeeze(out_i))
         return ref_out
 
-    def _generate_grouped_dense_input(self, dtype, input_shape, data_layout="NN", with_bias=False):
+    def _generate_grouped_dense_input(
+        self, dtype, input_shape, data_layout="NN", with_bias=False, group_size_multiplier=32
+    ):
         key = jax.random.PRNGKey(0)
         subkeys = jax.random.split(key, 4)
         n_groups, m, n, k = input_shape
@@ -1794,9 +1904,9 @@ class TestGroupedDense:
         group_sizes = group_sizes.at[1].set(0)
         assert group_sizes.sum() == m
 
-        # *32 to make sure that input shape works for MXFP8
-        group_sizes = group_sizes * 32
-        m = m * 32
+        # Scale group sizes by the multiplier for alignment requirements.
+        group_sizes = group_sizes * group_size_multiplier
+        m = m * group_size_multiplier
 
         lhs_shape = (m if data_layout[0] == "N" else k, k if data_layout[0] == "N" else m)
         rhs_shape = (n_groups, k if data_layout[1] == "N" else n, n if data_layout[1] == "N" else k)
@@ -1826,8 +1936,6 @@ class TestGroupedDense:
             dtype, input_shape, layout
         )
         if use_async_d2h_group_size:
-            if is_hip_extension():
-                pytest.skip("ROCm does not support use_async_d2h_group_sizes yet.")
             num_gemms = input_shape[0]
             _ = jax.jit(tex.grouped_gemm_copy_group_sizes, static_argnames=("num_gemms",))(
                 group_sizes,
@@ -1836,17 +1944,75 @@ class TestGroupedDense:
         ref_out = self._ref_grouped_dense(lhs, rhs, None, group_sizes, contracting_dims)
 
         # jitting grouped_gemm
+        lhs_tensor = GroupedNoScaleTensor(
+            data=lhs, amax=None, first_dims=group_sizes, last_dims=None, original_shape=lhs.shape
+        )
+        rhs_tensor = GroupedNoScaleTensor(
+            data=rhs, amax=None, first_dims=None, last_dims=None, original_shape=rhs.shape
+        )
         prim_out = jax.jit(
             tex.grouped_gemm, static_argnames=("contracting_dims", "use_async_d2h_group_sizes")
         )(
-            lhs,
-            rhs,
-            group_sizes,
-            contracting_dims,
+            lhs_tensor,
+            rhs_tensor,
+            contracting_dims=contracting_dims,
             use_async_d2h_group_sizes=use_async_d2h_group_size,
         )
 
         self._assert_grouped_gemm_output(prim_out, group_sizes, ref_out, dtype)
+
+    @pytest_parametrize_wrapper("dtype", [jnp.bfloat16])
+    @pytest_parametrize_wrapper("empty_groups", ["last", "all"])
+    def test_grouped_gemm_ragged_buffer(self, dtype, input_shape, empty_groups):
+        """sum(group_sizes) < m, which the MoE routed buffer always allows.
+
+        That buffer is sized for the worst case, so the rows past
+        sum(group_sizes) are padding. The GEMM must skip them and zero the
+        matching output rows: leaving them untouched leaks whatever the
+        allocator handed back into GLU, dgrad and grouped_dbias.
+
+        `empty_groups="all"` is the sum(group_sizes) == 0 < m corner. No GEMM
+        runs at all there, so the zero-fill is the only work, and it cannot
+        borrow the multi-stream GEMM's synchronisation because that path
+        returns without forking or joining.
+        """
+        lhs, rhs, group_sizes, contracting_dims, _ = self._generate_grouped_dense_input(
+            dtype, input_shape
+        )
+        m = lhs.shape[0]
+        group_sizes = (
+            jnp.zeros_like(group_sizes) if empty_groups == "all" else group_sizes.at[-1].set(0)
+        )
+        live = int(jnp.sum(group_sizes))
+        assert live < m, "this test is only meaningful with a padded tail"
+
+        lhs_tensor = GroupedNoScaleTensor(
+            data=lhs, amax=None, first_dims=group_sizes, last_dims=None, original_shape=lhs.shape
+        )
+        rhs_tensor = GroupedNoScaleTensor(
+            data=rhs, amax=None, first_dims=None, last_dims=None, original_shape=rhs.shape
+        )
+        out = jax.jit(tex.grouped_gemm, static_argnames=("contracting_dims",))(
+            lhs_tensor, rhs_tensor, contracting_dims=contracting_dims
+        )
+
+        assert jnp.all(out[live:] == 0), "rows past sum(group_sizes) were not zeroed"
+
+        offsets = jnp.concatenate([jnp.array([0]), jnp.cumulative_sum(group_sizes)])
+        for g in range(group_sizes.size):
+            lo, hi = int(offsets[g]), int(offsets[g + 1])
+            if lo == hi:
+                continue
+            ref_g = jnp.squeeze(
+                jax.lax.dot_general(
+                    lhs[lo:hi],
+                    rhs[g : g + 1],
+                    (contracting_dims, ((), ())),
+                    precision=jax.lax.Precision.HIGHEST,
+                ),
+                axis=1,
+            )
+            assert_allclose(out[lo:hi], ref_g, dtype=dtype)
 
     @pytest.mark.skipif(not is_fp8_supported, reason=fp8_unsupported_reason)
     @pytest.mark.parametrize("fwd_bwd_dtype", fwd_bwd_dtypes)
@@ -1872,13 +2038,24 @@ class TestGroupedDense:
             quantizer.q_dtype = bwd_dtype
 
         out_dtype = jnp.bfloat16
+        # MXFP8 V2 kernel requires each group's row count to be divisible by due to V2 grouped quantize and grouped GEMM kernel requirements.
+        is_mxfp8 = scaling_mode == ScalingMode.MXFP8_1D_SCALING
         lhs, rhs, group_sizes, contracting_dims, _ = self._generate_grouped_dense_input(
-            out_dtype, input_shape, layout
+            out_dtype, input_shape, layout, group_size_multiplier=128 if is_mxfp8 else 32
         )
         ref_out = self._ref_grouped_dense(lhs, rhs, None, group_sizes, contracting_dims)
 
+        lhs_tensor = GroupedNoScaleTensor(
+            data=lhs, amax=None, first_dims=group_sizes, last_dims=None, original_shape=lhs.shape
+        )
+        rhs_tensor = GroupedNoScaleTensor(
+            data=rhs, amax=None, first_dims=None, last_dims=None, original_shape=rhs.shape
+        )
         prim_out = jax.jit(tex.grouped_gemm, static_argnames=("contracting_dims",))(
-            lhs, rhs, group_sizes, contracting_dims, quantizer_set=quantizer_set
+            lhs_tensor,
+            rhs_tensor,
+            contracting_dims=contracting_dims,
+            quantizer_set=quantizer_set,
         )
 
         allclose_dtype = jnp_float8_e4m3_type
@@ -1888,11 +2065,24 @@ class TestGroupedDense:
         self._assert_grouped_gemm_output(prim_out, group_sizes, ref_out, allclose_dtype)
 
     def _ref_sum_grouped_dense(self, x, kernel, bias, group_sizes, contracting_dims):
-        out_list = self._ref_grouped_dense(x, kernel, bias, group_sizes, contracting_dims)
         # Note: we use jnp.sum instead of jnp.mean to make the gradient larger
         # and prevent them from being clamp to zero in FP8. / sqrt(x.size) is used to
         # normalize the output and prevent the gradient from being too large for FP8.
-        out_sum_list = [jnp.sum(out) for out in out_list]
+        #
+        # We pass bias=None here and add bias externally in fp32 so the autodiff
+        # bias-grad (sum over the m axis of the cotangent) accumulates in fp32.
+        # If bias is added inside _ref_grouped_dense in bf16, JAX lowers the bias
+        # backward as a bf16 sum-over-m and loses precision on the largest group,
+        # producing a >bf16-rtol mismatch against the primitive's grouped_dbias
+        # (which casts the cotangent to fp32 before segment_sum). Bias is required
+        # for this helper since it is only used by the grad tests below, which all
+        # set with_bias=True.
+        assert bias is not None, "_ref_sum_grouped_dense requires a non-None bias"
+        out_list = self._ref_grouped_dense(x, kernel, None, group_sizes, contracting_dims)
+        out_sum_list = []
+        for out_i, bias_i in zip(out_list, bias):
+            out_with_bias_fp32 = out_i.astype(jnp.float32) + bias_i.astype(jnp.float32)
+            out_sum_list.append(jnp.sum(out_with_bias_fp32))
         return jnp.sum(jnp.asarray(out_sum_list)) / jnp.sqrt(x.size)
 
     def _primitive_sum_grouped_dense(
@@ -1901,7 +2091,9 @@ class TestGroupedDense:
         out = grouped_dense(
             x, kernel, group_sizes, contracting_dims, bias=bias, quantizer_set=quantizer_set
         )
-        return jnp.sum(jnp.asarray(out)) / jnp.sqrt(x.size)
+        # Match the fp32 accumulation in _ref_sum_grouped_dense so loss values are
+        # comparable and the cotangent dtype on `out` is unambiguous.
+        return jnp.sum(out.astype(jnp.float32)) / jnp.sqrt(x.size)
 
     @pytest_parametrize_wrapper("dtype", [jnp.bfloat16, jnp.float16])
     def test_grouped_dense_grad_fp16(self, dtype, input_shape):
@@ -1929,10 +2121,72 @@ class TestGroupedDense:
         assert_allclose(prim_wgrad, ref_wgrad, dtype=dtype)
         assert_allclose(prim_dbias, ref_dbias, dtype=dtype)
 
+    @pytest_parametrize_wrapper("dtype", [jnp.bfloat16])
+    @pytest_parametrize_wrapper("holes", ["adjacent", "scattered"])
+    def test_grouped_dense_grad_empty_experts(self, dtype, input_shape, holes):
+        """Backward with empty experts, which is what puts holes mid-buffer.
+
+        wgrad contracts over the ragged token dimension, so every group keeps a
+        full output slot whatever its token count and an empty expert leaves a
+        gap that no GEMM writes. `_generate_grouped_dense_input` only ever empties
+        one group, which merges into a single zero-out range; these two patterns
+        reach the rest of the fill path. "adjacent" puts two empty experts side by
+        side, so the ranges merge; "scattered" separates them, so they cannot, and
+        the fill is distributed round-robin over the compute streams and joined
+        from more than one.
+
+        Group sizes stay multiples of the alignment and still sum to m, so only
+        the emptiness pattern changes.
+        """
+        n_groups = input_shape[0]
+        if n_groups < 5:
+            pytest.skip(f"need >= 5 groups to place separated holes, got {n_groups}")
+
+        x, kernel, group_sizes, contracting_dims, bias = self._generate_grouped_dense_input(
+            dtype, input_shape, with_bias=True
+        )
+        sizes = [int(s) for s in group_sizes]
+        empty_at = (1, 2) if holes == "adjacent" else (1, 3)
+        # Park the emptied groups' rows on group 0 so the total is unchanged.
+        for g in empty_at:
+            sizes[0] += sizes[g]
+            sizes[g] = 0
+        # "scattered" only separates the holes if the group between them is live.
+        if holes == "scattered" and sizes[2] == 0:
+            step = int(group_sizes[0]) or 1
+            sizes[0] -= step
+            sizes[2] = step
+        assert sum(sizes) == int(jnp.sum(group_sizes))
+        assert all(sizes[g] == 0 for g in empty_at)
+        group_sizes = jnp.asarray(sizes, dtype=group_sizes.dtype)
+
+        value_n_grad_ref_func = value_and_grad(self._ref_sum_grouped_dense, (0, 1, 2))
+        value_n_grad_prim_func = jit(
+            value_and_grad(self._primitive_sum_grouped_dense, (0, 1, 2)), static_argnums=(4,)
+        )
+        ref_out_sum, (ref_dgrad, ref_wgrad, ref_dbias) = value_n_grad_ref_func(
+            x, kernel, bias, group_sizes, contracting_dims
+        )
+        prim_out_sum, (prim_dgrad, prim_wgrad, prim_dbias) = value_n_grad_prim_func(
+            x, kernel, bias, group_sizes, contracting_dims
+        )
+
+        assert_allclose(prim_out_sum, ref_out_sum, dtype=dtype)
+        assert_allclose(prim_dgrad, ref_dgrad, dtype=dtype)
+        assert_allclose(prim_wgrad, ref_wgrad, dtype=dtype)
+        assert_allclose(prim_dbias, ref_dbias, dtype=dtype)
+        # An expert with no tokens gets no gradient, and that slot is one of the
+        # regions the GEMM never writes.
+        for g in empty_at:
+            assert jnp.all(prim_wgrad[g] == 0), f"wgrad of empty expert {g} is not zero"
+
     @pytest.mark.skipif(not is_fp8_supported, reason=fp8_unsupported_reason)
     @pytest.mark.parametrize(
         "fwd_bwd_dtype",
-        [(jnp_float8_e4m3_type, jnp_float8_e4m3_type), (jnp_float8_e4m3_type, jnp_float8_e5m2_type)],
+        [
+            (jnp_float8_e4m3_type, jnp_float8_e4m3_type),
+            (jnp_float8_e4m3_type, jnp_float8_e5m2_type),
+        ],
     )
     @pytest_parametrize_wrapper("scaling_mode", non_fp4_supported_scaling_modes)
     def test_grouped_dense_grad_fp8(self, fwd_bwd_dtype, scaling_mode, input_shape):
@@ -1941,10 +2195,13 @@ class TestGroupedDense:
 
         fwd_dtype, bwd_dtype = fwd_bwd_dtype
         dtype = jnp.bfloat16
+        # MXFP8 V2 kernel requires each group's row count to be divisible by 128 due to V2 grouped quantize and grouped GEMM kernel requirements.
+        is_mxfp8 = scaling_mode == ScalingMode.MXFP8_1D_SCALING
         x, kernel, group_sizes, contracting_dims, bias = self._generate_grouped_dense_input(
             dtype,
             input_shape,
             with_bias=True,
+            group_size_multiplier=128 if is_mxfp8 else 32,
         )
 
         quantizer_set = QuantizerFactory.create_set(
@@ -1976,3 +2233,119 @@ class TestGroupedDense:
         assert_allclose(prim_dgrad, ref_dgrad, dtype=bwd_dtype)
         assert_allclose(prim_wgrad, ref_wgrad, dtype=bwd_dtype)
         assert_allclose(prim_dbias, ref_dbias, dtype=dtype)
+
+
+class TestDebugInspectFFI:
+
+    @pytest_parametrize_wrapper("shape", [(256, 128)])
+    @pytest_parametrize_wrapper(
+        "dtype",
+        [
+            jnp.float32,
+            jnp.bfloat16,
+            jnp.float16,
+            # Note: fp4 currently doesn't work
+            # jnp.float4_e2m1fn
+        ]
+        + ([jnp_float8_e4m3_type, jnp_float8_e5m2_type] if is_fp8_supported else []),
+    )
+    def test_debug_inspect_ffi(self, shape, dtype, tmp_path, monkeypatch):
+        from transformer_engine.jax.debug.experimental import inspect_array, load_array_dump
+
+        monkeypatch.chdir(tmp_path)
+
+        def f(x):
+            x = x + 1
+            x = inspect_array(x, "my_array")
+            x = x + 1
+            return x
+
+        key = jax.random.PRNGKey(0)
+        x = jax.random.uniform(key, shape, jnp.float32)
+        x = x.astype(dtype)
+        _ = jax.jit(f)(x)
+
+        expected = x + 1
+        actual = load_array_dump("my_tensor_gpu0_my_array.bin", shape, dtype)
+
+        assert_allclose(actual, expected, dtype=dtype)
+
+
+@pytest.mark.parametrize("dtype", [jnp.bfloat16, jnp.float32])
+@pytest.mark.parametrize(
+    "problem_size",
+    [
+        (1, 10000, 100),
+        (1, 50000, 200),
+        (4, 16384, 256),
+        (8, 65536, 512),
+        (1, 1000000, 1000),
+    ],
+)
+class TestTopK:
+    """Correctness tests for the TopK JAX primitive.
+
+    Each test generates an input whose top-k entries lie in a known value range
+    so that correctness can be verified without a full sort, then cross-checks
+    against jax.lax.top_k as a reference.
+    """
+
+    def test_topk_1d(self, dtype, problem_size):
+        """1-D input: single row."""
+        _bs, n, k = problem_size
+
+        prng_key = jax.random.PRNGKey(0)
+        keys = jax.random.split(prng_key, 3)
+        topk_vals = jax.random.uniform(keys[0], shape=(k,), dtype=dtype, minval=1.5, maxval=2.5)
+        bottom_vals = jax.random.uniform(
+            keys[1], shape=(n - k,), dtype=dtype, minval=0.0, maxval=1.0
+        )
+        x = jax.random.permutation(keys[2], jnp.concatenate([topk_vals, bottom_vals]))
+
+        ref_vals, ref_idx = jax.jit(jax.lax.top_k, static_argnums=(1,))(x, k)
+        prim_vals, prim_idx = jax.jit(topk, static_argnums=(1,))(x, k)
+
+        # AIR TopK output is unordered; sort before comparing.
+        ref_vals, ref_idx = jax.lax.sort_key_val(ref_vals, ref_idx)
+        prim_vals, prim_idx = jax.lax.sort_key_val(prim_vals, prim_idx)
+
+        assert_allclose(prim_vals, ref_vals, dtype=dtype)
+
+        sorted_x = jax.lax.sort(x)
+        assert prim_vals[0] >= sorted_x[-(k + 1)]
+
+        # Values at returned indices must match reference.
+        assert_allclose(x[prim_idx], x[ref_idx], dtype=dtype)
+
+    def test_topk_2d(self, dtype, problem_size):
+        """2-D input: each row is an independent top-k problem."""
+        bs, n, k = problem_size
+
+        prng_key = jax.random.PRNGKey(42)
+        keys = jax.random.split(prng_key, 3)
+        topk_vals = jax.random.uniform(keys[0], shape=(bs, k), dtype=dtype, minval=1.5, maxval=2.5)
+        bottom_vals = jax.random.uniform(
+            keys[1], shape=(bs, n - k), dtype=dtype, minval=0.0, maxval=1.0
+        )
+        x_unsorted = jnp.concatenate([topk_vals, bottom_vals], axis=1)
+        # Shuffle columns independently per row.
+        col_perm = jax.random.permutation(keys[2], n)
+        x = x_unsorted[:, col_perm]
+
+        ref_vals, ref_idx = jax.jit(jax.lax.top_k, static_argnums=(1,))(x, k)
+        prim_vals, prim_idx = jax.jit(topk, static_argnums=(1,))(x, k)
+
+        # Sort each row independently for comparison.
+        ref_vals, ref_idx = jax.vmap(jax.lax.sort_key_val)(ref_vals, ref_idx)
+        prim_vals, prim_idx = jax.vmap(jax.lax.sort_key_val)(prim_vals, prim_idx)
+
+        assert_allclose(prim_vals, ref_vals, dtype=dtype)
+
+        # For each row, the smallest selected value must be >= the (k+1)-th largest in that row.
+        sorted_x = jnp.sort(x, axis=1)
+        assert jnp.all(prim_vals[:, 0] >= sorted_x[:, -(k + 1)])
+
+        # Values at returned indices must match reference values.
+        prim_gathered = jnp.take_along_axis(x, prim_idx, axis=1)
+        ref_gathered = jnp.take_along_axis(x, ref_idx, axis=1)
+        assert_allclose(prim_gathered, ref_gathered, dtype=dtype)

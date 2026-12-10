@@ -1,5 +1,5 @@
 # This file was modified for portability to AMDGPU
-# Copyright (c) 2025-2026, Advanced Micro Devices, Inc. All rights reserved
+# Copyright (c) 2025-2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2022-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 #
 # See LICENSE for license information.
@@ -19,6 +19,16 @@ class MultiTensorApply:  # pylint: disable=too-few-public-methods
             for j, t in enumerate(ts):
                 if isinstance(t, DTensor):
                     tensor_lists[i][j] = t._local_tensor.data if IS_HIP_EXTENSION else t._local_tensor
+
+        if any(len(tensors) != len(tensor_lists[0]) for tensors in tensor_lists):
+            raise RuntimeError("Expected aligned multi-tensor lists.")
+
+        keep_slot = [tensor.numel() > 0 for tensor in tensor_lists[0]]
+        for i, tensors in enumerate(tensor_lists):
+            tensor_lists[i] = [tensor for tensor, keep in zip(tensors, keep_slot) if keep]
+
+        if not tensor_lists[0]:
+            return None
 
         return op(self.chunk_size, noop_flag_buffer, tensor_lists, *args)
 

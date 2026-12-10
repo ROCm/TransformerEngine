@@ -1,3 +1,5 @@
+# This file was modified for portability to AMDGPU
+# Copyright (c) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2022-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 #
 # See LICENSE for license information.
@@ -8,12 +10,17 @@ import os
 import pathlib
 import pytest
 import torch
+from torch.utils.cpp_extension import IS_HIP_EXTENSION
 import transformer_engine.pytorch as te
 from transformer_engine.common.recipe import Float8BlockScaling
 from transformer_engine.pytorch.constants import TE_DType
 from transformer_engine.pytorch import (
     Float8BlockQuantizer,
     get_device_compute_capability,
+)
+from transformer_engine.pytorch.utils import (
+    get_torch_float8_e4m3_type,
+    get_torch_float8_e5m2_type,
 )
 from references.blockwise_quantizer_reference import (
     BlockwiseQuantizerReference,
@@ -23,6 +30,9 @@ from test_float8_current_scaling_exact import (
     TestFP8RecipeLinearBase,
     TestFP8RecipeLayerNormLinearBase,
 )
+
+fp8_e4m3_type = get_torch_float8_e4m3_type()
+fp8_e5m2_type = get_torch_float8_e5m2_type()
 
 # read env variable NVTE_TEST_FLOAT8_BLOCK_SCALING_EXACT_TENSOR_DUMP_DIR to override the default tensor dump directory
 TENSOR_DUMP_DIR = pathlib.Path(__file__).resolve().parent.parent.parent / "tensor_dumps"
@@ -213,7 +223,7 @@ def check_quantization_block_tiling_versus_reference(
     ],
 )
 @pytest.mark.parametrize("x_dtype", [torch.float32, torch.bfloat16], ids=str)
-@pytest.mark.parametrize("quant_dtype", [torch.float8_e4m3fn, torch.float8_e5m2], ids=str)
+@pytest.mark.parametrize("quant_dtype", [fp8_e4m3_type, fp8_e5m2_type], ids=str)
 @pytest.mark.parametrize("eps", [0], ids=["eps_0"])
 @pytest.mark.parametrize(
     "return_transpose", [True, False], ids=["quantize_transpose", "quantize_only"]
@@ -248,7 +258,7 @@ def test_quantization_block_tiling_versus_reference(
     ],
 )
 @pytest.mark.parametrize("x_dtype", [torch.float32, torch.bfloat16], ids=str)
-@pytest.mark.parametrize("quant_dtype", [torch.float8_e4m3fn, torch.float8_e5m2], ids=str)
+@pytest.mark.parametrize("quant_dtype", [fp8_e4m3_type, fp8_e5m2_type], ids=str)
 @pytest.mark.parametrize("eps", [0], ids=["eps_0"])
 @pytest.mark.parametrize(
     "return_transpose", [True, False], ids=["quantize_transpose", "quantize_only"]
@@ -279,7 +289,7 @@ def test_quantization_block_tiling_versus_reference_fp32_scales(
     ],
 )
 @pytest.mark.parametrize("x_dtype", [torch.float32, torch.bfloat16], ids=str)
-@pytest.mark.parametrize("quant_dtype", [torch.float8_e4m3fn, torch.float8_e5m2], ids=str)
+@pytest.mark.parametrize("quant_dtype", [fp8_e4m3_type, fp8_e5m2_type], ids=str)
 @pytest.mark.parametrize("eps", [0], ids=["eps_0"])
 @pytest.mark.parametrize("pow_2_scales", [True, False], ids=["pow2scales", "fp32scales"])
 @pytest.mark.parametrize("tile_size", [(128, 128)])
@@ -391,7 +401,8 @@ class TestFP8BlockScalingRecipeLinear(TestFP8RecipeLinearBase):
     @pytest.mark.parametrize(
         "batch_size, hidden_size, out_size",
         [
-            (16, 256, 128),
+            # batch_size is the wgrad K; ROCm blockwise FP8 GEMMs require K % 128 == 0.
+            (128 if IS_HIP_EXTENSION else 16, 256, 128),
         ],
     )
     @pytest.mark.parametrize("dtype", [torch.bfloat16], ids=["bf16"])
@@ -451,7 +462,8 @@ class TestFP8BlockScalingRecipeLayerNormLinear(TestFP8RecipeLayerNormLinearBase)
     @pytest.mark.parametrize(
         "batch_size, hidden_size, out_size",
         [
-            (16, 256, 128),
+            # batch_size is the wgrad K; ROCm blockwise FP8 GEMMs require K % 128 == 0.
+            (128 if IS_HIP_EXTENSION else 16, 256, 128),
         ],
     )
     @pytest.mark.parametrize("dtype", [torch.bfloat16], ids=["bf16"])
@@ -502,3 +514,33 @@ class TestFP8BlockScalingRecipeLayerNormLinear(TestFP8RecipeLayerNormLinearBase)
             recipe1_golden_tensors=None,
             recipe2_golden_tensors=fp8_zero_tolerance_tensor_dumps_recipe2,
         )
+
+
+@pytest.mark.skipif(
+    not IS_HIP_EXTENSION, reason="ROCm-only: blockwise FP8 GEMMs reject K % 128 != 0"
+)
+@pytest.mark.skipif(not recipe_available, reason=reason_for_no_recipe)
+@pytest.mark.parametrize("module_type", ["Linear", "LayerNormLinear"])
+@pytest.mark.parametrize(
+    "tokens, in_features, out_features",
+    [
+        pytest.param(128, 192, 128, id="fprop_K192"),  # fprop K = in_features
+        pytest.param(128, 64, 128, id="fprop_K64"),
+        pytest.param(128, 128, 192, id="dgrad_K192"),  # dgrad K = out_features
+        pytest.param(192, 128, 128, id="wgrad_K192"),  # wgrad K = tokens
+    ],
+)
+def test_blockwise_gemm_rejects_k_not_multiple_of_128(
+    module_type: str, tokens: int, in_features: int, out_features: int
+) -> None:
+    """ROCm blockwise FP8 GEMMs raise instead of computing when K % 128 != 0."""
+    module_cls = te.Linear if module_type == "Linear" else te.LayerNormLinear
+    layer = module_cls(in_features, out_features, params_dtype=torch.bfloat16, device="cuda")
+    # requires_grad so that the backward runs the dgrad GEMM.
+    x = torch.randn(tokens, in_features, dtype=torch.bfloat16, device="cuda", requires_grad=True)
+    # Explicit None: an inherited NVTE_BACKWARD_OVERRIDE would skip the FP8 backward GEMMs.
+    fp8_recipe = Float8BlockScaling(backward_override=None)
+    with pytest.raises(RuntimeError, match="must be multiple of 128 for blockwise FP8 scaling"):
+        with te.autocast(enabled=True, recipe=fp8_recipe):
+            y = layer(x)
+        y.sum().backward()

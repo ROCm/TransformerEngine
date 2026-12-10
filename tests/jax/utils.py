@@ -28,9 +28,13 @@ from transformer_engine.jax.attention import (
     canonicalize_attn_mask_type,
     make_swa_mask,
 )
-from transformer_engine.jax.quantize.helper import DType as TEDType
-from transformer_engine.jax.util import get_jnp_float8_e4m3_type, get_jnp_float8_e5m2_type
 from transformer_engine.jax.cpp_extensions.misc import is_hip_extension
+from transformer_engine.jax.quantize.helper import DType as TEDType
+from transformer_engine.jax.version_utils import (
+    TRITON_EXTENSION_MIN_JAX_VERSION,
+    is_triton_extension_supported,
+)
+from transformer_engine.jax.util import get_jnp_float8_e4m3_type, get_jnp_float8_e5m2_type
 
 PRNGKey = Any
 Shape = Tuple[int, ...]
@@ -43,6 +47,17 @@ Initializer = Callable[[PRNGKey, Shape, DType], Array]
 
 # Enables verbose printing of tensor numerics for debug.
 NVTE_DEBUG_NUMERICS = bool(int(os.getenv("NVTE_DEBUG_NUMERICS", 0)))
+
+
+def require_triton_or_skip_test_file():
+    """Skip the current test file if JAX is too old for Triton kernel support (calls pytest.skip)."""
+    if not is_triton_extension_supported():
+        pytest.skip(
+            f"JAX >= {TRITON_EXTENSION_MIN_JAX_VERSION} required for Triton kernel support. "
+            "Triton kernel dispatch segfaults with older jaxlib. "
+            "Upgrade with: pip install --upgrade jax jaxlib",
+            allow_module_level=True,
+        )
 
 
 def is_devices_enough(required):
@@ -61,8 +76,9 @@ def _check_mxfp8_gemm_support(with_jax_gemm, m, n, k, use_bias=False):
             pytest.skip(
                 f"Input shape {(m, k)} x {(k, n)} is not supported by hipblaslt MXFP8 GEMM."
             )
-        if use_bias:
-            pytest.skip("hipblaslt GEMM does not yet support MXFP8 with bias.")
+        hipkittens_eligible = (m % 256 == 0) and (n % 256 == 0) and (k >= 256)
+        if use_bias and not hipkittens_eligible:
+            pytest.skip("hipblaslt GEMM does not support MXFP8 with bias.")
     else:
         jax_version = version.parse(jax.__version__)
         if jax_version < version.parse("0.8.2"):
@@ -83,12 +99,13 @@ def _check_mxfp8_layernorm_mlp_support(
     hidden_in,
     hidden_out,
     n_tp_shards=1,
+    n_fsdp_shards=1,
     use_bias=False,
     with_jax_gemm=False,
 ):
     # Check input shape compatibility with MXFP8 GEMMs
     # FWD 1
-    m = batch_size
+    m = batch_size // n_fsdp_shards # Account for FSDP sharding
     k = hidden_in // n_tp_shards # Account for TP sharding
     n = activation_size
     _check_mxfp8_gemm_support(
@@ -112,6 +129,7 @@ def _check_mxfp8_layernorm_mlp_grad_support(
     hidden_in,
     hidden_out,
     n_tp_shards=1,
+    n_fsdp_shards=1,
     use_bias=False,
     with_jax_gemm=False,
 ):
@@ -123,12 +141,13 @@ def _check_mxfp8_layernorm_mlp_grad_support(
         hidden_in,
         hidden_out,
         n_tp_shards,
+        n_fsdp_shards,
         use_bias,
         with_jax_gemm,
     )
     # BWD 1
-    m = batch_size
-    k = hidden_out // n_tp_shards  # Account for TP sharding
+    m = batch_size // n_fsdp_shards # Account for FSDP sharding
+    k = hidden_out // n_tp_shards # Account for TP sharding
     n = intermediate_size
     _check_mxfp8_gemm_support(
         with_jax_gemm,
@@ -137,7 +156,7 @@ def _check_mxfp8_layernorm_mlp_grad_support(
     )
     # BWD 2
     m = intermediate_size
-    k = batch_size // n_tp_shards  # Account for TP sharding
+    k = batch_size // n_tp_shards // n_fsdp_shards # Account for TP and FSDP sharding
     n = hidden_out
     _check_mxfp8_gemm_support(
         with_jax_gemm,
@@ -202,13 +221,27 @@ def combine_biases(*masks: Optional[Array]):
     return mask
 
 
+TEST_LEVELS = ("L0", "L1", "L2")
+
+
+def get_test_level():
+    """
+    Returns the test level specified in the environment variable, NVTE_JAX_UNITTEST_LEVEL.
+    """
+    test_level = os.environ.get("NVTE_JAX_UNITTEST_LEVEL", TEST_LEVELS[0])
+    if test_level not in TEST_LEVELS:
+        raise ValueError(
+            f"Unsupported test level {test_level!r}, expected one of {', '.join(TEST_LEVELS)}"
+        )
+    return test_level
+
+
 def get_parameters_for_test_level(param_dict: dict):
     """
     Takes an input dictionary of parameters keyed by test type "L0", etc.
     Returns the parameters for the test level specified in the environment variable
     """
-    DEFAULT_TEST_LEVEL = "L0"
-    test_level = os.environ.get("NVTE_JAX_UNITTEST_LEVEL", DEFAULT_TEST_LEVEL)
+    test_level = get_test_level()
     if test_level not in param_dict:
         raise ValueError("Unsupported test level")
     return param_dict[test_level]

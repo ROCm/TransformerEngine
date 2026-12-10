@@ -5,10 +5,11 @@
 # See LICENSE for license information.
 
 """Methods needed for distributed training (DP/TP)."""
+
 from __future__ import annotations
 
 from collections.abc import Iterable
-from contextlib import contextmanager, AbstractContextManager, ContextDecorator
+from contextlib import contextmanager, AbstractContextManager, ContextDecorator, nullcontext
 from functools import lru_cache
 from dataclasses import dataclass
 import math
@@ -52,7 +53,6 @@ from .tensor.storage.nvfp4_tensor_storage import NVFP4TensorStorage
 from .tensor.storage.float8_blockwise_tensor_storage import Float8BlockwiseQTensorStorage
 from ..debug.pytorch.debug_quantization import DebugQuantizedTensor
 
-
 __all__ = ["checkpoint", "CudaRNGStatesTracker"]
 
 
@@ -64,8 +64,8 @@ _MODEL_PARALLEL_ATTRIBUTE_DEFAULTS = {
 
 _USE_REENTRANT_ACTIVATION_RECOMPUTE = True
 
-_FP8_ACTIVATION_RECOMPUTE_ENABLED = False
-_FP8_ACTIVATION_RECOMPUTE_PHASE = False
+_IN_ACTIVATION_RECOMPUTE_REGION = False
+_ACTIVATION_RECOMPUTE_PHASE = False
 
 
 _ALL_ACTIVE_RNG_STATES = {}
@@ -154,7 +154,11 @@ def set_tensor_model_parallel_attributes(
 ) -> None:
     """set attributes needed for TP"""
     for attribute in _MODEL_PARALLEL_ATTRIBUTE_DEFAULTS:
-        assert not hasattr(tensor, attribute)
+        if hasattr(tensor, attribute):
+            raise RuntimeError(
+                f"Tensor already has attribute '{attribute}' set. Cannot set "
+                "tensor model parallel attributes on a tensor that already has them."
+            )
     # Set the attributes.
     setattr(tensor, "tensor_model_parallel", is_parallel)
     setattr(tensor, "partition_dim", dim)
@@ -172,7 +176,11 @@ def get_distributed_world_size(group: Optional[dist_group_type] = None) -> int:
 @lru_cache
 def get_distributed_rank(group: Optional[dist_group_type] = None) -> int:
     """Return my rank for the distributed group."""
-    assert torch.distributed.is_initialized(), "torch.distributed is not initialized."
+    if not torch.distributed.is_initialized():
+        raise RuntimeError(
+            "torch.distributed is not initialized. Call torch.distributed.init_process_group() "
+            "before calling get_distributed_rank()."
+        )
     return torch.distributed.get_rank(group=group)
 
 
@@ -249,35 +257,35 @@ class activation_recompute_forward(AbstractContextManager, ContextDecorator):
         self.recompute_phase = recompute_phase
 
     def __enter__(self):
-        global _FP8_ACTIVATION_RECOMPUTE_ENABLED, _FP8_ACTIVATION_RECOMPUTE_PHASE
-        _FP8_ACTIVATION_RECOMPUTE_ENABLED = (
-            self.activation_recompute and FP8GlobalStateManager.is_fp8_enabled()
-        )
-        _FP8_ACTIVATION_RECOMPUTE_PHASE = self.recompute_phase
+        global _IN_ACTIVATION_RECOMPUTE_REGION, _ACTIVATION_RECOMPUTE_PHASE
+        # Track the checkpoint region independently of the FP8 state at entry.
+        # A checkpointed callable may open its own FP8 autocast context (for
+        # example, to select precision per layer). Delayed-scaling modules in
+        # that inner context must still save their scale and amax metadata for
+        # the recompute forward.
+        _IN_ACTIVATION_RECOMPUTE_REGION = self.activation_recompute
+        _ACTIVATION_RECOMPUTE_PHASE = self.recompute_phase
 
+        qstate = FP8GlobalStateManager.quantization_state
         if self.activation_recompute and not self.recompute_phase:
-            activation_recompute_forward._is_first_fp8_module.append(
-                FP8GlobalStateManager.IS_FIRST_FP8_MODULE
-            )
+            activation_recompute_forward._is_first_fp8_module.append(qstate.is_first_fp8_module)
         if self.activation_recompute and self.recompute_phase:
-            FP8GlobalStateManager.IS_FIRST_FP8_MODULE = (
-                activation_recompute_forward._is_first_fp8_module.pop(0)
-            )
+            qstate.is_first_fp8_module = activation_recompute_forward._is_first_fp8_module.pop(0)
 
     def __exit__(self, *exc_details):
-        global _FP8_ACTIVATION_RECOMPUTE_ENABLED, _FP8_ACTIVATION_RECOMPUTE_PHASE
-        _FP8_ACTIVATION_RECOMPUTE_ENABLED = False
-        _FP8_ACTIVATION_RECOMPUTE_PHASE = False
+        global _IN_ACTIVATION_RECOMPUTE_REGION, _ACTIVATION_RECOMPUTE_PHASE
+        _IN_ACTIVATION_RECOMPUTE_REGION = False
+        _ACTIVATION_RECOMPUTE_PHASE = False
 
 
 def is_fp8_activation_recompute_enabled() -> bool:
-    """Return global boolean"""
-    return _FP8_ACTIVATION_RECOMPUTE_ENABLED
+    """Whether we are in an activation recompute region with FP8 currently enabled"""
+    return _IN_ACTIVATION_RECOMPUTE_REGION and FP8GlobalStateManager.is_fp8_enabled()
 
 
 def in_fp8_activation_recompute_phase() -> bool:
     """Return global boolean"""
-    return _FP8_ACTIVATION_RECOMPUTE_PHASE
+    return _ACTIVATION_RECOMPUTE_PHASE
 
 
 def _get_active_autocast_contexts():
@@ -366,9 +374,14 @@ class _CheckpointFunction(torch.autograd.Function):
         # Preserve torch autocast context for the backward pass
         torch_gpu_amp_ctx, torch_cpu_amp_ctx = _get_active_autocast_contexts()
 
-        with torch.no_grad(), forward_ctx:
-            with activation_recompute_forward(activation_recompute=True, recompute_phase=False):
-                outputs = run_function(*args, **kwargs)
+        # An ineligible nested checkpoint must inherit an enclosing recompute phase.
+        activation_recompute_ctx = (
+            activation_recompute_forward(activation_recompute=True, recompute_phase=False)
+            if any(ctx.needs_input_grad)
+            else nullcontext()
+        )
+        with torch.no_grad(), forward_ctx, activation_recompute_ctx:
+            outputs = run_function(*args, **kwargs)
 
         # Divide hidden states across model parallel group and only keep
         # the chunk corresponding to the current rank.
@@ -610,31 +623,41 @@ def get_activation_recompute_contexts():
     return forward_ctx, recompute_ctx
 
 
-def has_te_modules(network):
+@lru_cache
+def get_te_classes():
     """
-    Check if there are any Transformer Engine modules in the network.
+    Return all Transformer Engine modules.
     """
     from .module import LayerNorm, RMSNorm
     from .module.base import TransformerEngineBaseModule
+    from .attention.dot_product_attention.dot_product_attention import (
+        DotProductAttention,
+    )
     from .attention.dot_product_attention.backends import UnfusedDotProductAttention
-    from .attention.dot_product_attention.dot_product_attention import DotProductAttention
+    from .attention.linear_attention.base import LinearAttentionBase
     from .attention.multi_head_attention import MultiheadAttention
     from .transformer import TransformerLayer
 
-    te_classes_list = [
+    return (
         LayerNorm,
         RMSNorm,
         TransformerEngineBaseModule,
+        LinearAttentionBase,
         UnfusedDotProductAttention,
         DotProductAttention,
         MultiheadAttention,
         TransformerLayer,
-    ]
+    )
 
+
+def has_te_modules(network):
+    """
+    Check if there are any Transformer Engine modules in the network.
+    """
+    te_classes = get_te_classes()
     if isinstance(network, torch.nn.Module):
-        for module in network.modules():
-            if any(isinstance(module, te_class) for te_class in te_classes_list):
-                return True
+        if any(isinstance(module, te_classes) for module in network.modules()):
+            return True
         return False
 
     # Cannot check for TE modules inside a custom class/callable that's not a torch.nn.Module,
@@ -726,13 +749,20 @@ def checkpoint(
             **kwargs,
         )
 
+    # When checkpoint is entered with autograd disabled, run the forward directly
+    # to avoid unreachable FP8 recompute state. Preserve the forward context.
+    if not torch.is_grad_enabled():
+        forward_ctx, _ = context_fn()
+        with forward_ctx:
+            return function(*args, **kwargs)
+
     from .module.base import TransformerEngineBaseModule
 
     if isinstance(function, TransformerEngineBaseModule):
         # If this TE module is FSDP-wrapped, clear its FSDP group information because there's no need
         # to scatter/gather activations that we will recompute anyway.
-        setattr(function, "fsdp_wrapped", False)
-        setattr(function, "fsdp_group", None)
+        function.fast_setattr("fsdp_wrapped", False)
+        function.fast_setattr("fsdp_group", None)
 
     # Otherwise discard unused te.utils.checkpoint.checkpoint() arguments
     # and execute TE's own checkpointing
@@ -745,7 +775,12 @@ def checkpoint(
         # If saved activations need to be distributed but there is no process group,
         # default to the world group.
         if distribute_saved_activations:
-            assert torch.distributed.is_initialized(), "torch.distributed is not initialized."
+            if not torch.distributed.is_initialized():
+                raise RuntimeError(
+                    "torch.distributed is not initialized. Call "
+                    "torch.distributed.init_process_group() before using "
+                    "distribute_saved_activations=True."
+                )
             tp_group = torch.distributed.GroupMember.WORLD if tp_group is None else tp_group
 
         return _CheckpointFunction.apply(
@@ -912,7 +947,10 @@ class CudaRNGStatesTracker:
 
 
 def reduce_scatter_along_first_dim(
-    inp: torch.Tensor, tp_group: dist_group_type, async_op: bool = False
+    inp: torch.Tensor,
+    tp_group: dist_group_type,
+    async_op: bool = False,
+    output: torch.Tensor = None,
 ) -> Tuple[torch.Tensor, Optional[torch.distributed.Work]]:
     """Reduce-scatter the input tensor across model parallel group."""
     world_size = get_distributed_world_size(tp_group)
@@ -921,13 +959,17 @@ def reduce_scatter_along_first_dim(
         return inp, None
 
     dim_size = list(inp.size())
-    assert (
-        dim_size[0] % world_size == 0
-    ), "First dimension of the tensor should be divisible by tensor parallel size"
+    if dim_size[0] % world_size != 0:
+        raise ValueError(
+            "First dimension of the tensor should be divisible by tensor parallel size, "
+            f"but got dim_size[0]={dim_size[0]} and world_size={world_size} "
+            f"(remainder={dim_size[0] % world_size})."
+        )
 
     dim_size[0] = dim_size[0] // world_size
 
-    output = torch.empty(dim_size, dtype=inp.dtype, device=torch.cuda.current_device())
+    if output is None:
+        output = torch.empty(dim_size, dtype=inp.dtype, device=torch.cuda.current_device())
     handle = torch.distributed.reduce_scatter_tensor(
         output, inp.contiguous(), group=tp_group, async_op=async_op
     )
@@ -988,7 +1030,11 @@ def _all_gather_fp8(
     # Note: We cannot directly all-gather the transposed FP8 tensor,
     # so temporarily modify quantizer to avoid creating FP8 transpose.
     if not isinstance(inp, Float8TensorStorage):
-        assert isinstance(quantizer, (Float8Quantizer, Float8CurrentScalingQuantizer))
+        if not isinstance(quantizer, (Float8Quantizer, Float8CurrentScalingQuantizer)):
+            raise TypeError(
+                "Expected quantizer to be Float8Quantizer or Float8CurrentScalingQuantizer "
+                f"when input is not Float8TensorStorage, but got {type(quantizer).__name__}."
+            )
         # we cannot directly gather the transposed fp8 tensor
         # so we need to disable columnwise usage for the quantizer
         # and then set it back to the original value after quantizing
@@ -1083,7 +1129,7 @@ def _start_all_gather_fp8_blockwise(
             device = inp._columnwise_data.device
         else:
             raise ValueError("Got Float8BlockwiseQTensorStorage input tensor without any data")
-        dtype = torch.bfloat16  # Only has fp8 dtype. Guess BF16 for dequant.
+        dtype = inp._dtype
     else:
         raise ValueError(
             "Invalid type for input tensor (expected torch.Tensor or"
@@ -1104,6 +1150,9 @@ def _start_all_gather_fp8_blockwise(
 
     # Fall back to high-precision all-gather if FP8 is not supported
     if not quantizer.is_quantizable(inp) or quantizer.block_scaling_dim != 1:
+        warnings.warn("Cannot quantize input tensor. Performing all-gather in high precision.")
+        if isinstance(inp, QuantizedTensorStorage):
+            inp = inp.dequantize(dtype=dtype)  # Dequantize if needed
         out = torch.empty(out_shape, dtype=dtype, device=device)
         torch.distributed.all_gather_into_tensor(out, inp, group=process_group, async_op=False)
         out = quantizer(out)
@@ -1119,7 +1168,7 @@ def _start_all_gather_fp8_blockwise(
             "Input and quantizer do not have matching usages. "
             "Dequantizing and requantizing to Float8BlockwiseQTensor."
         )
-        inp = quantizer(inp.dequantize())
+        inp = quantizer(inp.dequantize(dtype=dtype))
 
     # Construct Float8BlockwiseQTensor output tensor
     out = quantizer.make_empty(out_shape, dtype=dtype, device=device)
@@ -1235,10 +1284,18 @@ def _swap_first_dims(tensor: torch.Tensor, world_size: int):
     """
 
     shape = tensor.shape
-    assert len(shape) >= 2, "Wrong number of dimensions for fixing interleave."
+    if len(shape) < 2:
+        raise ValueError(
+            f"Wrong number of dimensions for fixing interleave: got {len(shape)}, "
+            f"expected at least 2 (shape={shape})."
+        )
     first_dim = shape[0]
     flattened_trailing = math.prod(shape[1:])
-    assert first_dim % world_size == 0, "Wrong dimensions for fixing interleave."
+    if first_dim % world_size != 0:
+        raise ValueError(
+            f"Wrong dimensions for fixing interleave: first_dim={first_dim} is not divisible "
+            f"by world_size={world_size} (remainder={first_dim % world_size})."
+        )
     tensor = tensor.reshape(world_size, first_dim // world_size, flattened_trailing)
     tensor = tex.swap_first_dims(tensor, out=None)
     return tensor.reshape(first_dim // world_size, flattened_trailing * world_size)
@@ -1279,7 +1336,8 @@ class _NVFP4AllGatherAsyncHandle:
         """Wait for the async operation to complete and post-process the tensor."""
         if self._synchronized:
             return
-        self.async_handle.wait()
+        if self.async_handle is not None:
+            self.async_handle.wait()
         _post_process_nvfp4_gather(
             self.output,
             self.columnwise_data_interleaved,
@@ -1296,6 +1354,8 @@ def _all_gather_nvfp4(
     async_op: bool = False,
     quantizer: NVFP4Quantizer,
     out_shape: Optional[list[int]] = None,
+    output_tensor=None,
+    external_coalescing=False,
 ) -> tuple[NVFP4TensorStorage, Optional[torch.distributed.Work]]:
     """All-gather NVFP4 tensor along first dimension."""
 
@@ -1321,14 +1381,18 @@ def _all_gather_nvfp4(
         if inp._columnwise_data is not None:
             in_shape_t = inp._columnwise_data.size()
             device = inp._columnwise_data.device
-        dtype = torch.bfloat16
+        dtype = inp._dtype
     else:
         raise ValueError(
             "Invalid type for input tensor (expected torch.Tensor or NVFP4TensorStorage, "
             f"found {inp.__class__.__name__})"
         )
 
-    assert in_shape is not None or in_shape_t is not None, "No data found."
+    if in_shape is None and in_shape_t is None:
+        raise ValueError(
+            "No data found: both in_shape and in_shape_t are None. "
+            "Input tensor must have rowwise or columnwise data."
+        )
 
     world_size = get_distributed_world_size(process_group)
 
@@ -1342,6 +1406,9 @@ def _all_gather_nvfp4(
         and quantizer is not None
         and not quantizer.is_quantizable(inp)
     ):
+        warnings.warn("Cannot quantize input tensor. Performing all-gather in high precision.")
+        if isinstance(inp, QuantizedTensorStorage):
+            inp = inp.dequantize(dtype=dtype)  # Dequantize if needed
         out = torch.empty(
             out_shape,
             dtype=dtype,
@@ -1362,23 +1429,35 @@ def _all_gather_nvfp4(
             "Input and quantizer do not have matching usages. "
             "Dequantizing and requantizing to NVFP4."
         )
-        inp = quantizer(inp.dequantize())
+        inp = quantizer(inp.dequantize(dtype=dtype))
 
     # Construct NVFP4 output tensor
-    out = quantizer.make_empty(out_shape, dtype=dtype, device=device)
+    if output_tensor is not None:
+        out = output_tensor
+    else:
+        out = quantizer.make_empty(out_shape, dtype=dtype, device=device)
 
     # Coalesce NCCL collectives for gathering data and scale inverses.
-    with torch.distributed._coalescing_manager(
-        group=process_group,
-        device=device,
-        async_ops=async_op,
-    ) as gather_coalescing_manager:
+    if not external_coalescing:
+        gather_coalescing_manager = torch.distributed._coalescing_manager(
+            group=process_group,
+            device=device,
+            async_ops=async_op,
+        )
+    else:
+        # Caller owns an outer coalescing manager (managers cannot nest); step aside.
+        gather_coalescing_manager = nullcontext()
 
+    with gather_coalescing_manager as coalesced_handle:
         # Gather NVFP4 data for row-wise usage
         if quantizer.rowwise_usage:
 
             # Remove padding from NVFP4 scale-inverses
-            assert in_shape is not None, "Shape not found."
+            if in_shape is None:
+                raise RuntimeError(
+                    "Shape not found: in_shape is None but rowwise_usage is True. "
+                    "Input tensor must have rowwise data for NVFP4 rowwise gathering."
+                )
             in_scale_inv = inp._rowwise_scale_inv
             out_scale_inv = out._rowwise_scale_inv
             flattened_in_shape0 = math.prod(in_shape[:-1])
@@ -1450,10 +1529,10 @@ def _all_gather_nvfp4(
             # Transfer amax to output.
             out._amax_columnwise = inp._amax_columnwise
 
-    handle = gather_coalescing_manager if async_op else None
+    handle = coalesced_handle if async_op else None
 
     # Fixes interleaved data for transposed tensor/scale inv and pads scale inv if needed.
-    if async_op and quantizer.columnwise_usage:
+    if (async_op or external_coalescing) and quantizer.columnwise_usage:
         handle = _NVFP4AllGatherAsyncHandle(
             out, out_columnwise_data, out_scale_inv, world_size, handle
         )
@@ -1470,6 +1549,8 @@ def _all_gather_mxfp8(
     async_op: bool = False,
     quantizer: MXFP8Quantizer,
     out_shape: Optional[list[int]] = None,
+    output_tensor: torch.Tensor = None,
+    external_coalescing: bool = False,
 ) -> tuple[MXFP8TensorStorage, Optional[torch.distributed.Work]]:
     """All-gather MXFP8 tensor along first dimension."""
 
@@ -1490,7 +1571,7 @@ def _all_gather_mxfp8(
             device = inp._columnwise_data.device
         else:
             raise ValueError("Got MXFP8 input tensor without any data")
-        dtype = torch.bfloat16  # Guess high-precision dtype.
+        dtype = inp._dtype
     else:
         raise ValueError(
             "Invalid type for input tensor (expected torch.Tensor or MXFP8TensorStorage, "
@@ -1509,6 +1590,9 @@ def _all_gather_mxfp8(
         and quantizer is not None
         and not quantizer.is_quantizable(inp)
     ):
+        warnings.warn("Cannot quantize input tensor. Performing all-gather in high precision.")
+        if isinstance(inp, QuantizedTensorStorage):
+            inp = inp.dequantize(dtype=dtype)  # Dequantize if needed
         out = torch.empty(
             out_shape,
             dtype=dtype,
@@ -1529,18 +1613,26 @@ def _all_gather_mxfp8(
             "Input and quantizer do not have matching usages. "
             "Dequantizing and requantizing to MXFP8."
         )
-        inp = quantizer(inp.dequantize())
+        inp = quantizer(inp.dequantize(dtype=dtype))
 
     # Construct MXFP8 output tensor
-    out = quantizer.make_empty(out_shape, dtype=dtype, device=device)
+    if output_tensor is not None:
+        out = output_tensor
+    else:
+        out = quantizer.make_empty(out_shape, dtype=dtype, device=device)
 
-    # Coalesce NCCL collectives
-    with torch.distributed._coalescing_manager(
-        group=process_group,
-        device=device,
-        async_ops=async_op,
-    ) as coalescing_manager:
+    if not external_coalescing:
+        # Coalesce NCCL collectives for gathering data and scale inverses.
+        gather_coalescing_manager = torch.distributed._coalescing_manager(
+            group=process_group,
+            device=device,
+            async_ops=async_op,
+        )
+    else:
+        # Caller owns an outer coalescing manager (managers cannot nest); step aside.
+        gather_coalescing_manager = nullcontext()
 
+    with gather_coalescing_manager as coalesced_handle:
         # Gather MXFP8 data for row-wise usage
         if quantizer.rowwise_usage:
 
@@ -1587,7 +1679,7 @@ def _all_gather_mxfp8(
                 group=process_group,
             )
 
-    handle = coalescing_manager if async_op else None
+    handle = coalesced_handle if async_op else None
     return out, handle
 
 
@@ -1596,9 +1688,17 @@ def gather_along_first_dim(
     process_group: dist_group_type,
     async_op: bool = False,
     quantizer: Optional[Quantizer] = None,
+    output_tensor: torch.Tensor = None,
+    external_coalescing: bool = False,
 ) -> tuple[torch.Tensor, Optional[torch.distributed.Work]]:
     """
     All-gather tensors and concatenate along first dimension.
+
+    ``external_coalescing``: composability flag for callers that batch several gathers into
+    one outer ``torch.distributed._coalescing_manager``. Coalescing managers cannot nest, so
+    when set this call skips opening its own manager and defers any post-gather fixup
+    (e.g. NVFP4 columnwise de-interleave) into the returned handle; ``handle.wait()`` completes
+    it once the outer manager has closed. Leave ``False`` for standalone gathers.
     """
 
     # Return immediately if no communication is required
@@ -1676,24 +1776,34 @@ def gather_along_first_dim(
 
     # MXFP8 case
     if isinstance(inp, MXFP8TensorStorage) or isinstance(quantizer, MXFP8Quantizer):
-        assert isinstance(quantizer, MXFP8Quantizer)
+        if not isinstance(quantizer, MXFP8Quantizer):
+            raise TypeError(
+                f"Expected MXFP8Quantizer for MXFP8 all-gather, but got {type(quantizer).__name__}."
+            )
         return _all_gather_mxfp8(
             inp,
             process_group,
             async_op=async_op,
             quantizer=quantizer,
             out_shape=out_shape,
+            output_tensor=output_tensor,
+            external_coalescing=external_coalescing,
         )
 
     # NVFP4 case
     if isinstance(inp, NVFP4TensorStorage) or isinstance(quantizer, NVFP4Quantizer):
-        assert isinstance(quantizer, NVFP4Quantizer)
+        if not isinstance(quantizer, NVFP4Quantizer):
+            raise TypeError(
+                f"Expected NVFP4Quantizer for NVFP4 all-gather, but got {type(quantizer).__name__}."
+            )
         return _all_gather_nvfp4(
             inp,
             process_group,
             async_op=async_op,
             quantizer=quantizer,
             out_shape=out_shape,
+            output_tensor=output_tensor,
+            external_coalescing=external_coalescing,
         )
 
     # High-precision communication for quantized tensors
@@ -1723,19 +1833,20 @@ def gather_along_first_dim(
         inp = inp.dequantize()
 
     # Communication for plain PyTorch tensors
-    out = torch.empty(
-        out_shape,
-        dtype=inp.dtype,
-        device=inp.device,
-        memory_format=torch.contiguous_format,
-    )
+    if output_tensor is None:
+        output_tensor = torch.empty(
+            out_shape,
+            dtype=inp.dtype,
+            device=inp.device,
+            memory_format=torch.contiguous_format,
+        )
     handle = torch.distributed.all_gather_into_tensor(
-        out,
+        output_tensor,
         inp.contiguous(),
         group=process_group,
         async_op=async_op,
     )
-    return out, handle
+    return output_tensor, handle
 
 
 # Global cache to store symmetric memory tensors
@@ -1790,6 +1901,114 @@ def get_symmetric_memory_tensor(tensor_numel, tensor_dtype, tensor_device, tp_gr
     return msg
 
 
+_SYMM_MEM_POOL = None
+_SYMM_MEM_POOL_BACKEND = None
+# Device the pool was created for; the torch symm_mem._symm_mem_pools cache is keyed by it.
+_SYMM_MEM_POOL_DEVICE = None
+# True when the pool was created via torch's get_mem_pool, which caches it in the private
+# symm_mem._symm_mem_pools dict; release then has to drop that cached reference.
+_SYMM_MEM_POOL_TORCH_CACHED = False
+
+
+def _get_symm_mem_pool(device: torch.device, backend: str = "NCCL"):
+    """Process-wide torch MemPool backed by the symmetric-memory allocator, created once (each rank
+    drives one device). The pool/allocator captures the backend at creation and there is no per-pool
+    backend arg, so the (process-global) backend is always set before the pool is created. The
+    collective rendezvous cost is amortized across allocations (paid per new segment, not per buffer).
+    """
+    global _SYMM_MEM_POOL, _SYMM_MEM_POOL_BACKEND, _SYMM_MEM_POOL_DEVICE, _SYMM_MEM_POOL_TORCH_CACHED
+    if _SYMM_MEM_POOL is None:
+        symm_mem.set_backend(backend)
+        _SYMM_MEM_POOL_BACKEND = backend
+        _SYMM_MEM_POOL_DEVICE = device
+        if hasattr(symm_mem, "get_mem_pool"):
+            _SYMM_MEM_POOL = symm_mem.get_mem_pool(device)
+            _SYMM_MEM_POOL_TORCH_CACHED = True
+        elif hasattr(torch.cuda, "MemPool") and hasattr(symm_mem, "get_mempool_allocator"):
+            _SYMM_MEM_POOL = torch.cuda.MemPool(symm_mem.get_mempool_allocator(device))
+        else:
+            raise RuntimeError(
+                "No symmetric-memory MemPool API available (need torch symm-mem get_mem_pool, or "
+                "torch.cuda.MemPool + get_mempool_allocator)."
+            )
+    elif backend != _SYMM_MEM_POOL_BACKEND:
+        raise RuntimeError(
+            f"symm-mem pool already created with backend {_SYMM_MEM_POOL_BACKEND!r}; "
+            f"cannot switch to {backend!r}"
+        )
+    return _SYMM_MEM_POOL
+
+
+def release_symm_mem_pool() -> None:
+    """Free the process-wide symm-mem pool's segments, deregistering their NCCL windows.
+
+    Call before ``dist.destroy_process_group()``: the pool's windows are registered on
+    the group's NCCL comm, which becomes invalid once the group is destroyed. No-op if
+    no pool was created.
+    """
+    global _SYMM_MEM_POOL, _SYMM_MEM_POOL_BACKEND, _SYMM_MEM_POOL_DEVICE, _SYMM_MEM_POOL_TORCH_CACHED
+    if _SYMM_MEM_POOL is None:
+        return
+    # The torch symm_mem._symm_mem_pools cache is keyed by the pool's creation device.
+    device = _SYMM_MEM_POOL_DEVICE
+    _SYMM_MEM_POOL = None
+    _SYMM_MEM_POOL_BACKEND = None
+    _SYMM_MEM_POOL_DEVICE = None
+    torch_cached = _SYMM_MEM_POOL_TORCH_CACHED
+    _SYMM_MEM_POOL_TORCH_CACHED = False
+    # A pool from torch's get_mem_pool is also cached in the private module dict
+    # symm_mem._symm_mem_pools; drop that reference so the segments' refcount reaches zero
+    # and their NCCL windows deregister. Fail loudly if this internal has changed shape,
+    # otherwise the windows would silently leak past destroy_process_group().
+    if torch_cached:
+        pools = getattr(symm_mem, "_symm_mem_pools", None)
+        if not isinstance(pools, dict) or device not in pools:
+            raise RuntimeError(
+                "torch symmetric-memory pool cache (symm_mem._symm_mem_pools) is missing or "
+                "has changed layout; cannot release the pooled segments and their NCCL windows "
+                "would leak past destroy_process_group(). This torch version needs an updated "
+                "release_symm_mem_pool()."
+            )
+        pools.pop(device, None)
+    torch.cuda.empty_cache()
+
+
+def symm_mem_alloc(
+    shape,
+    dtype: torch.dtype,
+    ep_group: dist_group_type,
+    device: Optional[torch.device] = None,
+    use_pool: bool = False,
+    backend: str = "NCCL",
+) -> torch.Tensor:
+    """Allocate a symm-mem buffer on ep_group.
+
+    ``use_pool=False`` (default): freshly allocate and do one explicit collective ``rendezvous`` per
+    buffer, for caller-owned static buffers (fp8 zero-copy). ``use_pool=True``: allocate from a
+    process-wide symm-mem MemPool whose segments are auto-registered (implicit mempool), so no explicit
+    rendezvous is needed and torch manages the tensor lifecycle (freed back to the pool) — for
+    lifecycle-managed zero-copy, e.g. bf16, where the recv buffer is saved for backward and so cannot
+    be a shared static buffer. ``backend`` selects the symm-mem backend (default NCCL; for the pool it
+    is captured at pool creation)."""
+    if device is None:
+        device = torch.device("cuda", torch.cuda.current_device())
+    if not HAS_TORCH_SYMMETRIC:
+        raise RuntimeError(
+            "torch.distributed._symmetric_memory is unavailable; symm_mem_alloc "
+            "requires PyTorch built with NCCL symm-mem support."
+        )
+    if use_pool:
+        pool = _get_symm_mem_pool(device, backend)
+        with torch.cuda.use_mem_pool(pool):
+            t = torch.empty(*shape, dtype=dtype, device=device)
+    else:
+        if symm_mem.get_backend(device) != backend:
+            symm_mem.set_backend(backend)
+        t = symm_mem.empty(*shape, dtype=dtype, device=device)
+        symm_mem.rendezvous(t, group=ep_group)
+    return t
+
+
 def symmetric_all_reduce(
     inp: torch.Tensor,
     tp_group: Optional[dist_group_type] = None,
@@ -1830,8 +2049,15 @@ def symmetric_all_reduce(
         - The second element is the async work handle if async_op=True,
           otherwise None.
     """
-    assert async_op is False, "Async symmetric ops no supported yet"
-    assert HAS_TORCH_SYMMETRIC, "Could not import symetric memory from torch"
+    if async_op:
+        raise RuntimeError(
+            f"Async symmetric ops are not supported yet, but async_op={async_op!r} was passed."
+        )
+    if not HAS_TORCH_SYMMETRIC:
+        raise RuntimeError(
+            "Could not import symmetric memory from torch. "
+            "Please ensure torch.distributed._symmetric_memory is available."
+        )
 
     if get_distributed_world_size(tp_group) == 1:
         return inp, None
@@ -1964,10 +2190,19 @@ def _fsdp_gather_tensors(
     *tensors: torch.Tensor,
 ):
     if fsdp_group is not None:
-        assert len(shapes) == len(tensors), "Number of tensors and tensor shapes must be equal."
+        if len(shapes) != len(tensors):
+            raise ValueError(
+                "Number of tensors and tensor shapes must be equal, "
+                f"but got {len(shapes)} shapes and {len(tensors)} tensors."
+            )
         for s, t in zip(shapes, tensors):
             if isinstance(t, torch.Tensor):
-                assert s is not None, "Internal TE error."
+                if s is None:
+                    raise RuntimeError(
+                        "Internal TE error: shape is None for a non-None tensor in "
+                        "post_optimizer_step_fwd_amax_reduction. "
+                        f"Tensor type: {type(t).__name__}, tensor shape: {t.shape}."
+                    )
                 targets = t.get_data_tensors() if isinstance(t, QuantizedTensor) else [t]
                 for target in targets:
                     safely_set_viewless_tensor_data(
@@ -1980,28 +2215,8 @@ def _is_te_module(module):
     Check if given module is a Transformer Engine module that requires the TE checkpoint
     implementation for activation recompute.
     """
-    from .module import LayerNorm, RMSNorm
-    from .module.base import TransformerEngineBaseModule
-    from .attention.dot_product_attention.dot_product_attention import DotProductAttention
-    from .attention.dot_product_attention.backends import UnfusedDotProductAttention
-    from .attention.multi_head_attention import MultiheadAttention
-    from .transformer import TransformerLayer
-
-    te_classes_list = [
-        LayerNorm,
-        RMSNorm,
-        TransformerEngineBaseModule,
-        UnfusedDotProductAttention,
-        DotProductAttention,
-        MultiheadAttention,
-        TransformerLayer,
-    ]
-    is_te_module = False
-    for te_class in te_classes_list:
-        if isinstance(module, te_class):
-            is_te_module = True
-            break
-    return is_te_module
+    te_classes = get_te_classes()
+    return isinstance(module, te_classes)
 
 
 def prepare_te_modules_for_fsdp(fsdp_root: torch.nn.Module) -> None:
@@ -2015,29 +2230,37 @@ def prepare_te_modules_for_fsdp(fsdp_root: torch.nn.Module) -> None:
     fsdp_root : torch.nn.Module
                FSDP-wrapped root module that may contain FSDP-wrapped TE modules.
     """
-    assert isinstance(fsdp_root, FSDP), "Root module must be FSDP-wrapped."
+    if not isinstance(fsdp_root, FSDP):
+        raise TypeError(f"Root module must be FSDP-wrapped, but got {type(fsdp_root).__name__}.")
 
     # If the root module is a TE module, inject FSDP information into it
     if _is_te_module(fsdp_root.module):
         if hasattr(fsdp_root, "primary_weights_in_fp8"):
-            assert not fsdp_root.primary_weights_in_fp8, (
-                "TE modules with primary weights in FP8 cannot be FSDP-wrapped. "
-                "Please initialize your model without the te.quantized_model_init(...) context."
-            )
+            if fsdp_root.primary_weights_in_fp8:
+                raise RuntimeError(
+                    "TE modules with primary weights in FP8 cannot be FSDP-wrapped. "
+                    "Please initialize your model without the te.quantized_model_init(...) context."
+                )
         root_state = _get_module_fsdp_state(fsdp_root)
-        assert root_state is not None, "Root module does not have a valid _FSDPState."
-        setattr(fsdp_root.module, "fsdp_group", root_state.process_group)
+        if root_state is None:
+            raise RuntimeError(
+                f"Root module ({type(fsdp_root.module).__name__}) does not have a valid "
+                "_FSDPState. Ensure the module is properly wrapped with FSDP."
+            )
+        fsdp_root.module.fast_setattr("fsdp_group", root_state.process_group)
 
     # Iterate through all FSDP-wrapped submodules and inject FSDP information into TE modules
     fsdp_states, fsdp_modules = _get_fsdp_states_with_modules(fsdp_root)
     for state, fsdp_module in zip(fsdp_states, fsdp_modules):
         if _is_te_module(fsdp_module.module):
             if hasattr(fsdp_module.module, "primary_weights_in_fp8"):
-                assert not fsdp_module.module.primary_weights_in_fp8, (
-                    "TE modules with primary weights in FP8 cannot be FSDP-wrapped. "
-                    "Please initialize your model without the te.quantized_model_init(...) context."
-                )
-            setattr(fsdp_module.module, "fsdp_group", state.process_group)
+                if fsdp_module.module.primary_weights_in_fp8:
+                    raise RuntimeError(
+                        f"TE module '{type(fsdp_module.module).__name__}' with primary weights "
+                        "in FP8 cannot be FSDP-wrapped. Please initialize your model without "
+                        "the te.quantized_model_init(...) context."
+                    )
+            fsdp_module.module.fast_setattr("fsdp_group", state.process_group)
 
 
 class FullyShardedDataParallel(FSDP):
