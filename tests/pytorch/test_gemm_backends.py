@@ -14,8 +14,9 @@ Each family self-gates on backend *availability*:
 - The ``test_triton_*`` family runs when ``pytorch-triton-rocm`` is importable
   (the Triton GEMM path has no arch gate, so it runs on gfx942 and gfx950).
 - The ``test_flydsl_*`` family runs when the version-gated ``flydsl`` package is
-  importable and the device is gfx950; the ``test_flydsl_*_mxfp4`` tests run on
-  gfx1250 instead (the only arch the FlyDSL MXFP4 path currently supports).
+  importable and the device is gfx950; the ``test_flydsl_*_mxfp4`` and
+  ``test_flydsl_*_fp8_blockwise`` tests run on gfx1250 instead (the only arch the
+  FlyDSL MXFP4 and FP8 block-scaling paths currently support).
 
 Triton coverage: fp32 / fp16 / bf16 / same-format FP8 / mixed FP8 (skipped for a
 compiler bug) / MXFP8 across TN / NN / NT, plus bias / bias-grad epilogues and a
@@ -34,7 +35,10 @@ config: fp32 / fp16 / bf16, same- and mixed-format tensor-wise FP8, same- and
 mixed-format MXFP8, TN / NN / NT, batched multidim FP8, the fused forward BIAS
 epilogue, and the fused GELU_AUX / GELU_AUX_BIAS epilogues. BGRADB and DGELU are
 not implemented on any FlyDSL path yet. MXFP4 (gfx1250) covers TN / NN / NT
-with FP32 / BF16 / FP16 output against a torch.matmul reference only. FlyDSL kernels require tile-aligned
+with FP32 / BF16 / FP16 output against a torch.matmul reference only. FP8 block
+scaling (gfx1250) covers 1Dx1D and 1Dx2D, power-of-two (E8M0) and FP32 scales,
+same- and mixed-format FP8, TN / NN / NT and FP32 / BF16 / FP16 output against a
+torch.matmul reference only. FlyDSL kernels require tile-aligned
 launch dimensions, so its shapes are aligned to the 256x256x128 kernel contract
 rather than reusing the odd-sized Triton edge-mask cases.
 """
@@ -49,6 +53,7 @@ import torch
 from transformer_engine.pytorch import Float8Tensor, is_mxfp8_available
 from transformer_engine.pytorch.cpp_extensions.gemm import general_gemm
 from transformer_engine.pytorch.tensor.float8_tensor import Float8Quantizer
+from transformer_engine.pytorch.tensor.float8_blockwise_tensor import Float8BlockQuantizer
 from transformer_engine.pytorch.tensor.mxfp4_tensor import MXFP4Quantizer
 from transformer_engine.pytorch.tensor.mxfp8_tensor import MXFP8Quantizer, MXFP8Tensor
 from transformer_engine.pytorch import torch_version
@@ -108,6 +113,13 @@ _flydsl_mxfp4_available = _CAP == (12, 5) and _flydsl_gemm_importable()
 requires_flydsl_mxfp4_backend = pytest.mark.skipif(
     not _flydsl_mxfp4_available,
     reason="FlyDSL MXFP4 GEMM tests require a supported flydsl version on gfx1250",
+)
+
+# FlyDSL FP8 block scaling is gfx1250-only too (matching the C++ dispatch).
+_flydsl_fp8_blockwise_available = _flydsl_mxfp4_available
+requires_flydsl_fp8_blockwise_backend = pytest.mark.skipif(
+    not _flydsl_fp8_blockwise_available,
+    reason="FlyDSL FP8 block scaling GEMM tests require a supported flydsl version on gfx1250",
 )
 
 if _flydsl_available or _flydsl_mxfp4_available:
@@ -186,6 +198,14 @@ FLYDSL_MXFP4_SHAPES = [
     (512, 640, 512),  # odd K tile count
     (512, 4096, 512),  # K > 2048: scales streamed in the K loop
     (512, 3200, 512),  # streamed scales with a partial last scale group
+]
+
+# Output dims (N, M) are multiples of the 256x256 tile, K of the 128-wide K tile (and TE block).
+FLYDSL_FP8_BLOCKWISE_SHAPES = [
+    (512, 512, 512),
+    (256, 128, 256),  # a single K tile: no steady-state loop iteration
+    (512, 640, 768),  # M != N, odd K tile count
+    (256, 2304, 512),  # many K-loop iterations
 ]
 
 LAYOUTS = ["TN", "NN", "NT"]
@@ -388,6 +408,71 @@ def create_mxfp4_tensors(M, K, N, layout):
 
     transa, transb = layout[0] == "T", layout[1] == "T"
     return A_mxfp4, B_mxfp4, reference(A_mxfp4, transa), reference(B_mxfp4, not transb)
+
+
+_TORCH_FP8_DTYPES = {
+    tex.DType.kFloat8E4M3: torch.float8_e4m3fn,
+    tex.DType.kFloat8E5M2: torch.float8_e5m2,
+}
+
+
+def _dequantize_fp8_blockwise(data, scale, fp8_dtype, is_2d):
+    """Dequantize a K-contiguous FP8 block-scaled buffer ``data`` [rows, K] to FP32.
+
+    TE's ROCm scale_inv is [K/128, rows] for 1x128 blocks and [rows/128, K/128] for 128x128.
+    """
+    values = data.reshape(-1, data.shape[-1]).view(_TORCH_FP8_DTYPES[fp8_dtype]).float()
+    rows, k = values.shape
+    if is_2d:
+        scales = scale[: (rows + 127) // 128, : k // 128].float()
+        scales = scales.repeat_interleave(128, dim=0)[:rows]
+    else:
+        scales = scale[: k // 128, :rows].float().T
+    return values * scales.repeat_interleave(128, dim=1)
+
+
+def create_fp8_blockwise_tensors(
+    M, K, N, layout, fp8_dtype_a, fp8_dtype_b, a_2d, pow2_scales, magnitudes=True
+):
+    """Create FP8 block-scaled inputs and references dequantized from the buffers ``layout``
+    consumes. TE's A takes 128x128 (``a_2d``) or 1x128 blocks, TE's B always 1x128 blocks."""
+    A_ref, B_ref = create_regular_tensors(M, K, N, layout, dtype=torch.float32)
+    if magnitudes:
+        # Distinct power-of-two magnitudes per row and per column, so neighbouring blocks get
+        # different scales and a misindexed scale shows up as a large error.
+        for t in (A_ref, B_ref):
+            t.mul_(torch.exp2(torch.randint(-4, 5, (t.shape[0], 1), device=t.device).float()))
+            t.mul_(torch.exp2(torch.randint(-4, 5, (1, t.shape[1]), device=t.device).float()))
+
+    def quantize(t, fp8_dtype, is_2d):
+        quantizer = Float8BlockQuantizer(
+            fp8_dtype=fp8_dtype,
+            rowwise=True,
+            columnwise=True,
+            force_pow_2_scales=pow2_scales,
+            block_scaling_dim=2 if is_2d else 1,
+        )
+        return quantizer(t.to(torch.bfloat16))
+
+    A_q = quantize(A_ref, fp8_dtype_a, a_2d)
+    B_q = quantize(B_ref, fp8_dtype_b, False)
+
+    def reference(t, fp8_dtype, is_2d, rowwise):
+        if rowwise:
+            return _dequantize_fp8_blockwise(
+                t._rowwise_data, t._rowwise_scale_inv, fp8_dtype, is_2d
+            )
+        return _dequantize_fp8_blockwise(
+            t._columnwise_data, t._columnwise_scale_inv, fp8_dtype, is_2d
+        ).T
+
+    transa, transb = layout[0] == "T", layout[1] == "T"
+    return (
+        A_q,
+        B_q,
+        reference(A_q, fp8_dtype_a, a_2d, transa),
+        reference(B_q, fp8_dtype_b, False, not transb),
+    )
 
 
 # ==============================================================================
@@ -1188,6 +1273,138 @@ def test_flydsl_mxfp4_unsupported_shape_raises():
     A_mxfp4, B_mxfp4, _, _ = create_mxfp4_tensors(128, 512, 256, "TN")
     with pytest.raises(FlyDSLUnsupportedError):
         te_generic_gemm_flydsl(A_mxfp4, True, B_mxfp4, False, None, None, tex.DType.kBFloat16)
+
+
+_FP8_BLOCKWISE_SCALES = ["e8m0", "fp32"]
+
+
+def _set_fp8_blockwise_scales(monkeypatch, scales):
+    """Pick the FP8 block-scaling GEMM path the way TE does: power-of-two scales run the
+    E8M0-scaled WMMA, NVTE_FP8_BLOCK_SCALING_FP32_SCALES=1 the FP32 split accumulator."""
+    if scales == "fp32":
+        monkeypatch.setenv("NVTE_FP8_BLOCK_SCALING_FP32_SCALES", "1")
+    else:
+        monkeypatch.delenv("NVTE_FP8_BLOCK_SCALING_FP32_SCALES", raising=False)
+    return scales == "e8m0"
+
+
+def _assert_fp8_blockwise_close(output, expected, out_dtype):
+    """Tolerances relative to the output magnitude: matrix hardware does not accumulate FP8 dot
+    products exactly (the native gfx950 blockwise GEMM is ~1e-5 off an FP64 reference), while a
+    misindexed block scale is off by O(max|expected|)."""
+    rtol = {torch.float32: 1e-3, torch.bfloat16: 1e-2, torch.float16: 2e-3}[out_dtype]
+    atol = (2e-4 if out_dtype == torch.float32 else rtol) * expected.abs().max().item()
+    assert_gemm_close(output, expected, atol=atol, rtol=rtol)
+
+
+@requires_flydsl_fp8_blockwise_backend
+@pytest.mark.parametrize("M, K, N", FLYDSL_FP8_BLOCKWISE_SHAPES)
+@pytest.mark.parametrize("layout", LAYOUTS)
+@pytest.mark.parametrize("a_2d", [True, False], ids=["1Dx2D", "1Dx1D"])
+@pytest.mark.parametrize("scales", _FP8_BLOCKWISE_SCALES)
+def test_flydsl_vs_pytorch_fp8_blockwise(M, K, N, layout, a_2d, scales, monkeypatch):
+    """Test FP8 block-scaled FlyDSL GEMMs (gfx1250) against an FP32 PyTorch reference."""
+    torch.manual_seed(42)
+    pow2 = _set_fp8_blockwise_scales(monkeypatch, scales)
+
+    A_q, B_q, A_deq, B_deq = create_fp8_blockwise_tensors(
+        M, K, N, layout, tex.DType.kFloat8E4M3, tex.DType.kFloat8E4M3, a_2d, pow2
+    )
+    output = flydsl_call_gemm(A_q, B_q, layout, out_dtype=torch.float32, use_flydsl=True)
+    expected = compute_pytorch_reference(A_deq, B_deq, layout)
+
+    assert output.dtype == torch.float32
+    _assert_fp8_blockwise_close(output, expected, torch.float32)
+
+
+@requires_flydsl_fp8_blockwise_backend
+@pytest.mark.parametrize("layout", LAYOUTS)
+@pytest.mark.parametrize("fp8_format", FLYDSL_FP8_FORMAT_COMBOS, ids=FLYDSL_FP8_FORMAT_IDS)
+@pytest.mark.parametrize("scales", _FP8_BLOCKWISE_SCALES)
+def test_flydsl_vs_pytorch_fp8_blockwise_formats(layout, fp8_format, scales, monkeypatch):
+    """Same- and mixed-format (hybrid recipe) FP8 block-scaled FlyDSL GEMMs."""
+    torch.manual_seed(42)
+    pow2 = _set_fp8_blockwise_scales(monkeypatch, scales)
+
+    A_q, B_q, A_deq, B_deq = create_fp8_blockwise_tensors(
+        512, 512, 512, layout, *fp8_format, a_2d=True, pow2_scales=pow2
+    )
+    output = flydsl_call_gemm(A_q, B_q, layout, out_dtype=torch.float32, use_flydsl=True)
+    expected = compute_pytorch_reference(A_deq, B_deq, layout)
+    _assert_fp8_blockwise_close(output, expected, torch.float32)
+
+
+@requires_flydsl_fp8_blockwise_backend
+@pytest.mark.parametrize("layout", LAYOUTS)
+@pytest.mark.parametrize(
+    "out_dtype", [torch.float32, torch.bfloat16, torch.float16], ids=["fp32", "bf16", "fp16"]
+)
+@pytest.mark.parametrize("scales", _FP8_BLOCKWISE_SCALES)
+def test_flydsl_vs_pytorch_fp8_blockwise_out_dtype(layout, out_dtype, scales, monkeypatch):
+    """FP8 block-scaled FlyDSL GEMMs with FP32 / BF16 / FP16 output."""
+    torch.manual_seed(42)
+    pow2 = _set_fp8_blockwise_scales(monkeypatch, scales)
+
+    # unit magnitudes keep the FP16 output in range
+    e4m3 = tex.DType.kFloat8E4M3
+    A_q, B_q, A_deq, B_deq = create_fp8_blockwise_tensors(
+        512, 512, 768, layout, e4m3, e4m3, True, pow2, magnitudes=False
+    )
+    output = flydsl_call_gemm(A_q, B_q, layout, out_dtype=out_dtype, use_flydsl=True)
+    expected = compute_pytorch_reference(A_deq, B_deq, layout)
+
+    assert output.dtype == out_dtype
+    _assert_fp8_blockwise_close(output, expected, out_dtype)
+
+
+@requires_flydsl_fp8_blockwise_backend
+def test_flydsl_fp8_blockwise_fp32_quantizer_scales_without_env(monkeypatch):
+    """A quantizer that produced non-power-of-two scales gets the exact FP32 path even when
+    NVTE_FP8_BLOCK_SCALING_FP32_SCALES is unset."""
+    torch.manual_seed(42)
+    monkeypatch.delenv("NVTE_FP8_BLOCK_SCALING_FP32_SCALES", raising=False)
+
+    A_q, B_q, A_deq, B_deq = create_fp8_blockwise_tensors(
+        512, 512, 512, "TN", tex.DType.kFloat8E4M3, tex.DType.kFloat8E4M3, True, False
+    )
+    output = flydsl_call_gemm(A_q, B_q, "TN", out_dtype=torch.float32, use_flydsl=True)
+    expected = compute_pytorch_reference(A_deq, B_deq, "TN")
+    _assert_fp8_blockwise_close(output, expected, torch.float32)
+
+
+@requires_flydsl_fp8_blockwise_backend
+@pytest.mark.parametrize(
+    "M, K, N, a_2d, b_2d",
+    [
+        (128, 512, 256, True, False),  # M is not a multiple of the 256-wide kernel tile
+        (512, 512, 512, True, True),  # 2D-scaled TE B (only 1Dx1D and 1Dx2D are supported)
+    ],
+    ids=["unaligned_M", "2D_B"],
+)
+def test_flydsl_fp8_blockwise_unsupported_raises(M, K, N, a_2d, b_2d):
+    """FP8 block-scaling configs FlyDSL cannot run raise FlyDSLUnsupportedError.
+
+    ``general_gemm`` raises it, as gfx1250 has no other FP8 block-scaling GEMM.
+    """
+    from transformer_engine.pytorch.flydsl_kernels.gemm import (
+        FlyDSLUnsupportedError,
+        te_generic_gemm_flydsl,
+    )
+
+    torch.manual_seed(42)
+    A_ref, B_ref = create_regular_tensors(M, K, N, "TN", dtype=torch.bfloat16)
+
+    def quantize(t, is_2d):
+        return Float8BlockQuantizer(
+            fp8_dtype=tex.DType.kFloat8E4M3,
+            rowwise=True,
+            columnwise=True,
+            block_scaling_dim=2 if is_2d else 1,
+        )(t)
+
+    A_q, B_q = quantize(A_ref, a_2d), quantize(B_ref, b_2d)
+    with pytest.raises(FlyDSLUnsupportedError):
+        te_generic_gemm_flydsl(A_q, True, B_q, False, None, None, tex.DType.kBFloat16)
 
 
 # --- Approach 2: FlyDSL vs native C++ ``generic_gemm`` reference --------------

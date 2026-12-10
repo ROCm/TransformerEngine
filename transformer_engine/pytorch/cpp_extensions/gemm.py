@@ -1159,9 +1159,14 @@ def general_gemm(
     # Use bfloat16 as default bias_dtype
     bias_dtype = TE_DType[torch.bfloat16 if bias is None else bias.dtype]
 
-    # MXFP4 GEMM: FlyDSL on gfx1250 (no fallback), else route to AITER a4w4 ASM kernels,
-    # unless the hipBLASLt backend is opted in via NVTE_ROCM_USE_HIPBLASLT_MXFP4
-    if isinstance(A, MXFP4TensorStorage) or isinstance(B, MXFP4TensorStorage):
+    # MXFP4 and FP8 block-scaled GEMMs on gfx1250 run on FlyDSL (no fallback). Elsewhere MXFP4
+    # routes to AITER a4w4 ASM kernels, unless the hipBLASLt backend is opted in via
+    # NVTE_ROCM_USE_HIPBLASLT_MXFP4, and FP8 block scaling to the native backend below.
+    is_mxfp4 = isinstance(A, MXFP4TensorStorage) or isinstance(B, MXFP4TensorStorage)
+    is_fp8_blockwise = isinstance(A, Float8BlockwiseQTensorStorage) or isinstance(
+        B, Float8BlockwiseQTensorStorage
+    )
+    if is_mxfp4 or is_fp8_blockwise:
         if IS_HIP_EXTENSION and get_device_compute_capability() == (12, 5):
             from ..flydsl_kernels.gemm import te_generic_gemm_flydsl
 
@@ -1192,6 +1197,7 @@ def general_gemm(
             if debug_quantizer is not None:
                 out = debug_quantizer.process_gemm_output(out)
             return out, bias_grad, gelu_input, extra_output
+    if is_mxfp4:
         if not bool(int(os.environ.get("NVTE_ROCM_USE_HIPBLASLT_MXFP4", "0"))):
             result = mxfp4_gemm(
                 A,
@@ -1205,7 +1211,7 @@ def general_gemm(
             )
             return result, None, None, None
 
-    if isinstance(A, Float8BlockwiseQTensorStorage) or isinstance(B, Float8BlockwiseQTensorStorage):
+    if is_fp8_blockwise:
         # FP8 block-scaling requires split accumulator
         use_split_accumulator = True
 
