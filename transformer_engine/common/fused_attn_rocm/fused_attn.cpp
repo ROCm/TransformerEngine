@@ -146,7 +146,7 @@ std::pair<int64_t, int64_t> check_set_window_size(NVTE_Mask_Type attn_mask_type,
   const bool nvte_log_fused_attn_config =
       transformer_engine::getenv<bool>("NVTE_LOG_FUSED_ATTN_CONFIG");
   if(transformer_engine::fused_attn_rocm::is_causal_mask(attn_mask_type)){
-    if(window_size==std::make_pair<int64_t, int64_t>(-1, -1) || (window_size.first >=0 && window_size.second!=0)){
+    if(window_size==std::pair<int64_t, int64_t>(-1, -1) || (window_size.first >=0 && window_size.second!=0)){
       //TODO: better INFO logging
       if(nvte_log_fused_attn_config){
         std::cout<<"window_size should be (-1, 0) or (>=0, 0) for attn_mask_type="<<attn_mask_type<<std::endl;

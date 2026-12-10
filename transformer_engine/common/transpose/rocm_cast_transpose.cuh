@@ -99,7 +99,7 @@ rocm_cast_transpose_kernel(const IType *__restrict__ input,
                         local_t[j2 + k][iter].val[i2] = out_c.val[j2 + k];
                     }
                 }
-            } else
+            } else  // NOLINT(readability/braces)
 #endif  // #ifdef HAS_PACK_4xFLOAT8
             {
 #pragma unroll
@@ -194,8 +194,8 @@ void rocm_ct_launch(const IType *in, const float *noop,
                     size_t col_off, size_t row_off,
                     size_t sub_cols, size_t sub_rows,
                     size_t stride_row, size_t stride_col, hipStream_t stream) {
-    constexpr int TN  = ROCM_CT_WARP_SIZE * (LOAD_SZ / (int)sizeof(IType));
-    constexpr int TM  = ROCM_CT_WARP_SIZE * (STORE_SZ / (int)sizeof(OType));
+    constexpr int TN  = ROCM_CT_WARP_SIZE * (LOAD_SZ / static_cast<int>(sizeof(IType)));
+    constexpr int TM  = ROCM_CT_WARP_SIZE * (STORE_SZ / static_cast<int>(sizeof(OType)));
     constexpr int BLK = ROCM_CT_WARP_SIZE * WPT;
     int nblk = (sub_cols / TN) * (sub_rows / TM);
     if (nblk > 0) {

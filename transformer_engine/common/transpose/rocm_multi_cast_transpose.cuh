@@ -89,7 +89,7 @@ mct_cast_store(
                         local_t[j2 + k][iter].val[i2] = out_c.val[j2 + k];
                     }
                 }
-            } else
+            } else  // NOLINT(readability/braces)
 #endif
             {
 #pragma unroll

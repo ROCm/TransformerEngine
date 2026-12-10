@@ -103,8 +103,11 @@ __device__ __forceinline__ void gemm_epilogue(
     const int c_lo = block_col * WARPS_COL * 2 + warp_n;
     const int c_hi = block_col * WARPS_COL * 2 + WARPS_COL + warp_n;
     auto mk = [](int r, int c) {
-        if constexpr (TRANSPOSE_OUT) { return kittens::coord<RT_C_T>{0, 0, c, r}; }
-        else                         { return kittens::coord<RT_C_T>{0, 0, r, c}; }
+        if constexpr (TRANSPOSE_OUT) {
+            return kittens::coord<RT_C_T>{0, 0, c, r};
+        } else {
+            return kittens::coord<RT_C_T>{0, 0, r, c};
+        }
     };
     auto out_coord_A = mk(r_lo, c_lo);
     auto out_coord_B = mk(r_lo, c_hi);
@@ -458,8 +461,8 @@ __global__ __launch_bounds__(NUM_THREADS, 2) void mxfp8_gemm_nt_kernel(const gl_
     gl_fp8_rt A_local(A);
     gl_fp8_rt B_local(B);
     if constexpr (SPLIT_K) {
-        A_local.raw_ptr += (size_t)split_id * k_iters * BLOCK_K * A_local.template stride<2>();
-        B_local.raw_ptr += (size_t)split_id * k_iters * BLOCK_K * B_local.template stride<2>();
+        A_local.raw_ptr += static_cast<size_t>(split_id) * k_iters * BLOCK_K * A_local.template stride<2>();
+        B_local.raw_ptr += static_cast<size_t>(split_id) * k_iters * BLOCK_K * B_local.template stride<2>();
     }
 
     constexpr int bpt = ST_A::underlying_subtile_bytes_per_thread;
@@ -502,7 +505,7 @@ __global__ __launch_bounds__(NUM_THREADS, 2) void mxfp8_gemm_nt_kernel(const gl_
 
     OutGL C_local(C);
     if constexpr (SPLIT_K) {
-        C_local.raw_ptr += (size_t)split_id * N * C_local.template stride<2>();
+        C_local.raw_ptr += static_cast<size_t>(split_id) * N * C_local.template stride<2>();
     }
 
     gemm_epilogue<EPILOGUE, ACCUMULATE, true, RT_C, RT_C_T>(cA, cB, cC, cD, C_local, AuxGL, bias, bias_dtype,
@@ -522,9 +525,9 @@ static void launch_gemm_typed(
     int k_iters = K / BLOCK_K;
 
     gl_fp8_rt gl_A((kittens::fp8e4m3 *)A, nullptr, nullptr,
-                   TRANSA ? (size_t)M : (size_t)K, TRANSA ? (size_t)K : (size_t)M);
+                   TRANSA ? static_cast<size_t>(M) : static_cast<size_t>(K), TRANSA ? static_cast<size_t>(K) : static_cast<size_t>(M));
     gl_fp8_rt gl_B((kittens::fp8e4m3 *)B, nullptr, nullptr,
-                   TRANSB ? (size_t)K : (size_t)N, TRANSB ? (size_t)N : (size_t)K);
+                   TRANSB ? static_cast<size_t>(K) : static_cast<size_t>(N), TRANSB ? static_cast<size_t>(N) : static_cast<size_t>(K));
     gl_scale_rt gl_SA(reinterpret_cast<kittens::fp8e8m0 *>(const_cast<uint32_t *>(packed_sa)),
                       k_iters * tiles_M, nullptr, nullptr, nullptr);
     // B scale buffer is 2 tiles for the hi/lo group split
@@ -540,8 +543,8 @@ static void launch_gemm_typed(
             // FLIPPED slots: the A slot takes B's tensor (the activation, K-contiguous [N,K]) and
             // the B slot takes A's tensor (the weight, K-major [K,M]); the scale buffers follow.
             // gl_C and aux_gl are unchanged -- the accumulator lands in C's existing [N,M] memory.
-            gl_fp8_rt gl_A_nn((kittens::fp8e4m3 *)B, nullptr, nullptr, (size_t)N, (size_t)K);
-            gl_fp8_rt gl_B_nn((kittens::fp8e4m3 *)A, nullptr, nullptr, (size_t)K, (size_t)M);
+            gl_fp8_rt gl_A_nn((kittens::fp8e4m3 *)B, nullptr, nullptr, static_cast<size_t>(N), static_cast<size_t>(K));
+            gl_fp8_rt gl_B_nn((kittens::fp8e4m3 *)A, nullptr, nullptr, static_cast<size_t>(K), static_cast<size_t>(M));
             gl_scale_rt gl_SA_nn(reinterpret_cast<kittens::fp8e8m0 *>(const_cast<uint32_t *>(packed_sa)),
                                  k_iters * tiles_N, nullptr, nullptr, nullptr);
             gl_scale_rt gl_SB_nn(reinterpret_cast<kittens::fp8e8m0 *>(const_cast<uint32_t *>(packed_sb)),
@@ -555,11 +558,11 @@ static void launch_gemm_typed(
         }
     };
     if (out_dtype == OutDtype::BF16) {
-        launch(gl_bf16_rt((kittens::bf16 *)C, nullptr, nullptr, (size_t)N, (size_t)M));
+        launch(gl_bf16_rt((kittens::bf16 *)C, nullptr, nullptr, static_cast<size_t>(N), static_cast<size_t>(M)));
     } else if (out_dtype == OutDtype::FP16) {
-        launch(gl_fp16_rt((half *)C, nullptr, nullptr, (size_t)N, (size_t)M));
+        launch(gl_fp16_rt(reinterpret_cast<half *>(C), nullptr, nullptr, static_cast<size_t>(N), static_cast<size_t>(M)));
     } else {
-        launch(gl_f32_rt((float *)C, nullptr, nullptr, (size_t)N, (size_t)M));
+        launch(gl_f32_rt(reinterpret_cast<float *>(C), nullptr, nullptr, static_cast<size_t>(N), static_cast<size_t>(M)));
     }
 }
 
@@ -571,17 +574,17 @@ static void launch_gemm(
     int M, int N, int K, OutDtype out_dtype, OutDtype aux_dtype, hipStream_t stream) {
 
     if (aux_gelu && aux_dtype == OutDtype::BF16) {
-        gl_bf16_rt aux_gl((kittens::bf16 *)aux_gelu, nullptr, nullptr, (size_t)N, (size_t)M);
+        gl_bf16_rt aux_gl((kittens::bf16 *)aux_gelu, nullptr, nullptr, static_cast<size_t>(N), static_cast<size_t>(M));
         launch_gemm_typed<TRANSA, TRANSB, EPILOGUE, CBSZ, BLGP, ACCUMULATE>(A, B, C, packed_sa, packed_sb,
             bias, bias_dtype, aux_gl, M, N, K, out_dtype, stream);
     } else if (aux_gelu && aux_dtype == OutDtype::FP16) {
-        gl_fp16_rt aux_gl((half *)aux_gelu, nullptr, nullptr, (size_t)N, (size_t)M);
+        gl_fp16_rt aux_gl(reinterpret_cast<half *>(aux_gelu), nullptr, nullptr, static_cast<size_t>(N), static_cast<size_t>(M));
         launch_gemm_typed<TRANSA, TRANSB, EPILOGUE, CBSZ, BLGP, ACCUMULATE>(A, B, C, packed_sa, packed_sb,
             bias, bias_dtype, aux_gl, M, N, K, out_dtype, stream);
     } else {
         static float _ = 0.f;
-        gl_f32_rt aux_gl(aux_gelu ? (float *)aux_gelu : &_, nullptr, nullptr,
-                         aux_gelu ? (size_t)N : 1, aux_gelu ? (size_t)M : 1);
+        gl_f32_rt aux_gl(aux_gelu ? reinterpret_cast<float *>(aux_gelu) : &_, nullptr, nullptr,
+                         aux_gelu ? static_cast<size_t>(N) : 1, aux_gelu ? static_cast<size_t>(M) : 1);
         launch_gemm_typed<TRANSA, TRANSB, EPILOGUE, CBSZ, BLGP, ACCUMULATE>(A, B, C, packed_sa, packed_sb,
             bias, bias_dtype, aux_gl, M, N, K, out_dtype, stream);
     }
@@ -616,7 +619,7 @@ static void dispatch_gemm(
             launch_gemm<TRANSA, TRANSB, EPI, 1, 1, ACCUMULATE>(A, B, C, packed_sa, packed_sb,
                 bias, bias_dtype, aux_gelu, M, N, K, out_dtype, aux_dtype, stream);
         }
-    };
+    };  // NOLINT(readability/braces)
     switch (epilogue) {
         case GemmEpilogue::DEFAULT:       dispatch.template operator()<GemmEpilogue::DEFAULT>(); break;
         case GemmEpilogue::BIAS:          dispatch.template operator()<GemmEpilogue::BIAS>(); break;
@@ -629,18 +632,18 @@ constexpr int SPLITK_MAX_SPLITS     = 8;
 constexpr int SPLITK_MAX_CTAS       = 256;
 constexpr int SPLITK_MIN_K          = 1024;
 constexpr int SPLITK_REDUCE_THREADS = 256;
-constexpr size_t SPLITK_MAX_PARTIAL_BYTES = (size_t)64 << 20;
+constexpr size_t SPLITK_MAX_PARTIAL_BYTES = static_cast<size_t>(64) << 20;
 
 template <typename OutT>
 __global__ __launch_bounds__(SPLITK_REDUCE_THREADS)
 void splitk_reduce_kernel(const float4 *__restrict__ partials, OutT *__restrict__ out, size_t n4, int splits) {
-    size_t i = blockIdx.x * (size_t)blockDim.x + threadIdx.x;
+    size_t i = blockIdx.x * static_cast<size_t>(blockDim.x) + threadIdx.x;
     if (i >= n4) {
         return;
     }
     float4 acc = partials[i];
     for (int s = 1; s < splits; s++) {
-        float4 v = partials[(size_t)s * n4 + i];
+        float4 v = partials[static_cast<size_t>(s) * n4 + i];
         acc.x += v.x;
         acc.y += v.y;
         acc.z += v.z;
@@ -653,7 +656,7 @@ void splitk_reduce_kernel(const float4 *__restrict__ partials, OutT *__restrict_
 }
 
 static size_t splitk_workspace_bytes(int M, int N, int splits) {
-    return (size_t)splits * M * N * sizeof(float);
+    return static_cast<size_t>(splits) * M * N * sizeof(float);
 }
 
 static int select_splitk_nt(int M, int N, int K) {
@@ -679,33 +682,33 @@ static void launch_splitk_nt(
     const int k_iters = K / BLOCK_K;
     const int grid    = tiles_M * tiles_N * splits;
 
-    float *partials = (float *)ws;
+    float *partials = reinterpret_cast<float *>(ws);
 
-    gl_fp8_rt gl_A((kittens::fp8e4m3 *)A, nullptr, nullptr, (size_t)K, (size_t)M);
-    gl_fp8_rt gl_B((kittens::fp8e4m3 *)B, nullptr, nullptr, (size_t)K, (size_t)N);
+    gl_fp8_rt gl_A((kittens::fp8e4m3 *)A, nullptr, nullptr, static_cast<size_t>(K), static_cast<size_t>(M));
+    gl_fp8_rt gl_B((kittens::fp8e4m3 *)B, nullptr, nullptr, static_cast<size_t>(K), static_cast<size_t>(N));
     gl_scale_rt gl_SA(reinterpret_cast<kittens::fp8e8m0 *>(const_cast<uint32_t *>(packed_sa)),
                       k_iters * tiles_M, nullptr, nullptr, nullptr);
     gl_scale_rt gl_SB(reinterpret_cast<kittens::fp8e8m0 *>(const_cast<uint32_t *>(packed_sb)),
                       2 * k_iters * tiles_N, nullptr, nullptr, nullptr);
-    gl_f32_rt gl_C(partials, nullptr, nullptr, (size_t)N, (size_t)M);
+    gl_f32_rt gl_C(partials, nullptr, nullptr, static_cast<size_t>(N), static_cast<size_t>(M));
     static float dummy_aux = 0.f;
     gl_f32_rt aux_gl(&dummy_aux, nullptr, nullptr, 1, 1);
 
     mxfp8_gemm_nt_kernel<true, GemmEpilogue::DEFAULT, CBSZ, BLGP><<<grid, NUM_THREADS, 0, stream>>>(
         gl_A, gl_B, gl_C, aux_gl, gl_SA, gl_SB, nullptr, 0, N, K, tiles_M, tiles_N, splits);
 
-    const size_t n4 = (size_t)M * N * sizeof(float) / sizeof(float4);
-    const int reduce_grid = kittens::ceil_div((int)n4, SPLITK_REDUCE_THREADS);
+    const size_t n4 = static_cast<size_t>(M) * N * sizeof(float) / sizeof(float4);
+    const int reduce_grid = kittens::ceil_div(static_cast<int>(n4), SPLITK_REDUCE_THREADS);
     const float4 *partials4 = (const float4 *)partials;
     if (out_dtype == OutDtype::BF16) {
         splitk_reduce_kernel<<<reduce_grid, SPLITK_REDUCE_THREADS, 0, stream>>>(
             partials4, (kittens::bf16 *)C, n4, splits);
     } else if (out_dtype == OutDtype::FP16) {
         splitk_reduce_kernel<<<reduce_grid, SPLITK_REDUCE_THREADS, 0, stream>>>(
-            partials4, (half *)C, n4, splits);
+            partials4, reinterpret_cast<half *>(C), n4, splits);
     } else {
         splitk_reduce_kernel<<<reduce_grid, SPLITK_REDUCE_THREADS, 0, stream>>>(
-            partials4, (float *)C, n4, splits);
+            partials4, reinterpret_cast<float *>(C), n4, splits);
     }
 }
 
@@ -743,12 +746,12 @@ static bool mxfp8_gemm_impl(
     constexpr bool NN_FLIP = !TRANSA && !TRANSB;
     int a_slot_tiles = NN_FLIP ? tiles_N : tiles_M;
     int b_slot_tiles = NN_FLIP ? tiles_M : tiles_N;
-    size_t sa_bytes = kittens_align_up((size_t)k_iters * a_slot_tiles * 256 * sizeof(uint32_t), 256);
-    size_t sb_bytes = kittens_align_up((size_t)k_iters * b_slot_tiles * 512 * sizeof(uint32_t), 256);
+    size_t sa_bytes = kittens_align_up(static_cast<size_t>(k_iters) * a_slot_tiles * 256 * sizeof(uint32_t), 256);
+    size_t sb_bytes = kittens_align_up(static_cast<size_t>(k_iters) * b_slot_tiles * 512 * sizeof(uint32_t), 256);
     if (workspace_size < sa_bytes + sb_bytes) return false;
 
-    auto *packed_sa = (uint32_t *)workspace;
-    auto *packed_sb = (uint32_t *)((uint8_t *)workspace + sa_bytes);
+    auto *packed_sa = reinterpret_cast<uint32_t *>(workspace);
+    auto *packed_sb = reinterpret_cast<uint32_t *>(reinterpret_cast<uint8_t *>(workspace) + sa_bytes);
 
     // COLWISE describes the raw scale buffer's own layout and stays welded to its tensor
     // (scale_A -> !TRANSA, scale_B -> TRANSB); only the <STEP,NG> geometry follows the slot.
@@ -767,7 +770,7 @@ static bool mxfp8_gemm_impl(
             KITTENS_BOOL_SWITCH(a_fp8_code, CBSZ,
                 KITTENS_BOOL_SWITCH(b_fp8_code, BLGP,
                     launch_splitk_nt<CBSZ, BLGP>(A, B, C, packed_sa, packed_sb, M, N, K, splits,
-                        static_cast<OutDtype>(out_dtype_code), (uint8_t *)workspace + sa_bytes + sb_bytes, stream);
+                        static_cast<OutDtype>(out_dtype_code), reinterpret_cast<uint8_t *>(workspace) + sa_bytes + sb_bytes, stream);
             )) // NOLINT(*)
             return true;
         }
@@ -883,7 +886,7 @@ __global__ void pack_scales_tab_kernel(const PackTab tab, uint32_t *__restrict__
         e = hk_upper_bound(tab.off, num_experts, tile_id / k_iters);
         int tpc = tab.off[e + 1] - tab.off[e];
         tile_id -= k_iters * tab.off[e];
-        pack_scale_tile<COLWISE, STEP, NG>(tab.src[e], ln + (size_t)k_iters * tab.off[e] * NG * 64, tpc * 256,
+        pack_scale_tile<COLWISE, STEP, NG>(tab.src[e], ln + static_cast<size_t>(k_iters) * tab.off[e] * NG * 64, tpc * 256,
                                            scale_K, tile_id / tpc, tile_id % tpc, tile_id);
     } else if constexpr (MODE == ScalePack::VARYING) {
         int e_k_iters = tab.k_iters[e];
@@ -893,7 +896,7 @@ __global__ void pack_scales_tab_kernel(const PackTab tab, uint32_t *__restrict__
         pack_scale_tile<COLWISE, STEP, NG>(tab.src[e], ln + tab.off[e], dim, e_k_iters * 4,
                                            tile_id / tiles_per_col, tile_id % tiles_per_col, tile_id);
     } else {
-        pack_scale_tile<COLWISE, STEP, NG>(tab.src[e], ln + (size_t)e * expert_stride, dim, scale_K,
+        pack_scale_tile<COLWISE, STEP, NG>(tab.src[e], ln + static_cast<size_t>(e) * expert_stride, dim, scale_K,
                                            tile_id / tiles_per_col, tile_id % tiles_per_col, tile_id);
     }
 }
@@ -965,8 +968,8 @@ void mxfp8_grouped_tn_kernel(const gl_fp8_rt A, const gl_fp8_rt B, const OutGL C
 
         gl_fp8_rt A_local(A);
         gl_fp8_rt B_local(B);
-        A_local.raw_ptr = (T *)tab.a[expert_id];
-        B_local.raw_ptr = (T *)tab.b[expert_id];
+        A_local.raw_ptr = const_cast<T *>(static_cast<const T *>(tab.a[expert_id]));
+        B_local.raw_ptr = const_cast<T *>(static_cast<const T *>(tab.b[expert_id]));
 
         const uint32_t a_row_stride = A_local.template stride<2>() * sizeof(T);
         const uint32_t b_row_stride = B_local.template stride<2>() * sizeof(T);
@@ -998,7 +1001,7 @@ void mxfp8_grouped_tn_kernel(const gl_fp8_rt A, const gl_fp8_rt B, const OutGL C
         gemm_epilogue<GemmEpilogue::DEFAULT, false, true, RT_C, RT_C_T>(cA, cB, cC, cD, C_local, GroupedNoAux{},
             nullptr, 0, block_m, block_row, block_col, warp_m, warp_n);
     }
-}
+}  // NOLINT(readability/namespace)
 
 template <int CBSZ, int BLGP, typename OutGL>
 __global__ __launch_bounds__(NUM_THREADS, 2)
@@ -1090,8 +1093,8 @@ void mxfp8_grouped_nn_kernel(const gl_fp8_rt A, const gl_fp8_rt B, const OutGL C
 
         gl_fp8_rt A_local(A);
         gl_fp8_rt B_local(B);
-        A_local.raw_ptr = (T *)tab.a[expert_id];
-        B_local.raw_ptr = (T *)tab.b[expert_id];
+        A_local.raw_ptr = const_cast<T *>(static_cast<const T *>(tab.a[expert_id]));
+        B_local.raw_ptr = const_cast<T *>(static_cast<const T *>(tab.b[expert_id]));
 
         const T *a_base = (const T *)&A_local[{0, 0, 0, 0}];
         const T *b_base = (const T *)&B_local[{0, 0, 0, 0}];
@@ -1187,14 +1190,14 @@ static void grouped_mxfp8_gemm_chunk(const void *const *A_array, const void *con
             atab, sb_pk, num_experts, 0, scale_K, k_iters, 0, 0);
     }
 
-    gl_fp8_rt gl_A((kittens::fp8e4m3 *)tab.a[0], nullptr, nullptr, nn ? (size_t)max_N : (size_t)M, (size_t)K);
-    gl_fp8_rt gl_B((kittens::fp8e4m3 *)tab.b[0], nullptr, nullptr, nn ? (size_t)K : (size_t)max_N,
-                   nn ? (size_t)M : (size_t)K);
+    gl_fp8_rt gl_A((kittens::fp8e4m3 *)tab.a[0], nullptr, nullptr, nn ? static_cast<size_t>(max_N) : static_cast<size_t>(M), static_cast<size_t>(K));
+    gl_fp8_rt gl_B((kittens::fp8e4m3 *)tab.b[0], nullptr, nullptr, nn ? static_cast<size_t>(K) : static_cast<size_t>(max_N),
+                   nn ? static_cast<size_t>(M) : static_cast<size_t>(K));
     gl_scale_rt gl_SA(reinterpret_cast<kittens::fp8e8m0 *>(sa_pk),
                       nn ? k_iters * n_tiles : num_experts * k_iters * tiles_M, nullptr, nullptr, nullptr);
     gl_scale_rt gl_SB(reinterpret_cast<kittens::fp8e8m0 *>(sb_pk),
                       nn ? 2 * num_experts * k_iters * tiles_M : 2 * k_iters * n_tiles, nullptr, nullptr, nullptr);
-    OutGL gl_C((typename OutGL::dtype *)C_array[0], nullptr, nullptr, (size_t)max_N, (size_t)M);
+    OutGL gl_C((typename OutGL::dtype *)C_array[0], nullptr, nullptr, static_cast<size_t>(max_N), static_cast<size_t>(M));
 
     const int a_slot_fp8 = nn ? b_fp8 : a_fp8;
     const int b_slot_fp8 = nn ? a_fp8 : b_fp8;
@@ -1243,17 +1246,17 @@ static bool grouped_mxfp8_gemm(
     }
 
     int k_iters = K / BLOCK_K;
-    size_t act_words    = (size_t)k_iters * total_N;
-    size_t weight_words = (size_t)k_iters * std::min(num_experts, MAX_TAB_EXPERTS) * M;
+    size_t act_words    = static_cast<size_t>(k_iters) * total_N;
+    size_t weight_words = static_cast<size_t>(k_iters) * std::min(num_experts, MAX_TAB_EXPERTS) * M;
     size_t sa_pk_bytes  = kittens_align_up((transa ? weight_words : act_words) * sizeof(uint32_t), 256);
     size_t sb_pk_bytes  = kittens_align_up(2 * (transa ? act_words : weight_words) * sizeof(uint32_t), 256);
     if (workspace_size < SCHED_CTR_BYTES + sa_pk_bytes + sb_pk_bytes) {
         warn_fallback("HK-grouped", "workspace too small"); return false;
     }
 
-    auto *ctr   = (int *)workspace;
-    auto *sa_pk = (uint32_t *)((uint8_t *)workspace + SCHED_CTR_BYTES);
-    auto *sb_pk = (uint32_t *)((uint8_t *)workspace + SCHED_CTR_BYTES + sa_pk_bytes);
+    auto *ctr   = reinterpret_cast<int *>(workspace);
+    auto *sa_pk = reinterpret_cast<uint32_t *>(reinterpret_cast<uint8_t *>(workspace) + SCHED_CTR_BYTES);
+    auto *sb_pk = reinterpret_cast<uint32_t *>(reinterpret_cast<uint8_t *>(workspace) + SCHED_CTR_BYTES + sa_pk_bytes);
     int a_fp8 = fp8_code(static_cast<KittensDType>(a_dtype));
     int b_fp8 = fp8_code(static_cast<KittensDType>(b_dtype));
 
@@ -1313,7 +1316,7 @@ void mxfp8_wgrad_nt_kernel(
     uint32_t b_frag[RT_B::height];
     col_frag_addrs<RT_B>(b_frag, Bs[0][0], warp_n * REG_N);
 
-    const bool static_sched = num_tiles <= SCHED_ROUNDS * (int)gridDim.x;
+    const bool static_sched = num_tiles <= SCHED_ROUNDS * static_cast<int>(gridDim.x);
     int iter = 0;
     int wgid = 0;
     int zero;
@@ -1326,7 +1329,7 @@ void mxfp8_wgrad_nt_kernel(
 #pragma unroll 1
     for (;; iter++) {
         if (threadIdx.x == 0) {
-            const int i = static_sched ? (int)blockIdx.x + iter * (int)gridDim.x : atomicAdd(&ctr[SCHED_CTR_GLOBAL], 1);
+            const int i = static_sched ? static_cast<int>(blockIdx.x) + iter * static_cast<int>(gridDim.x) : atomicAdd(&ctr[SCHED_CTR_GLOBAL], 1);
             s_wgid = i < num_tiles ? kittens::chiplet_transform_chunked(i, num_tiles, NUM_XCDS_AFF, SCHED_CHUNK)
                                    : num_tiles;
         }
@@ -1367,9 +1370,9 @@ void mxfp8_wgrad_nt_kernel(
                 using U = typename OutGL::dtype;
                 constexpr int VEC_PER_ROW = BLOCK_COL * sizeof(U) / sizeof(uint4);
                 const size_t ld = C.cols();
-                U *tile = (U *)info.d_ptr + (size_t)block_col * BLOCK_ROW * ld + (size_t)block_row * BLOCK_COL;
+                U *tile = reinterpret_cast<U *>(info.d_ptr) + static_cast<size_t>(block_col) * BLOCK_ROW * ld + static_cast<size_t>(block_row) * BLOCK_COL;
                 for (int i = threadIdx.x; i < BLOCK_ROW * VEC_PER_ROW; i += NUM_THREADS) {
-                    uint4 *row = reinterpret_cast<uint4 *>(tile + (size_t)(i / VEC_PER_ROW) * ld);
+                    uint4 *row = reinterpret_cast<uint4 *>(tile + static_cast<size_t>(i / VEC_PER_ROW) * ld);
                     row[i % VEC_PER_ROW] = uint4{0, 0, 0, 0};
                 }
                 __syncthreads();
@@ -1378,10 +1381,10 @@ void mxfp8_wgrad_nt_kernel(
         }
 
         gl_fp8_rt A_local(A);
-        A_local.raw_ptr = (T *)info.a_ptr;
+        A_local.raw_ptr = const_cast<T *>(static_cast<const T *>(info.a_ptr));
 
         gl_fp8_rt B_local(B);
-        B_local.raw_ptr = (T *)info.b_ptr;
+        B_local.raw_ptr = const_cast<T *>(static_cast<const T *>(info.b_ptr));
 
         // Only the ACCUMULATE instantiation loads through the LDS DMA helpers; the other keeps G::load.
         [[maybe_unused]] TileLoad a_dma, b_dma;
@@ -1860,7 +1863,7 @@ void mxfp8_wgrad_nt_kernel(
         gemm_epilogue<GemmEpilogue::DEFAULT, ACCUMULATE, true, RT_C, RT_C_T>(cA, cB, cC, cD, C_local,
             GroupedNoAux{}, nullptr, 0, block_m, block_row, block_col, warp_m, warp_n);
     }
-}
+}  // NOLINT(readability/fn_size)
 
 template <typename OutGL>
 static void grouped_mxfp8_wgrad_chunk(const void *const *A_array, const void *const *B_array,
@@ -1908,9 +1911,9 @@ static void grouped_mxfp8_wgrad_chunk(const void *const *A_array, const void *co
 
     gl_scale_rt gl_SA(reinterpret_cast<kittens::fp8e8m0 *>(sa_pk), sa_tiles, nullptr, nullptr, nullptr);
     gl_scale_rt gl_SB(reinterpret_cast<kittens::fp8e8m0 *>(sb_pk), 2 * sb_tiles, nullptr, nullptr, nullptr);
-    gl_fp8_rt gl_A((kittens::fp8e4m3 *)A_array[order[0]], nullptr, nullptr, (size_t)max_M, (size_t)N);
-    gl_fp8_rt gl_B((kittens::fp8e4m3 *)B_array[order[0]], nullptr, nullptr, (size_t)max_M, (size_t)K);
-    OutGL gl_D((typename OutGL::dtype *)D_array[order[0]], nullptr, nullptr, (size_t)K, (size_t)N);
+    gl_fp8_rt gl_A((kittens::fp8e4m3 *)A_array[order[0]], nullptr, nullptr, static_cast<size_t>(max_M), static_cast<size_t>(N));
+    gl_fp8_rt gl_B((kittens::fp8e4m3 *)B_array[order[0]], nullptr, nullptr, static_cast<size_t>(max_M), static_cast<size_t>(K));
+    OutGL gl_D((typename OutGL::dtype *)D_array[order[0]], nullptr, nullptr, static_cast<size_t>(K), static_cast<size_t>(N));
 
     const int num_tiles = num_experts * tiles_M * tiles_N;
     KITTENS_BOOL_SWITCH(accumulate, ACCUMULATE,
@@ -1951,8 +1954,8 @@ static bool grouped_mxfp8_wgrad(const void *const *A_array, const void *const *B
             continue;
         }
         keyed.push_back({-M_g, g});
-        total_sa_entries += (size_t)(M_g / BLOCK_K) * N;
-        total_sb_entries += (size_t)2 * (M_g / BLOCK_K) * K;
+        total_sa_entries += static_cast<size_t>(M_g / BLOCK_K) * N;
+        total_sb_entries += static_cast<size_t>(2) * (M_g / BLOCK_K) * K;
         max_M = std::max(max_M, M_g);
     }
     if (keyed.empty()) {
@@ -1971,13 +1974,13 @@ static bool grouped_mxfp8_wgrad(const void *const *A_array, const void *const *B
         return false;
     }
 
-    auto *ctr   = (int *)workspace;
-    auto *sa_pk = (uint32_t *)((uint8_t *)workspace + SCHED_CTR_BYTES);
-    auto *sb_pk = (uint32_t *)((uint8_t *)workspace + SCHED_CTR_BYTES + sa_pk_bytes);
+    auto *ctr   = reinterpret_cast<int *>(workspace);
+    auto *sa_pk = reinterpret_cast<uint32_t *>(reinterpret_cast<uint8_t *>(workspace) + SCHED_CTR_BYTES);
+    auto *sb_pk = reinterpret_cast<uint32_t *>(reinterpret_cast<uint8_t *>(workspace) + SCHED_CTR_BYTES + sa_pk_bytes);
     int a_fp8 = fp8_code(static_cast<KittensDType>(a_dtype));
     int b_fp8 = fp8_code(static_cast<KittensDType>(b_dtype));
 
-    const int n = (int)order.size();
+    const int n = static_cast<int>(order.size());
     for (int c0 = 0; c0 < n; c0 += MAX_TAB_EXPERTS) {
         int ne = std::min(MAX_TAB_EXPERTS, n - c0);
         if (out_dtype == KITTENS_BFLOAT16) {

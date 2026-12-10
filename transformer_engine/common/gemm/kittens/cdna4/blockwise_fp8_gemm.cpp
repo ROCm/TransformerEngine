@@ -53,9 +53,9 @@ struct micro_globals {
     const OType *c_in;
     float beta;
     hipStream_t stream;
-    int M() const { return (int)c.rows(); }
-    int N() const { return (int)c.cols(); }
-    int K() const { return (int)a.cols(); }
+    int M() const { return static_cast<int>(c.rows()); }
+    int N() const { return static_cast<int>(c.cols()); }
+    int K() const { return static_cast<int>(a.cols()); }
     dim3 grid()  { return dim3(((M() + BLOCK_M - 1) / BLOCK_M) * ((N() + BLOCK_N - 1) / BLOCK_N)); }
     dim3 block() { return dim3(NUM_THREADS); }
 };
@@ -88,7 +88,7 @@ void micro_tk(micro_globals<kittens::fp8e4m3, kittens::fp8e4m3, OType> g) {
     const auto C = g.c;
     const float *scale_A = g.scale_a.raw_ptr;
     const float *scale_B = g.scale_b.raw_ptr;
-    const int M = (int)g.c.rows(), N = (int)g.c.cols(), K = (int)g.a.cols();
+    const int M = static_cast<int>(g.c.rows()), N = static_cast<int>(g.c.cols()), K = static_cast<int>(g.a.cols());
     const int k_iters = K / BLOCK_K;
     const int scale_K = K / SCALE_BLOCK;
     const int blocks_per_col = (N + BLOCK_N - 1) / BLOCK_N;
@@ -123,7 +123,7 @@ void micro_tk(micro_globals<kittens::fp8e4m3, kittens::fp8e4m3, OType> g) {
     const int tiles_M = (M + BLOCK_M - 1) / BLOCK_M;
     const int tiles_N = (N + BLOCK_N - 1) / BLOCK_N;
     constexpr int WGM = 8;
-    int wgid = kittens::chiplet_transform_chunked((int)blockIdx.x, (int)gridDim.x, kittens::NUM_XCDS, WGM * WGM);
+    int wgid = kittens::chiplet_transform_chunked(static_cast<int>(blockIdx.x), static_cast<int>(gridDim.x), kittens::NUM_XCDS, WGM * WGM);
     const int num_wgid_in_group = WGM * tiles_N;
     const int group_id = wgid / num_wgid_in_group;
     const int first_pid_m = group_id * WGM;
@@ -204,9 +204,9 @@ void micro_tk(micro_globals<kittens::fp8e4m3, kittens::fp8e4m3, OType> g) {
     const int sb_g1 = min(sb_g0 + 1, n_scale_blocks - 1);
     const float *sb0_ptr = scale_B + sb_g0 * scale_K;
     const float *sb1_ptr = scale_B + sb_g1 * scale_K;
-    kittens::i32x4 sb_srd = kittens::make_srsrc((const void *)scale_B, (uint32_t)(scale_K * N * (int)sizeof(float)));
+    kittens::i32x4 sb_srd = kittens::make_srsrc((const void *)scale_B, static_cast<uint32_t>(scale_K * N * static_cast<int>(sizeof(float))));
 
-    kittens::i32x4 sa_srd = kittens::make_srsrc((const void *)scale_A, (uint32_t)(scale_K * M * (int)sizeof(float)));
+    kittens::i32x4 sa_srd = kittens::make_srsrc((const void *)scale_A, static_cast<uint32_t>(scale_K * M * static_cast<int>(sizeof(float))));
     const int sa_warp = tid / kittens::WARP_THREADS;
     const int sa_lane = tid % kittens::WARP_THREADS;
     // M0 destination for row_scales_load_dma, offset to this wave's 64 of the block's 256 rows.
@@ -833,7 +833,7 @@ void micro_tk_partial_k(micro_globals<kittens::fp8e4m3, kittens::fp8e4m3, OType>
     const auto C = g.c;
     const float *scale_A = g.scale_a.raw_ptr;
     const float *scale_B = g.scale_b.raw_ptr;
-    const int M = (int)g.c.rows(), N = (int)g.c.cols(), K = (int)g.a.cols();
+    const int M = static_cast<int>(g.c.rows()), N = static_cast<int>(g.c.cols()), K = static_cast<int>(g.a.cols());
     const int k_blocks = (K + BLOCK_K - 1) / BLOCK_K;
     const int scale_K = k_blocks;
     const int blocks_per_col = (N + BLOCK_N - 1) / BLOCK_N;
@@ -1052,16 +1052,16 @@ static void launch_pow2(int cbsz, int blgp, bool has_bias, bool has_gelu, bool h
     const int padM = tiles_M * BLOCK_M;
     const int padN = tiles_N * BLOCK_N;
 
-    const size_t sa_bytes = kittens_align_up((size_t)k_iters * padM * sizeof(uint32_t), 256);
+    const size_t sa_bytes = kittens_align_up(static_cast<size_t>(k_iters) * padM * sizeof(uint32_t), 256);
     uint32_t *packed_sa = reinterpret_cast<uint32_t *>(workspace);
-    uint32_t *packed_sb = reinterpret_cast<uint32_t *>((uint8_t *)workspace + sa_bytes);
+    uint32_t *packed_sb = reinterpret_cast<uint32_t *>(reinterpret_cast<uint8_t *>(workspace) + sa_bytes);
 
     launch_pack_scales_pow2<false>(scaleA_src, packed_sa, padM, kM, scale_K, k_iters, SCALE_BLOCK, stream);
 
     pow2_kernel_args<OType> a{
-        _gl_A_t<kittens::fp8e4m3>((kittens::fp8e4m3 *)const_cast<void *>(kA), 1, 1, (size_t)kM, (size_t)K),
-        _gl_A_t<kittens::fp8e4m3>((kittens::fp8e4m3 *)const_cast<void *>(kB), 1, 1, (size_t)kN, (size_t)K),
-        _gl_C_t<OType>((OType *)Cptr, 1, 1, (size_t)kM, (size_t)kN),
+        _gl_A_t<kittens::fp8e4m3>((kittens::fp8e4m3 *)const_cast<void *>(kA), 1, 1, static_cast<size_t>(kM), static_cast<size_t>(K)),
+        _gl_A_t<kittens::fp8e4m3>((kittens::fp8e4m3 *)const_cast<void *>(kB), 1, 1, static_cast<size_t>(kN), static_cast<size_t>(K)),
+        _gl_C_t<OType>(reinterpret_cast<OType *>(Cptr), 1, 1, static_cast<size_t>(kM), static_cast<size_t>(kN)),
         _gl_scale_e8m0(reinterpret_cast<kittens::fp8e8m0 *>(packed_sa), k_iters * tiles_M, 1, 16, 64),
         _gl_scale_e8m0(nullptr, 0, 0, 0, 0),
         bias, bias_dtype, gelu_aux, gelu_aux_dtype, c_in, beta, kM, kN, K, stream};
@@ -1118,8 +1118,8 @@ class BlockwiseGemmCdna4 final : public BlockwiseGemmBackend {
         const int k_iters = K / BLOCK_K;
         const int padM = ((kM + BLOCK_M - 1) / BLOCK_M) * BLOCK_M;
         const int padN = ((kN + BLOCK_N - 1) / BLOCK_N) * BLOCK_N;
-        const size_t pow2_ws_bytes = kittens_align_up((size_t)k_iters * padM * sizeof(uint32_t), 256) +
-                                     (size_t)k_iters * padN * sizeof(uint32_t);
+        const size_t pow2_ws_bytes = kittens_align_up(static_cast<size_t>(k_iters) * padM * sizeof(uint32_t), 256) +
+                                     static_cast<size_t>(k_iters) * padN * sizeof(uint32_t);
         void *owned_ws = nullptr;
         if (use_pow2 && !has_partial_k &&
             (workspace == nullptr || workspace_size < pow2_ws_bytes)) {
@@ -1148,13 +1148,13 @@ class BlockwiseGemmCdna4 final : public BlockwiseGemmBackend {
             micro_globals_fp8<OType> g{
                 _gl_A_t<kittens::fp8e4m3>((kittens::fp8e4m3 *)const_cast<void *>(kA), 1, 1, kM, K),
                 _gl_B_t<kittens::fp8e4m3>((kittens::fp8e4m3 *)const_cast<void *>(kB), 1, 1, kN, K),
-                _gl_C_t<OType>((OType *)C, 1, 1, kM, kN),
+                _gl_C_t<OType>(reinterpret_cast<OType *>(C), 1, 1, kM, kN),
                 _gl_SA(sa, 1, 1, 1, kM * K),
                 _gl_SB(sb, 1, 1, 1, kN * K),
                 bias, bias_dtype, gelu_aux, gelu_aux_dtype,
                 reinterpret_cast<const OType *>(c_in), beta, stream};
             dispatch_micro<OType>(is_1d2d, cbsz, blgp, has_bias, has_gelu, has_beta, has_partial_k, g);
-        };
+        };  // NOLINT(readability/braces)
 
         if      (out_dtype == KITTENS_FLOAT32) run.template operator()<float>();
         else if (out_dtype == KITTENS_FLOAT16) run.template operator()<kittens::half>();

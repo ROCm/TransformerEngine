@@ -31,11 +31,11 @@ __device__ __forceinline__ void mfma_fmt(float2 (&D)[2], const kittens::fp8e4m3_
                                          const kittens::fp8e4m3_4 (&B)[2], const float2 (&C)[2]) {
     typedef __attribute__((__vector_size__(4 * sizeof(float)))) float float4_t;
     if constexpr (!A_E4M3 && B_E4M3) {
-        *(float4_t*)D = __builtin_amdgcn_mfma_f32_16x16x32_bf8_fp8(*(long*)A, *(long*)B, *(float4_t*)C, 0, 0, 0);
+        *reinterpret_cast<float4_t*>(D) = __builtin_amdgcn_mfma_f32_16x16x32_bf8_fp8(*reinterpret_cast<const int64_t*>(A), *reinterpret_cast<const int64_t*>(B), *reinterpret_cast<const float4_t*>(C), 0, 0, 0);
     } else if constexpr (A_E4M3 && !B_E4M3) {
-        *(float4_t*)D = __builtin_amdgcn_mfma_f32_16x16x32_fp8_bf8(*(long*)A, *(long*)B, *(float4_t*)C, 0, 0, 0);
+        *reinterpret_cast<float4_t*>(D) = __builtin_amdgcn_mfma_f32_16x16x32_fp8_bf8(*reinterpret_cast<const int64_t*>(A), *reinterpret_cast<const int64_t*>(B), *reinterpret_cast<const float4_t*>(C), 0, 0, 0);
     } else {
-        *(float4_t*)D = __builtin_amdgcn_mfma_f32_16x16x32_bf8_bf8(*(long*)A, *(long*)B, *(float4_t*)C, 0, 0, 0);
+        *reinterpret_cast<float4_t*>(D) = __builtin_amdgcn_mfma_f32_16x16x32_bf8_bf8(*reinterpret_cast<const int64_t*>(A), *reinterpret_cast<const int64_t*>(B), *reinterpret_cast<const float4_t*>(C), 0, 0, 0);
     }
 }
 
@@ -188,7 +188,7 @@ __device__ inline void load_tile_masked(ST &dst, const GL &src, int row_blk,
     const int row_base = row_blk * ST::rows;
     const int k_base = k_blk * ST::cols;
     kittens::coord<> uc = kittens::coord<ST>(0, 0, row_blk, k_blk).template unit_coord<2, 3>();
-    T *src_ptr = (T *)&src[uc];
+    T *src_ptr = reinterpret_cast<T *>(&src[uc]);
     uint32_t dst_ptr = reinterpret_cast<uintptr_t>(&dst.data[0]);
     const int tid = threadIdx.x;
     #pragma unroll
@@ -197,7 +197,7 @@ __device__ inline void load_tile_masked(ST &dst, const GL &src, int row_blk,
         const int col = (idx % memcpy_per_row) * elem_per_memcpy;
         float4 v = {0.f, 0.f, 0.f, 0.f};
         if (row_base + row < row_dim && k_base + col < K)
-            v = kittens::load_global_vec4((float4 *)(src_ptr + (row * row_stride + col)));
+            v = kittens::load_global_vec4(reinterpret_cast<float4 *>(src_ptr + (row * row_stride + col)));
         kittens::store_shared_vec(dst.idx(dst_ptr, {row, col}), {v.x, v.y});
         kittens::store_shared_vec(dst.idx(dst_ptr, {row, col + elem_per_half_memcpy}), {v.z, v.w});
     }

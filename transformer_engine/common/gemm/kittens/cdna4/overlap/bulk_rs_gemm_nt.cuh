@@ -49,18 +49,18 @@ void rs_pull_fold(int w, int nred, int bands, int gband, int tp_size, int my_pe,
 {
     typedef int v4i __attribute__((ext_vector_type(4)));
     const size_t lines = band_elems / 8;                  // one int4 = 8 bf16
-    const size_t soff  = (size_t)my_pe * shard_elems;     // our shard, same offset on every rank
+    const size_t soff  = static_cast<size_t>(my_pe) * shard_elems;     // our shard, same offset on every rank
     bf16 *const out = peers.base[my_pe] + soff;
 
     for (int b0 = 0; b0 < bands; b0 += gband) {
         const int g = (b0 + gband <= bands) ? gband : (bands - b0);
-        const size_t lines_g = lines * (size_t)g;
-        const size_t per_g   = (lines_g + (size_t)nred - 1) / (size_t)nred;
-        const size_t l0      = (size_t)w * per_g;
+        const size_t lines_g = lines * static_cast<size_t>(g);
+        const size_t per_g   = (lines_g + static_cast<size_t>(nred) - 1) / static_cast<size_t>(nred);
+        const size_t l0      = static_cast<size_t>(w) * per_g;
         if (l0 >= lines_g) continue;
         const size_t l1   = (l0 + per_g < lines_g) ? (l0 + per_g) : lines_g;
-        const size_t boff = (size_t)b0 * band_elems;
-        v4i *const dst = (v4i *)(out + boff);
+        const size_t boff = static_cast<size_t>(b0) * band_elems;
+        v4i *const dst = reinterpret_cast<v4i *>(out + boff);
         for (size_t l = l0 + threadIdx.x; l < l1; l += blockDim.x) {
             float acc[8];
             if (deep) {
@@ -134,7 +134,7 @@ struct rs_globals {
 __global__ __launch_bounds__(NUM_THREADS, 2)
 void wgrad_rs_tk(const rs_globals g, int M, int N, int K) {
     extern __shared__ alignment_dummy __shm[];
-    shared_allocator al((int*)&__shm[0]);
+    shared_allocator al(reinterpret_cast<int*>(&__shm[0]));
     using ST_AB = st_bf<K_STEP, HALF_BLOCK_SIZE, st_16x32_s>;   // natural [K, X]
     ST_AB (&As)[2][2] = al.allocate<ST_AB, 2, 2>();
     ST_AB (&Bs)[2][2] = al.allocate<ST_AB, 2, 2>();
@@ -148,14 +148,14 @@ void wgrad_rs_tk(const rs_globals g, int M, int N, int K) {
     zero(C_accum[1][0]);
     zero(C_accum[1][1]);
 
-    if ((int)blockIdx.x < g.nred) {
-        rs_pull_fold((int)blockIdx.x, g.nred, g.bands, g.gband, g.tp_size, g.my_pe, g.peers,
+    if (static_cast<int>(blockIdx.x) < g.nred) {
+        rs_pull_fold(static_cast<int>(blockIdx.x), g.nred, g.bands, g.gband, g.tp_size, g.my_pe, g.peers,
                      g.shard_elems, g.band_elems);
         return;
     }
 
     int wgid = ((blockIdx.y * gridDim.x) + blockIdx.x) - g.nred;
-    const int NUM_WGS  = (int)(gridDim.x * gridDim.y) - g.nred;
+    const int NUM_WGS  = static_cast<int>(gridDim.x * gridDim.y) - g.nred;
 
     // Split-K 
     const int splits   = g.splits;
@@ -182,16 +182,16 @@ void wgrad_rs_tk(const rs_globals g, int M, int N, int K) {
     const int num_tiles = (K / K_STEP) / splits;
     const int kt_base   = split_id * num_tiles;
 
-    const bf16* a_base = (bf16*)&g.a[{0, 0, 0, 0}];
-    const bf16* b_base = (bf16*)&g.b[{0, 0, 0, 0}];
-    const int a_row_stride = M * (int)sizeof(bf16);
-    const int b_row_stride = N * (int)sizeof(bf16);
+    const bf16* a_base = reinterpret_cast<bf16*>(&g.a[{0, 0, 0, 0}]);
+    const bf16* b_base = reinterpret_cast<bf16*>(&g.b[{0, 0, 0, 0}]);
+    const int a_row_stride = M * static_cast<int>(sizeof(bf16));
+    const int b_row_stride = N * static_cast<int>(sizeof(bf16));
     i32x4 a_srsrc_base = make_srsrc(a_base, K * a_row_stride, a_row_stride);
     i32x4 b_srsrc_base = make_srsrc(b_base, K * b_row_stride, b_row_stride);
 
     const int wid = warpid() % NUM_WARPS;
 
-    constexpr int B_INSTS = (HALF_BLOCK_SIZE * K_STEP * (int)sizeof(bf16)) / (16 * NUM_THREADS);
+    constexpr int B_INSTS = (HALF_BLOCK_SIZE * K_STEP * static_cast<int>(sizeof(bf16))) / (16 * NUM_THREADS);
     uint32_t b_lane_off[B_INSTS];
     {
         const int lane = kittens::laneid();
@@ -203,7 +203,7 @@ void wgrad_rs_tk(const rs_globals g, int M, int N, int K) {
             const int r  = within / 2, c0 = (within % 2) * 8;
             const int n  = nb * 16 + c0;
             const int k  = 32 * (w / 2) + 8 * (r / 4) + (r % 4) + 4 * (w % 2);
-            b_lane_off[i] = (uint32_t)(((size_t)k * N + n) * sizeof(bf16));
+            b_lane_off[i] = static_cast<uint32_t>((static_cast<size_t>(k) * N + n) * sizeof(bf16));
         }
     }
     constexpr int epw_ab = (16 / sizeof(bf16)) * kittens::WARP_THREADS;
@@ -431,10 +431,10 @@ void wgrad_rs_tk(const rs_globals g, int M, int N, int K) {
 // Deterministic split-K sum
 __global__ void rs_reduce_splits(const float *__restrict__ w, uint16_t *__restrict__ c,
                                  size_t n, int splits) {
-    size_t i = blockIdx.x * (size_t)blockDim.x + threadIdx.x;
+    size_t i = blockIdx.x * static_cast<size_t>(blockDim.x) + threadIdx.x;
     if (i >= n) return;
     float acc = 0.f;
-    for (int s = 0; s < splits; s++) acc += w[(size_t)s * n + i];
+    for (int s = 0; s < splits; s++) acc += w[static_cast<size_t>(s) * n + i];
     union { float f; unsigned u; } cv; cv.f = acc;
     c[i] = (uint16_t)(cv.u >> 16);
 }
@@ -450,17 +450,17 @@ static inline int select_split_k_shape(int M, int N, int K) {
 static inline bool bands_tile_shard(size_t shard_elems, int bands, size_t band_elems) {
     if (bands <= 0 || band_elems == 0) return false;
     if (band_elems % 8) return false;
-    return (size_t)bands * band_elems == shard_elems;
+    return static_cast<size_t>(bands) * band_elems == shard_elems;
 }
 
 static inline void dispatch(rs_globals g) {
-    unsigned long mem_size = g.dynamic_shared_memory();
-    hipFuncSetAttribute((void *)wgrad_rs_tk, hipFuncAttributeMaxDynamicSharedMemorySize, mem_size);
+    uint64_t mem_size = g.dynamic_shared_memory();
+    hipFuncSetAttribute(reinterpret_cast<void *>(wgrad_rs_tk), hipFuncAttributeMaxDynamicSharedMemorySize, mem_size);
     wgrad_rs_tk<<<g.grid(), g.block(), mem_size, g.stream>>>(g, g.M, g.N, g.K);
     if (g.splits > 1) {
-        const size_t n = (size_t)g.M * g.N;
+        const size_t n = static_cast<size_t>(g.M) * g.N;
         rs_reduce_splits<<<(unsigned)((n + 255) / 256), 256, 0, g.stream>>>(
-            (const float *)g.w.raw_ptr, (uint16_t *)g.c.raw_ptr, n, g.splits);
+            (const float *)g.w.raw_ptr, reinterpret_cast<uint16_t *>(g.c.raw_ptr), n, g.splits);
     }
 }
 
@@ -535,8 +535,8 @@ struct mxfp8_rs_globals {
 template <int CBSZ, int BLGP>
 __global__ __launch_bounds__(NUM_THREADS, 2)
 void mxfp8_wgrad_rs_tk(const mxfp8_rs_globals g, int M, int N, int K) {
-    if ((int)blockIdx.x < g.nred) {
-        hk_rs_nt::rs_pull_fold((int)blockIdx.x, g.nred, g.bands, g.gband, g.tp_size, g.my_pe,
+    if (static_cast<int>(blockIdx.x) < g.nred) {
+        hk_rs_nt::rs_pull_fold(static_cast<int>(blockIdx.x), g.nred, g.bands, g.gband, g.tp_size, g.my_pe,
                                g.peers, g.shard_elems, g.band_elems, g.fold_deep);
     }
 

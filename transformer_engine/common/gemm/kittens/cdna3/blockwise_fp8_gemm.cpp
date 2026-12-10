@@ -48,9 +48,9 @@ struct micro_globals {
     int gelu_aux_dtype;
     const OType *c_in;
     float beta;
-    int M() const { return (int)c.rows(); }
-    int N() const { return (int)c.cols(); }
-    int K() const { return (int)a.cols(); }
+    int M() const { return static_cast<int>(c.rows()); }
+    int N() const { return static_cast<int>(c.cols()); }
+    int K() const { return static_cast<int>(a.cols()); }
     dim3 grid()  { return dim3(((N() + BLOCK_N - 1) / BLOCK_N) * ((M() + BLOCK_M - 1) / BLOCK_M)); }
     dim3 block() { return dim3(NUM_THREADS); }
     size_t dynamic_shared_memory() { return SMEM_BYTES; }
@@ -62,7 +62,7 @@ template <typename AType, typename BType, typename OType, bool IS_PARTIAL_M, boo
 __global__ __launch_bounds__(NUM_THREADS, 2)
 void micro_tk(const micro_globals<AType, BType, OType> g) {
     extern __shared__ kittens::alignment_dummy __shm[];
-    kittens::shared_allocator al((int*)&__shm[0]);
+    kittens::shared_allocator al(reinterpret_cast<int*>(&__shm[0]));
     kittens::st<AType, BLOCK_M, BLOCK_K> (&As) = al.allocate<kittens::st<AType, BLOCK_M, BLOCK_K>>();
     kittens::st<BType, BLOCK_N, BLOCK_K> (&Bs) = al.allocate<kittens::st<BType, BLOCK_N, BLOCK_K>>();
 
@@ -72,9 +72,9 @@ void micro_tk(const micro_globals<AType, BType, OType> g) {
     kittens::rt_fl<REG_M, REG_N, kittens::ducks::rt_layout::col> partial[2];
     for (int i = 0; i < 2; i++) { kittens::zero(C_accum[i]); }
 
-    const int M = (int)g.c.rows();
-    const int N = (int)g.c.cols();
-    const int K = (int)g.a.cols();
+    const int M = static_cast<int>(g.c.rows());
+    const int N = static_cast<int>(g.c.cols());
+    const int K = static_cast<int>(g.a.cols());
 
     int wgid = (blockIdx.y * gridDim.x) + blockIdx.x;
     const int NUM_WGS = gridDim.x * gridDim.y;
@@ -358,11 +358,11 @@ void micro_tk(const micro_globals<AType, BType, OType> g) {
 template <bool IS_1D2D, typename AType, typename BType, typename OType,
           GemmEpilogue EPILOGUE, bool IS_PARTIAL_K, bool A_E4M3, bool B_E4M3>
 static void dispatch_micro_epilogue(micro_globals<AType, BType, OType> g) {
-    unsigned long mem_size = g.dynamic_shared_memory();
+    uint64_t mem_size = g.dynamic_shared_memory();
     const bool is_partial_m = (g.M() % BLOCK_M != 0);
     const bool is_partial_n = (g.N() % BLOCK_N != 0);
     auto launch = [&](auto kern) {
-        hipFuncSetAttribute((void*)kern, hipFuncAttributeMaxDynamicSharedMemorySize, mem_size);
+        hipFuncSetAttribute(reinterpret_cast<void*>(kern), hipFuncAttributeMaxDynamicSharedMemorySize, mem_size);
         kern<<<g.grid(), g.block(), mem_size, g.stream>>>(g);
     };
     KITTENS_BOOL_SWITCH(is_partial_m, IS_PARTIAL_M,
@@ -440,7 +440,7 @@ class BlockwiseGemmCdna3 final : public BlockwiseGemmBackend {
             };
             if (is_1d2d) dispatch_micro<true,  AType, BType, OType, A_E4M3, B_E4M3>(g, has_bias, has_gelu, has_beta, has_partial_k);
             else         dispatch_micro<false, AType, BType, OType, A_E4M3, B_E4M3>(g, has_bias, has_gelu, has_beta, has_partial_k);
-        };
+        };  // NOLINT(readability/braces)
 
         const bool a_e4m3 = (ka_dtype != KITTENS_FP8E5M2);
         const bool b_e4m3 = (kb_dtype != KITTENS_FP8E5M2);
@@ -449,7 +449,7 @@ class BlockwiseGemmCdna3 final : public BlockwiseGemmBackend {
             else if (!a_e4m3 &&  b_e4m3) run.template operator()<false, true,  OType>();
             else if ( a_e4m3 && !b_e4m3) run.template operator()<true,  false, OType>();
             else                         run.template operator()<false, false, OType>();
-        };
+        };  // NOLINT(readability/braces)
         if      (out_dtype == KITTENS_FLOAT32) run_ab.template operator()<float>();
         else if (out_dtype == KITTENS_FLOAT16) run_ab.template operator()<kittens::half>();
         else                                   run_ab.template operator()<kittens::bf16>();

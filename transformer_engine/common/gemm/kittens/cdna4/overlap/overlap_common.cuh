@@ -76,11 +76,11 @@ static std::vector<TD> bucketize_by_xcd(const std::vector<TD> &q, XcdBuckets &bk
     std::vector<TD> out;
     out.reserve(q.size());
     for (int b = 0; b < NUM_XCDS_AFF; b++) {
-        bk.off[b] = (int)out.size();
+        bk.off[b] = static_cast<int>(out.size());
         for (size_t i = 0; i < q.size(); i++) {
             if (tile_xcd(q[i].chunk_id) == b) out.push_back(q[i]);
         }
-        bk.cnt[b] = (int)out.size() - bk.off[b];
+        bk.cnt[b] = static_cast<int>(out.size()) - bk.off[b];
     }
     return out;
 }
@@ -90,7 +90,7 @@ template <int U, bool NT>
 __device__ __forceinline__
 void gather_copy_wg(void *__restrict__ dst, const void *__restrict__ src, size_t nbytes) {
     typedef int v4i __attribute__((ext_vector_type(4)));
-    v4i       *d4 = (v4i *)dst;
+    v4i       *d4 = reinterpret_cast<v4i *>(dst);
     const v4i *s4 = (const v4i *)src;
     size_t n4 = nbytes / sizeof(v4i);
     const size_t stride = blockDim.x;
@@ -98,14 +98,14 @@ void gather_copy_wg(void *__restrict__ dst, const void *__restrict__ src, size_t
     size_t i = threadIdx.x;
 
     if (U > 1) {
-        for (; i + (size_t)(U - 1) * stride < n4; i += step) {
+        for (; i + static_cast<size_t>(U - 1) * stride < n4; i += step) {
             v4i v[U];
 #pragma unroll
-            for (int u = 0; u < U; u++) v[u] = s4[i + (size_t)u * stride];
+            for (int u = 0; u < U; u++) v[u] = s4[i + static_cast<size_t>(u) * stride];
 #pragma unroll
             for (int u = 0; u < U; u++) {
-                if constexpr (NT) __builtin_nontemporal_store(v[u], &d4[i + (size_t)u * stride]);
-                else    d4[i + (size_t)u * stride] = v[u];
+                if constexpr (NT) __builtin_nontemporal_store(v[u], &d4[i + static_cast<size_t>(u) * stride]);
+                else    d4[i + static_cast<size_t>(u) * stride] = v[u];
             }
         }
     }
@@ -116,7 +116,7 @@ void gather_copy_wg(void *__restrict__ dst, const void *__restrict__ src, size_t
 
     size_t done = n4 * sizeof(v4i);
     if (threadIdx.x == 0) {
-        for (size_t j = done; j < nbytes; j++) ((char *)dst)[j] = ((const char *)src)[j];
+        for (size_t j = done; j < nbytes; j++) (reinterpret_cast<char *>(dst))[j] = ((const char *)src)[j];
     }
 }
 
@@ -144,8 +144,8 @@ void pack_tile_scales_from(const uint8_t *__restrict__ src_rows, uint32_t *__res
     static_assert(NUM_WARPS % WAVES == 0, "NG must divide NUM_WARPS");
     static_assert(KPP >= 1, "NG cannot exceed NUM_WARPS");
 
-    const int lane  = (int)threadIdx.x % 64;
-    const int wave  = (int)threadIdx.x / 64;
+    const int lane  = static_cast<int>(threadIdx.x) % 64;
+    const int wave  = static_cast<int>(threadIdx.x) / 64;
     const int kslot = wave / WAVES;            // which of the KPP k-iters
     const int wgrp  = wave % WAVES;            // which 64-row chunk
 
@@ -159,14 +159,14 @@ void pack_tile_scales_from(const uint8_t *__restrict__ src_rows, uint32_t *__res
     constexpr bool EXACT = (KPP * PAD == NUM_THREADS);
     static_assert(KPP * PAD <= 2 * 256, "staging exceeds the caller's scale_A_smem budget");
 
-    const int slot = (int)threadIdx.x / ROWS;   // used by the EXACT path only
-    const int srow = (int)threadIdx.x % ROWS;
+    const int slot = static_cast<int>(threadIdx.x) / ROWS;   // used by the EXACT path only
+    const int srow = static_cast<int>(threadIdx.x) % ROWS;
 
     for (int kb = k0; kb < k1; kb += KPP) {
         if constexpr (EXACT) {
             uint32_t p = 0;
             if (kb + slot < k1) {
-                const size_t off = (size_t)srow * scale_K + (kb + slot) * 4;
+                const size_t off = static_cast<size_t>(srow) * scale_K + (kb + slot) * 4;
                 __builtin_memcpy(&p, &src_rows[off], 4);
                 if (dst_rows != nullptr) {
                     __builtin_memcpy(&dst_rows[off], &p, 4);
@@ -174,12 +174,12 @@ void pack_tile_scales_from(const uint8_t *__restrict__ src_rows, uint32_t *__res
             }
             smem_tile[threadIdx.x] = p;
         } else {
-            for (int i = (int)threadIdx.x; i < KPP * PAD; i += NUM_THREADS) {
+            for (int i = static_cast<int>(threadIdx.x); i < KPP * PAD; i += NUM_THREADS) {
                 const int wslot = i / PAD;  // which of the KPP k-iters this word belongs to
                 const int wrow  = i % PAD;  // which row; >= ROWS is the zero-filled OOB tail
                 uint32_t p = 0;
                 if (wrow < ROWS && kb + wslot < k1) {
-                    const size_t off = (size_t)wrow * scale_K + (kb + wslot) * 4;
+                    const size_t off = static_cast<size_t>(wrow) * scale_K + (kb + wslot) * 4;
                     __builtin_memcpy(&p, &src_rows[off], 4);
                     if (dst_rows != nullptr) {
                         __builtin_memcpy(&dst_rows[off], &p, 4);
@@ -190,7 +190,7 @@ void pack_tile_scales_from(const uint8_t *__restrict__ src_rows, uint32_t *__res
         }
         __syncthreads();
         if (kslot < KPP && kb + kslot < k1) {
-            const size_t tile_id = (size_t)(kb + kslot) * tiles_per_col + cblk;
+            const size_t tile_id = static_cast<size_t>(kb + kslot) * tiles_per_col + cblk;
             ln[(tile_id * WAVES + wgrp) * 64 + lane] = kittens::pack_scales(
                 (const kittens::fp8e8m0 *)(smem_tile + kslot * PAD), wgrp * PER_WAVE);
         }
@@ -207,10 +207,10 @@ __device__ __forceinline__
 void gather_peer_tile(int peer, int tn, int sub, int gath_wg, int tiles_per_chunk, char *gather_dst,
                       const PeerPtrsT<T> &peers, size_t chunk_bytes, unsigned int *arrive) {
     const size_t tile_bytes = chunk_bytes / tiles_per_chunk;
-    const size_t doff       = (size_t)peer * chunk_bytes + (size_t)tn * tile_bytes;
+    const size_t doff       = static_cast<size_t>(peer) * chunk_bytes + static_cast<size_t>(tn) * tile_bytes;
 
     size_t sub_bytes = (((tile_bytes + gath_wg - 1) / gath_wg) + 15) & ~size_t(15);
-    size_t o         = (size_t)sub * sub_bytes;
+    size_t o         = static_cast<size_t>(sub) * sub_bytes;
     size_t l         = (o >= tile_bytes) ? 0 : ((o + sub_bytes <= tile_bytes) ? sub_bytes : tile_bytes - o);
 
     if (l) gather_copy_wg<U, NT>(gather_dst + doff + o, (const char *)peers.base[peer] + doff + o, l);
@@ -236,10 +236,10 @@ void gather_peer_tile_plus_scales(int peer, int tn, int sub, int gath_wg, int ti
                                   int scale_K, uint32_t *packed_sa, int tiles_per_col,
                                   int k_iters, uint32_t *smem_tile) {
     const size_t tile_bytes = chunk_bytes / tiles_per_chunk;
-    const size_t doff       = (size_t)peer * chunk_bytes + (size_t)tn * tile_bytes;
+    const size_t doff       = static_cast<size_t>(peer) * chunk_bytes + static_cast<size_t>(tn) * tile_bytes;
 
     size_t sub_bytes = (((tile_bytes + gath_wg - 1) / gath_wg) + 15) & ~size_t(15);
-    size_t o         = (size_t)sub * sub_bytes;
+    size_t o         = static_cast<size_t>(sub) * sub_bytes;
     size_t l         = (o >= tile_bytes) ? 0 : ((o + sub_bytes <= tile_bytes) ? sub_bytes : tile_bytes - o);
 
     if (l) gather_copy_wg<U, NT>(gather_dst + doff + o, (const char *)peers.base[peer] + doff + o, l);
@@ -250,12 +250,12 @@ void gather_peer_tile_plus_scales(int peer, int tn, int sub, int gath_wg, int ti
     // blocks when gath_wg does not divide k_iters -- fine, __syncthreads() is per block.
     {
         // The copy above already relies on gather_dst mirroring peers.base[peer].
-        const size_t soff = scale_base + (size_t)peer * scale_chunk_bytes
-                          + (size_t)tn * BLOCK_ROW * (size_t)scale_K;
+        const size_t soff = scale_base + static_cast<size_t>(peer) * scale_chunk_bytes
+                          + static_cast<size_t>(tn) * BLOCK_ROW * static_cast<size_t>(scale_K);
         pack_tile_scales_from<STEP, NG>((const uint8_t *)peers.base[peer] + soff, packed_sa,
                                         peer * tiles_per_chunk + tn, tiles_per_col,
                                         k_iters, scale_K, smem_tile, sub, gath_wg,
-                                        (uint8_t *)gather_dst + soff);
+                                        reinterpret_cast<uint8_t *>(gather_dst) + soff);
     }
     __syncthreads();
 
@@ -275,8 +275,8 @@ template <int U, bool NT, bool PUBLISH = true, typename T>
 __device__ __forceinline__
 void gather_all(int my_pe, int gath_wg, int tiles_per_chunk, char *gb, const PeerPtrsT<T> &peers,
                 size_t chunk_bytes, unsigned int *arrive) {
-    const int pi   = (int)blockIdx.x / gath_wg;
-    const int sub  = (int)blockIdx.x % gath_wg;
+    const int pi   = static_cast<int>(blockIdx.x) / gath_wg;
+    const int sub  = static_cast<int>(blockIdx.x) % gath_wg;
     const int peer = pi + (pi >= my_pe ? 1 : 0);
     for (int tn = 0; tn < tiles_per_chunk; tn++) {
         gather_peer_tile<U, NT, PUBLISH>(peer, tn, sub, gath_wg, tiles_per_chunk, gb, peers, chunk_bytes, arrive);
@@ -290,8 +290,8 @@ void gather_all_plus_scales(int my_pe, int gath_wg, int tiles_per_chunk, char *g
                             size_t scale_base, size_t scale_chunk_bytes, int scale_K,
                             uint32_t *packed_sa, int tiles_per_col, int k_iters,
                             uint32_t *smem_tile) {
-    const int pi   = (int)blockIdx.x / gath_wg;
-    const int sub  = (int)blockIdx.x % gath_wg;
+    const int pi   = static_cast<int>(blockIdx.x) / gath_wg;
+    const int sub  = static_cast<int>(blockIdx.x) % gath_wg;
     const int peer = pi + (pi >= my_pe ? 1 : 0);
     for (int tn = 0; tn < tiles_per_chunk; tn++) {
         gather_peer_tile_plus_scales<U, NT, STEP, NG>(
@@ -305,7 +305,7 @@ __device__ __forceinline__
 void store_c_tile(U *base, const RT &src, int row_unit, int col_unit, int row_stride, int lane) {
     using T               = float;
     constexpr int packing = 2;                      // rt_fl holds float2 per data slot
-    U *dst_ptr            = base + (size_t)(row_unit * RT::rows) * row_stride + col_unit * RT::cols;
+    U *dst_ptr            = base + static_cast<size_t>(row_unit * RT::rows) * row_stride + col_unit * RT::cols;
     const int row_offset  = RT::base_tile_stride * (lane / RT::base_tile_cols);
     const int col_offset  = lane % RT::base_tile_cols;
 
@@ -347,7 +347,7 @@ typedef const volatile __attribute__((address_space(1))) rs_v4i *rs_gvol4;
 
 __device__ __forceinline__
 rs_v4i sent_load16(const rs_v4i *p) {
-    return *(rs_gvol4)(size_t)p;
+    return *reinterpret_cast<rs_gvol4>(reinterpret_cast<size_t>(p));
 }
 
 // NOTE: a dword compare can match a half of a real value that happens to equal the poison half.
@@ -368,23 +368,23 @@ void pull_reduce_all_sent(int my_pe, int ncomm, int bands,
                           const kittens::bf16 *__restrict__ local_stage, const RsPeers &peers,
                           kittens::bf16 *__restrict__ out, size_t band_elems, uint64_t warn_ticks,
                           kittens::bf16 *__restrict__ next_stage = nullptr) {
-    const int w        = (int)blockIdx.x;
+    const int w        = static_cast<int>(blockIdx.x);
     const size_t lines = band_elems / 8;
     typedef int v4i __attribute__((ext_vector_type(4)));
 
     const uint64_t deadline = warn_ticks ? wall_clock64() + warn_ticks : 0;
     bool warned = (warn_ticks == 0);
 
-    const size_t per_g = (lines + (size_t)ncomm - 1) / (size_t)ncomm;
-    const size_t g0    = (size_t)w * per_g;
+    const size_t per_g = (lines + static_cast<size_t>(ncomm) - 1) / static_cast<size_t>(ncomm);
+    const size_t g0    = static_cast<size_t>(w) * per_g;
     if (g0 >= lines) return;
     const size_t g1    = (g0 + per_g < lines) ? (g0 + per_g) : lines;
 
-    const v4i poison = {(int)RS_SENT_DW, (int)RS_SENT_DW, (int)RS_SENT_DW, (int)RS_SENT_DW};
+    const v4i poison = {static_cast<int>(RS_SENT_DW), static_cast<int>(RS_SENT_DW), static_cast<int>(RS_SENT_DW), static_cast<int>(RS_SENT_DW)};
 
     for (int b0 = 0; b0 < bands; b0++) {
-        const size_t soff = ((size_t)my_pe * bands + b0) * band_elems;
-        v4i *dst          = (v4i *)(out + (size_t)b0 * band_elems);
+        const size_t soff = (static_cast<size_t>(my_pe) * bands + b0) * band_elems;
+        v4i *dst          = reinterpret_cast<v4i *>(out + static_cast<size_t>(b0) * band_elems);
 
         for (size_t l = g0 + threadIdx.x; l < g1; ) {
             float acc[8];
@@ -414,7 +414,7 @@ void pull_reduce_all_sent(int my_pe, int ncomm, int bands,
                     }
                     printf("[fused GEMM+RS] fold still waiting: my_pe=%d block=%d band=%d "
                            "line=%llu pending_srcs=0x%02x\n",
-                           my_pe, (int)blockIdx.x, b0, (unsigned long long)l, srcs);
+                           my_pe, static_cast<int>(blockIdx.x), b0, static_cast<unsigned long long>(l), srcs);  // NOLINT(runtime/int)
                     warned = true;
                 }
                 continue;
@@ -431,7 +431,7 @@ void pull_reduce_all_sent(int my_pe, int ncomm, int bands,
             if (next_stage) {
 #pragma unroll
                 for (int s = 0; s < TP; s++) {
-                    v4i *nxt = (v4i *)(next_stage + ((size_t)s * bands + b0) * band_elems);
+                    v4i *nxt = reinterpret_cast<v4i *>(next_stage + (static_cast<size_t>(s) * bands + b0) * band_elems);
                     __builtin_nontemporal_store(poison, &nxt[l]);
                 }
             }
@@ -501,7 +501,7 @@ static std::vector<TD> build_rs_work_queue(int M, int N_total, int tp_size, int 
     const int bands      = BANDS_ON_N ? (N_total / tp_size) / BLOCK_COL : (M / tp_size) / BLOCK_ROW;
 
     std::vector<TD> queue;
-    queue.reserve((size_t)tiles_free * bands * tp_size);
+    queue.reserve(static_cast<size_t>(tiles_free) * bands * tp_size);
 
     auto emit = [&](int chunk, int band) {
         for (int f = 0; f < tiles_free; f++) {

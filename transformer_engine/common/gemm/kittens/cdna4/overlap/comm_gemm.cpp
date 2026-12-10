@@ -132,7 +132,7 @@ void ag_ready_kernel(void *const *__restrict__ peers, size_t offset,
         if (!warned && wall_clock64() > deadline) {
             printf("[fused AG+GEMM] ag_ready_kernel still waiting: peer_slot=%d peer_first=%d "
                    "tp_size=%d flag=%p expected=%llu observed=%llu\n", c, first, tp_size, static_cast<const void *>(f),
-                   static_cast<unsigned long long>(value), static_cast<unsigned long long>(seen));
+                   static_cast<unsigned long long>(value), static_cast<unsigned long long>(seen));  // NOLINT(runtime/int)
             warned = true;
         }
         seen = __hip_atomic_load(f, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
@@ -381,8 +381,8 @@ bool run_mxfp8(const KittensAgGemmArgs &args) {
     const AgPlan &plan = it->second;
 
     // Lane-native scale buffers: A = 256 words/tile, B = 512 (hi/lo pair).
-    size_t sa_bytes = kittens_align_up((size_t)k_iters * tiles_m * 256 * sizeof(uint32_t), 256);
-    size_t sb_bytes = kittens_align_up((size_t)k_iters * tiles_n * 512 * sizeof(uint32_t), 256);
+    size_t sa_bytes = kittens_align_up(static_cast<size_t>(k_iters) * tiles_m * 256 * sizeof(uint32_t), 256);
+    size_t sb_bytes = kittens_align_up(static_cast<size_t>(k_iters) * tiles_n * 512 * sizeof(uint32_t), 256);
 
     const size_t arrive_bytes = static_cast<size_t>(tiles_gath) * sizeof(unsigned int);
     Carve ws{static_cast<char *>(args.workspace), 0, args.workspace_size};
@@ -506,7 +506,7 @@ bool run_mxfp8(const KittensAgGemmArgs &args) {
         // Peer rows are packed by their gatherer blocks inside the kernel; only ours is left.
         const int tiles_per_chunk = gath_local / (L::GATHERED_ON_M ? BLOCK_ROW : BLOCK_COL);
         const uint8_t *local_scales =
-            (const uint8_t *)args.scale_B + (size_t)args.rank * args.scale_chunk_bytes;
+            (const uint8_t *)args.scale_B + static_cast<size_t>(args.rank) * args.scale_chunk_bytes;
         if constexpr (L::GATHERED_ON_M) {
             launch_pack_scales_sharded<false, 64, 4>(local_scales, packed_sa,
                                                      args.rank * tiles_per_chunk, tiles_per_chunk,
@@ -736,8 +736,8 @@ bool run_bulk_mxfp8(const KittensAgGemmArgs &args) {
     }
     const AgPlan &plan = it->second;
 
-    size_t sa_bytes = kittens_align_up((size_t)k_iters * tiles_m * 256 * sizeof(uint32_t), 256);
-    size_t sb_bytes = kittens_align_up((size_t)k_iters * tiles_n * 512 * sizeof(uint32_t), 256);
+    size_t sa_bytes = kittens_align_up(static_cast<size_t>(k_iters) * tiles_m * 256 * sizeof(uint32_t), 256);
+    size_t sb_bytes = kittens_align_up(static_cast<size_t>(k_iters) * tiles_n * 512 * sizeof(uint32_t), 256);
 
     const size_t arrive_bytes = static_cast<size_t>(tiles_m) * sizeof(unsigned int);
     Carve ws{static_cast<char *>(args.workspace), 0, args.workspace_size};
@@ -931,8 +931,8 @@ bool run_bulk_rs_mxfp8(const KittensRsGemmArgs &args) {
     const size_t counter_bytes = ws.used;
 
     // Lane-native scale buffers: the A slot is 256 words/tile, the B slot 512 (hi/lo pair).
-    const size_t sa_bytes = kittens_align_up((size_t)k_iters * tiles_M * 256 * sizeof(uint32_t), 256);
-    const size_t sb_bytes = kittens_align_up((size_t)k_iters * tiles_N * 512 * sizeof(uint32_t), 256);
+    const size_t sa_bytes = kittens_align_up(static_cast<size_t>(k_iters) * tiles_M * 256 * sizeof(uint32_t), 256);
+    const size_t sb_bytes = kittens_align_up(static_cast<size_t>(k_iters) * tiles_N * 512 * sizeof(uint32_t), 256);
     uint32_t *packed_sa = static_cast<uint32_t *>(ws.take(sa_bytes));
     uint32_t *packed_sb = static_cast<uint32_t *>(ws.take(sb_bytes));
     if (!ws.fits()) return false;
@@ -1126,8 +1126,8 @@ bool run_fused_rs_mxfp8(const KittensRsGemmArgs &args) {
     const size_t counter_bytes = ws.used;
 
     // Lane-native scale buffers: A = 256 words/tile, B = 512 (hi/lo pair).
-    size_t sa_bytes = kittens_align_up((size_t)k_iters * tiles_m * 256 * sizeof(uint32_t), 256);
-    size_t sb_bytes = kittens_align_up((size_t)k_iters * tiles_n * 512 * sizeof(uint32_t), 256);
+    size_t sa_bytes = kittens_align_up(static_cast<size_t>(k_iters) * tiles_m * 256 * sizeof(uint32_t), 256);
+    size_t sb_bytes = kittens_align_up(static_cast<size_t>(k_iters) * tiles_n * 512 * sizeof(uint32_t), 256);
 
     uint32_t *packed_sa = static_cast<uint32_t *>(ws.take(sa_bytes));
     uint32_t *packed_sb = static_cast<uint32_t *>(ws.take(sb_bytes));

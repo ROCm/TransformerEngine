@@ -18,7 +18,7 @@ struct XcdBuckets {
 
 // Next tile of this XCD's share (t = xcd + NUM_XCDS_AFF * i), else one stolen from another XCD.
 __device__ __forceinline__ int claim_xcd_tile_strided(int *bucket_ctr, int total) {
-    const int x0 = (int)blockIdx.x;
+    const int x0 = static_cast<int>(blockIdx.x);
 #pragma unroll 1
     for (int s = 0; s < NUM_XCDS_AFF; s++) {
         const int x   = (x0 + s) & (NUM_XCDS_AFF - 1);

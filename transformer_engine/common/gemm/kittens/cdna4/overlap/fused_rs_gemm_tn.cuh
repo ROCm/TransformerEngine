@@ -42,18 +42,18 @@ void persistent_rs_bf16_gemm(const gl<bf16, 1, 1, -1, -1> A, const gl<bf16, 1, 1
     const int k_tiles = K / K_STEP;
     (void)M;
 
-    const size_t band_elems = (size_t)BLOCK_ROW * N_TOTAL;
+    const size_t band_elems = static_cast<size_t>(BLOCK_ROW) * N_TOTAL;
 
 #include "tn_prologue.inc"
 
-    if ((int)blockIdx.x < ncomm) {
+    if (static_cast<int>(blockIdx.x) < ncomm) {
         // The comm workgroups are the reduce-scatter: they read all eight sources and write `out` once.
         pull_reduce_all_sent<TP, true>(my_pe, ncomm, bands, local_stage, peers, out, band_elems,
                                        warn_ticks);
     }
 
-    const int hy_ncw = (int)gridDim.x - ncomm;
-    const int hy_vid = (int)blockIdx.x - ncomm;
+    const int hy_ncw = static_cast<int>(gridDim.x) - ncomm;
+    const int hy_vid = static_cast<int>(blockIdx.x) - ncomm;
     const int hy_R   = (hy_ncw > 0) ? (num_tiles / hy_ncw) : 0;
     const int hy_S   = hy_R * hy_ncw;
     int hy_left      = (hy_vid >= 0) ? hy_R : 0;
@@ -119,7 +119,7 @@ void persistent_rs_bf16_gemm(const gl<bf16, 1, 1, -1, -1> A, const gl<bf16, 1, 1
 #pragma unroll 1
 #include "tn_mainloop.inc"
 
-        bf16 *sbase = local_stage + ((size_t)owner * bands + lrow) * band_elems;
+        bf16 *sbase = local_stage + (static_cast<size_t>(owner) * bands + lrow) * band_elems;
 
         const int rf0 = __builtin_amdgcn_readfirstlane(warp_m);
         const int rf1 = __builtin_amdgcn_readfirstlane(WARPS_ROW + warp_m);
@@ -160,8 +160,8 @@ static void launch_persistent_rs(int M, int N_TOTAL, int K, bf16 *d_a, bf16 *d_b
     const int tiles_N = N_TOTAL / BLOCK_COL;
     const int bands   = (M / tp_size) / BLOCK_ROW;
 
-    gl<bf16, 1, 1, -1, -1> A_gl(d_a, nullptr, nullptr, (size_t)M,       (size_t)K);
-    gl<bf16, 1, 1, -1, -1> B_gl(d_b, nullptr, nullptr, (size_t)N_TOTAL, (size_t)K);
+    gl<bf16, 1, 1, -1, -1> A_gl(d_a, nullptr, nullptr, static_cast<size_t>(M),       static_cast<size_t>(K));
+    gl<bf16, 1, 1, -1, -1> B_gl(d_b, nullptr, nullptr, static_cast<size_t>(N_TOTAL), static_cast<size_t>(K));
 
     const int ncomm = (tp_size - 1) * cfg.comm_wg;
 

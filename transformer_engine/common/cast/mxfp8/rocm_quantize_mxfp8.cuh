@@ -32,7 +32,7 @@ struct MultiQuantizeMXFP8Args {
 
 
 #ifdef HAS_CVT_4xFLOAT8
-typedef short mxfp8_v2i16_t __attribute__((ext_vector_type(2)));
+typedef int16_t mxfp8_v2i16_t __attribute__((ext_vector_type(2)));
 #endif  // #ifdef HAS_CVT_4xFLOAT8
 
 constexpr e8m0_t MXFP8_SCALE_IDENTITY = 127;  // E8M0 encoding of 1.0
