@@ -11,12 +11,14 @@ Power-of-two scales (TE's default) are folded into V_WMMA_SCALE_F32_16X16X128_F8
 exponent byte of the FP32 scale, replicated over the four 32-wide WMMA scale blocks of one 128-wide
 TE block. With NVTE_FP8_BLOCK_SCALING_FP32_SCALES=1 the scales are arbitrary FP32, so each K tile is
 a plain V_WMMA_F32_16X16X128_{FP8,BF8}_{FP8,BF8} into a temporary that is scaled by sA * sB and
-added to the accumulator (split accumulator).
+added to the accumulator (split accumulator). gfx1250-strict (A0) lacks the plain FP8 WMMAs and
+uses the scaled one with unit scales instead.
 
 One K tile is BLOCK_K = 128 = one WMMA K step = one TE scale block. Tiles and their scales are
 staged with TDM into an NUM_STAGES-deep LDS ring; C is written back through LDS by TDM.
 """
 
+import functools
 import os
 
 import torch
@@ -25,6 +27,7 @@ import flydsl.compiler as flyc
 import flydsl.expr as fx
 from flydsl.expr import const_expr, range_constexpr
 from flydsl.expr.rocdl import cluster
+from flydsl.runtime.device import get_rocm_arch
 
 from .exceptions import FlyDSLUnsupportedError
 
@@ -104,6 +107,7 @@ def gemm_kernel(
     ACC: fx.Constexpr[int],
     SCALE: fx.Constexpr[int],
     BIAS: fx.Constexpr[int],
+    STRICT: fx.Constexpr[int],
 ):
     # CLUSTER_M x CLUSTER_N WG clusters multicast the A/B tile and scale loads; 1 x 1 is the plain
     # kernel. CLUSTER_SYNC > 0 adds a cluster barrier every CLUSTER_SYNC K tiles to keep the
@@ -240,7 +244,7 @@ def gemm_kernel(
                     )
 
     # ---- WMMA ----
-    if const_expr(SCALED):
+    if const_expr(SCALED or STRICT):
         mma_atom = fx.make_mma_atom(fx.rocdl.WMMAScale(16, 16, 128, fp8_fx[FMT_A], fp8_fx[FMT_B]))
     else:
         mma_atom = fx.make_mma_atom(
@@ -267,6 +271,9 @@ def gemm_kernel(
     if const_expr(not SCALED):
         zero_acc = fx.make_rmem_tensor(acc_tile, fx.Float32)
         zero_acc.fill(0)
+    if const_expr(not SCALED and STRICT):
+        unit_scale = fx.make_rmem_tensor(fx.make_layout(1, 1), fx.Int32)
+        unit_scale.fill(0x7F7F7F7F)  # E8M0 1.0 in all 4 scale blocks
 
     def frag_view(t, off, layout):
         return fx.make_view(fx.add_offset(fx.get_iter(t), off), layout)
@@ -403,13 +410,12 @@ def gemm_kernel(
             i = i0 + ii
             part = [fx.make_rmem_tensor(acc_tile, fx.Float32) for _ in range(B_REPS)]
             for j in range_constexpr(B_REPS):
-                fx.gemm(
-                    mma_atom,
-                    part[j],
-                    frag_view(A_rows, 16 * ii, frag_tile),
-                    frag_view(B_all, 16 * j, frag_tile),
-                    zero_acc,
-                )
+                a_op = frag_view(A_rows, 16 * ii, frag_tile)
+                b_op = frag_view(B_all, 16 * j, frag_tile)
+                if const_expr(STRICT):
+                    a_op = [a_op, frag_view(unit_scale, 0, scale_tile)]
+                    b_op = [b_op, frag_view(unit_scale, 0, scale_tile)]
+                fx.gemm(mma_atom, part[j], a_op, b_op, zero_acc)
             if const_expr(prev is not None):
                 fold(prev)
             prev = (i, part, sa_rows[ii], sb)
@@ -693,6 +699,7 @@ def launch_gemm(
     ACC: fx.Constexpr[int],
     SCALE: fx.Constexpr[int],
     BIAS: fx.Constexpr[int],
+    STRICT: fx.Constexpr[int],
     stream: fx.Stream = fx.Stream(None),
 ):
     kernel = gemm_kernel(
@@ -722,6 +729,7 @@ def launch_gemm(
         ACC,
         SCALE,
         BIAS,
+        STRICT,
         value_attrs=(
             {"rocdl.cluster_dims": f"{CLUSTER_M},{CLUSTER_N},1"}
             if const_expr(CLUSTER_M * CLUSTER_N > 1)
@@ -738,6 +746,12 @@ def launch_gemm(
     else:
         grid_tot = (M // BLOCK_M) * (N // BLOCK_N)
         kernel.launch(grid=(grid_tot, 1, 1), block=(NUM_THREADS, 1, 1), stream=stream)
+
+
+@functools.lru_cache(maxsize=None)
+def strict_target():
+    """Whether FlyDSL compiles for gfx1250-strict (A0), which lacks the plain FP8 WMMAs."""
+    return get_rocm_arch().endswith("-strict")
 
 
 def use_pow2_scales():
@@ -921,6 +935,7 @@ def fp8_blocked_matmul(
         int(accumulate and float(beta) != 0.0),
         int(float(alpha) != 1.0),
         int(bias is not None),
+        int(not pow2_scales and strict_target()),
     )
     args = (
         a.view(torch.uint8),

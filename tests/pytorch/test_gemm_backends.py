@@ -1539,6 +1539,32 @@ def test_flydsl_fp8_blockwise_unsupported_epilogues_raise():
 
 
 @requires_flydsl_fp8_blockwise_backend
+@pytest.mark.parametrize("layout", LAYOUTS)
+@pytest.mark.parametrize("fp8_format", FLYDSL_FP8_FORMAT_COMBOS, ids=FLYDSL_FP8_FORMAT_IDS)
+def test_flydsl_fp8_blockwise_strict_split_wmma(layout, fp8_format, monkeypatch):
+    """The gfx1250-strict FP32-scale path (unit-scale WMMA) is exact and matches the plain WMMA
+    path bit for bit; forced here so it also runs on non-strict gfx1250."""
+    from transformer_engine.pytorch.flydsl_kernels.gemm import fp8_blocked_gemm
+
+    torch.manual_seed(42)
+    _set_fp8_blockwise_scales(monkeypatch, "fp32")
+    A_q, B_q, A_deq, B_deq = create_fp8_blockwise_tensors(
+        512, 640, 768, layout, *fp8_format, a_2d=True, pow2_scales=False, exact=True
+    )
+    A_w, B_w, _, _ = create_fp8_blockwise_tensors(
+        512, 640, 768, layout, *fp8_format, a_2d=True, pow2_scales=False
+    )
+    plain = flydsl_call_gemm(A_w, B_w, layout, out_dtype=torch.float32, use_flydsl=True)
+
+    monkeypatch.setattr(fp8_blocked_gemm, "strict_target", lambda: True)
+    output = flydsl_call_gemm(A_q, B_q, layout, out_dtype=torch.float32, use_flydsl=True)
+    expected = compute_pytorch_reference(A_deq.double(), B_deq.double(), layout)
+    _assert_fp8_blockwise_exact(output, expected, torch.float32)
+    strict = flydsl_call_gemm(A_w, B_w, layout, out_dtype=torch.float32, use_flydsl=True)
+    assert torch.equal(strict.view(torch.int32), plain.view(torch.int32))
+
+
+@requires_flydsl_fp8_blockwise_backend
 def test_flydsl_fp8_blockwise_fp32_quantizer_scales_without_env(monkeypatch):
     """A quantizer that produced non-power-of-two scales gets the exact FP32 path even when
     NVTE_FP8_BLOCK_SCALING_FP32_SCALES is unset."""
