@@ -30,7 +30,11 @@ namespace {
 template <typename InputType, typename OutputType>
 void performTest(const size_t N, const size_t H, const bool zero_centered_gamma,
                  const NormType norm_type, const bool use_cudnn,
-                 const bool zero_centered_gamma_in_weight_dtype, const bool fused_bwd_add) {
+                 const bool zero_centered_gamma_in_weight_dtype, const bool fused_bwd_add
+#ifdef __HIP_PLATFORM_AMD__
+                 , const bool fp8_transpose = false
+#endif
+                 ) {
   if (sizeof(InputType) < sizeof(OutputType)) {
     GTEST_SKIP() << "LN kernel does not support OutputType > InputType";
   }
@@ -67,7 +71,12 @@ void performTest(const size_t N, const size_t H, const bool zero_centered_gamma,
   }
 
   Tensor input("input", std::vector<size_t>{ N, H }, itype);
+#ifdef __HIP_PLATFORM_AMD__
+  // With fp8_transpose, z also has the transpose that FP8 training uses, as columnwise data
+  Tensor z("z", std::vector<size_t>{ N, H }, otype, true, fp8_transpose);
+#else
   Tensor z("z", std::vector<size_t>{ N, H }, otype);
+#endif
   Tensor gamma("gamma", std::vector<size_t>{ H }, wtype);
   Tensor beta("beta", std::vector<size_t>{ H }, wtype);
   Tensor mu("mu", std::vector<size_t>{ N }, DType::kFloat32);
@@ -236,6 +245,19 @@ void performTest(const size_t N, const size_t H, const bool zero_centered_gamma,
     atol = 5e-7;
   }
   compareResults("output", z, ref_output.get(), true, atol, rtol);
+#ifdef __HIP_PLATFORM_AMD__
+  if (fp8_transpose) {
+    // Bit for bit the transpose of the output, which compareResults copied to the CPU
+    const auto *out = reinterpret_cast<const uint8_t *>(z.rowwise_cpu_dptr<OutputType>());
+    const auto *out_t = reinterpret_cast<const uint8_t *>(z.columnwise_cpu_dptr<OutputType>());
+    for (size_t i = 0; i < N; ++i) {
+      for (size_t j = 0; j < H; ++j) {
+        ASSERT_EQ(out_t[j * N + i], out[i * H + j])
+            << "Error in output transpose at row " << j << ", column " << i;
+      }
+    }
+  }
+#endif
 
   double atol_bwd = 5e-4;
   double rtol_bwd = 5e-4;
@@ -337,3 +359,53 @@ INSTANTIATE_TEST_SUITE_P(
       std::to_string(std::get<7>(info.param));
     return name;
   });
+
+#ifdef __HIP_PLATFORM_AMD__
+// The gfx1250 TDM kernels normalize rows of over 8192 columns and backpropagate multiples of 16;
+// with 256 and 1024 columns, a block sums dgamma and dbeta over several rows.
+INSTANTIATE_TEST_SUITE_P(
+  RocmTdm,
+  NormTestSuite,
+  ::testing::Combine(
+    ::testing::Values(false),
+    ::testing::Values(NormType::LayerNorm, NormType::RMSNorm),
+    ::testing::Values(DType::kBFloat16),
+    ::testing::Values(DType::kBFloat16, DType::kFloat8E4M3),
+    ::testing::Values(std::pair<size_t, size_t>{4, 8448}, std::pair<size_t, size_t>{32, 256},
+                      std::pair<size_t, size_t>{64, 1024}),
+    ::testing::Values(false, true),
+    ::testing::Values(false),
+    ::testing::Values(false, true)),
+  [](const testing::TestParamInfo<NormTestSuite::ParamType>& info) {
+    return normToString.at(std::get<1>(info.param)) + "_" +
+           test::typeName(std::get<3>(info.param)) + "_" +
+           std::to_string(std::get<4>(info.param).first) + "X" +
+           std::to_string(std::get<4>(info.param).second) +
+           (std::get<5>(info.param) ? "_zero_centered" : "") +
+           (std::get<7>(info.param) ? "_bwd_add" : "");
+  });
+
+// FP8 outputs with their transpose: norm_fp8_transpose_kernel (with partial chunks for 72x400), or
+// on gfx1250 B0 for 128x1024 TE's kernel and then the TDM transpose
+class NormFp8TransposeTestSuite
+    : public ::testing::TestWithParam<std::tuple<NormType, std::pair<size_t, size_t>>> {};
+
+TEST_P(NormFp8TransposeTestSuite, TestNorm) {
+  const NormType norm_type = std::get<0>(GetParam());
+  const auto size = std::get<1>(GetParam());
+  performTest<bf16, fp8e4m3>(size.first, size.second, false, norm_type, false, false, false, true);
+}
+
+INSTANTIATE_TEST_SUITE_P(
+  RocmTdm,
+  NormFp8TransposeTestSuite,
+  ::testing::Combine(
+    ::testing::Values(NormType::LayerNorm, NormType::RMSNorm),
+    ::testing::Values(std::pair<size_t, size_t>{4, 8448}, std::pair<size_t, size_t>{72, 400},
+                      std::pair<size_t, size_t>{128, 1024})),
+  [](const testing::TestParamInfo<NormFp8TransposeTestSuite::ParamType>& info) {
+    return normToString.at(std::get<0>(info.param)) + "_" +
+           std::to_string(std::get<1>(info.param).first) + "X" +
+           std::to_string(std::get<1>(info.param).second);
+  });
+#endif
