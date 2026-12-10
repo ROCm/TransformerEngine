@@ -1732,6 +1732,9 @@ def _tight_linear_dims(recipe_obj) -> Tuple[int, int, int, int, int, int]:
         # and M/N as well for wgrad/dgrad in training.
         return (1, 16, 32, 32, 32, 32)
     if recipe_obj.float8_block_scaling():
+        if IS_HIP_EXTENSION:
+            # ROCm blockwise FP8 GEMMs need K % 128, and the training wgrad reduces over M.
+            return (8, 128, 128, 128, 128, 128)
         # 1D block-scaled FP8 GEMM (native Hopper path) requires batch dim %8.
         return (8, 128, 128, 16, 128, 128)
     if recipe_obj.nvfp4():
