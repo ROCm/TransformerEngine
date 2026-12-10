@@ -385,7 +385,7 @@ def matmul_kernel(
             offs_bias_gradient = pid_m * BLOCK_SIZE_M + tl.arange(0, BLOCK_SIZE_M)
             bias_gradient_ptrs = bias_ptr + offs_bias_gradient
             ## Though bias_gradient is fp32, type conversion will occur before store
-            tl.store(bias_gradient_ptrs, bias_gradient, mask=(offs_bias_gradient<M))
+            tl.store(bias_gradient_ptrs, bias_gradient, mask=offs_bias_gradient < M)
 
     if INPUT_FP8:
         accumulator *= scale

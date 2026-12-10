@@ -188,7 +188,7 @@ class MXFP4TensorRef(QuantizedTensorStorage):
 
     def update_usage(self, rowwise_usage=None, columnwise_usage=None):
         pass
-    
+
     def __repr__(self):
         return (
             f"{self.__class__.__name__}("
@@ -198,7 +198,7 @@ class MXFP4TensorRef(QuantizedTensorStorage):
             ")"
         )
 
-    def size(self, *args, **kwargs):
+    def size(self, *args, **kwargs):  # pylint: disable=unused-argument
         assert self.original_shape is not None
         return torch.Size(self.original_shape)
 
@@ -407,7 +407,7 @@ class MXFP4QuantizerRef(Quantizer):
     # ------------------------------------------------------------------
 
     def quantize(
-        self, 
+        self,
         tensor: torch.Tensor,
         **kwargs,  # pylint: disable=unused-argument
     ) -> MXFP4TensorRef:
@@ -416,11 +416,11 @@ class MXFP4QuantizerRef(Quantizer):
         if tensor.ndim > 2:
             tensor = tensor.view(-1, tensor.shape[-1])
         if self.use_te_quantizer:
-            te_quantizer = MXFP4Quantizer(rowwise=self.rowwise_usage, 
-                                        columnwise=self.columnwise_usage, 
-                                        shuffle_rowwise_data=self.shuffle_rowwise_data, 
-                                        shuffle_columnwise_data=self.shuffle_columnwise_data, 
-                                        with_gemm_swizzled_scales=self.with_gemm_swizzled_scales, 
+            te_quantizer = MXFP4Quantizer(rowwise=self.rowwise_usage,
+                                        columnwise=self.columnwise_usage,
+                                        shuffle_rowwise_data=self.shuffle_rowwise_data,
+                                        shuffle_columnwise_data=self.shuffle_columnwise_data,
+                                        with_gemm_swizzled_scales=self.with_gemm_swizzled_scales,
                                         use_hadamard=self.use_hadamard)
             q_tensor = tex.quantize(tensor, te_quantizer)
             return MXFP4TensorRef(

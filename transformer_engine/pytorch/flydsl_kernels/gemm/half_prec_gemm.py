@@ -361,7 +361,7 @@ def _compile_kernel(
             )
 
     @fx.struct
-    class SharedStorage:
+    class SharedStorage:  # pylint: disable=missing-class-docstring
         # Preserve the passing TN byte-staging contract exactly.  A half-precision K64
         # half-page is 128 rows x 128 bytes = 16 KiB.
         a0_0: fx.Array[fx.Uint8, LDS_BYTES_HALF, 16]
@@ -549,7 +549,7 @@ def _compile_kernel(
             # Accept the result attribute names exposed by the supported MLIR Python bindings.
             return getattr(op, "result", getattr(op, "res", op.results[0]))
 
-        def read_pinned_accumulator(acc_idx):
+        def read_pinned_accumulator(acc_idx):  # pylint: disable=unused-variable
             acc_pin = PIN_ACC_BASE + acc_idx * 4
             r0 = _inline_asm_i32(f"v_accvgpr_read_b32 $0, a[{acc_pin + 0}]", "=v")
             r1 = _inline_asm_i32(f"v_accvgpr_read_b32 $0, a[{acc_pin + 1}]", "=v")
@@ -713,7 +713,7 @@ def _compile_kernel(
             pinned_mfma(acc_base + 2, a_frag, b2)
             pinned_mfma(acc_base + 3, a_frag, b3)
 
-        def mfma_2n(acc_base, a_frag, b0, b1):
+        def mfma_2n(acc_base, a_frag, b0, b1):  # pylint: disable=unused-variable
             pinned_mfma(acc_base + 0, a_frag, b0)
             pinned_mfma(acc_base + 1, a_frag, b1)
 

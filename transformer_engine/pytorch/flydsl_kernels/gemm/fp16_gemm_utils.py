@@ -21,7 +21,7 @@ from flydsl.expr.utils.arith import _to_raw as as_mlir_value
 
 # Dtype-independent primitives live in the shared module; re-export them so the
 # GEMM kernels can keep importing them from this per-dtype module unchanged.
-from .gemm_common_utils import (
+from .gemm_common_utils import (  # pylint: disable=unused-import
     barrier,
     cdiv,
     ceildiv,

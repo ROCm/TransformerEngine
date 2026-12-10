@@ -3,11 +3,11 @@
 
 import contextlib
 import os
+from functools import cache
 import torch
 import triton
 import triton.language as tl
 import transformer_engine_torch as tex
-from functools import cache
 from ..utils import get_device_compute_capability
 
 @cache

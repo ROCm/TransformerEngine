@@ -35,6 +35,7 @@ def reinterpret_as_fp8_tensor(a: torch.Tensor, dtype: tex.DType) -> torch.Tensor
         return a.view(dtype=get_torch_e4m3_type())
     if dtype == tex.DType.kFloat8E5M2:
         return a.view(dtype=get_torch_e5m2_type())
+    return None
 
 def getGemmOutputShape(A, transa, B, transb):
     """
@@ -91,7 +92,7 @@ def getGemmOutputShape(A, transa, B, transb):
     # Calculate flattened dimensions (product of all leading dims)
     A0 = product(A_shape[:-1])  # Product of all leading dims
     A1 = A_shape[-1]
-    B0 = product(B_shape[:-1])
+    B0 = product(B_shape[:-1])  # pylint: disable=unused-variable
     B1 = B_shape[-1]
 
     # Construct output shape following C++ logic:

@@ -213,11 +213,11 @@ def gemm_kernel(
         gB_full, [None, None], strides=[fx.Int64(k_words), None], num_warps=1, **pad
     )
 
-    bC = fx.slice(fx.zipped_divide(C, (BLOCK_M, BLOCK_N)), (None, (bid_m, bid_n)))
+    bC = fx.slice(fx.zipped_divide(C, (BLOCK_M, BLOCK_N)), (None, (bid_m, bid_n)))  # pylint: disable=unused-variable
 
     mma_atom = fx.make_mma_atom(fx.rocdl.WMMAScale(16, 16, 128, fx.Float4E2M1FN))
     tiled_mma = fx.make_tiled_mma(mma_atom, fx.make_layout((2, 4, 1), (1, 2, 0)))
-    thr_mma = tiled_mma.thr_slice(tid)
+    thr_mma = tiled_mma.thr_slice(tid)  # pylint: disable=unused-variable
 
     copy_atom_i32 = fx.make_copy_atom(fx.UniversalCopy128b(), fx.Int32)
     copy_atom_s32 = fx.make_copy_atom(fx.UniversalCopy32b(), fx.Int32)

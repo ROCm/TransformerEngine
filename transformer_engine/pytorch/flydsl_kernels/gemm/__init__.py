@@ -40,8 +40,8 @@ def _check_flydsl_version() -> None:
 
 _check_flydsl_version()
 
-from .exceptions import FlyDSLUnsupportedError
-from .gemm_wrappers import te_generic_gemm_flydsl
+from .exceptions import FlyDSLUnsupportedError  # pylint: disable=wrong-import-position
+from .gemm_wrappers import te_generic_gemm_flydsl  # pylint: disable=wrong-import-position
 
 __all__ = [
     "FlyDSLUnsupportedError",

@@ -177,7 +177,7 @@ class FSDPAGTensor(torch.Tensor):
         # Current scaling has no quantizer.scale; pass the tensor's scale_inv to post_all_gather.
         scale_inv = sharded_fp8_tensor._scale_inv if isinstance(quantizer, Float8CurrentScalingQuantizer) else None
         return (sharded_fp8_tensor._data,), (base.requires_grad, scale_inv)
-        
+
     def fsdp_post_all_gather(
         self,
         all_gather_outputs: Tuple[torch.Tensor, ...],

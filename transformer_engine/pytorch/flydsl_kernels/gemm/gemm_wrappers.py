@@ -1203,7 +1203,7 @@ def _run_fp8(
     (
         A_data,
         A_storage,
-        A_payload_shape,
+        A_payload_shape,  # pylint: disable=unused-variable
         B_data,
         B_storage,
         B_payload_shape,

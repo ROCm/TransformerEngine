@@ -75,7 +75,7 @@ class MXFP4TensorStorage(QuantizedTensorStorage):
     _shuffle_rowwise_data: bool
     _shuffle_columnwise_data: bool
 
-    def __new__(
+    def __new__(  # pylint: disable=keyword-arg-before-vararg
         cls,
         rowwise_data: Optional[torch.Tensor],
         rowwise_scale_inv: torch.Tensor,

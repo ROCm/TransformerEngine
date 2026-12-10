@@ -68,7 +68,7 @@ class MXFP8E4M3QuantizerRef(Quantizer):
         scale = (exp.squeeze(-1) + 127).to(torch.uint8)  # E8M0, biased by 127
         return data, scale
 
-    def quantize(self, tensor: torch.Tensor, **kwargs) -> MXFP4TensorRef:  # noqa: ARG002
+    def quantize(self, tensor: torch.Tensor, **kwargs) -> MXFP4TensorRef:  # noqa: ARG002  # pylint: disable=unused-argument
         """Quantize a high-precision tensor, returning an MXFP4TensorRef holder."""
         original_shape = tensor.shape
         if tensor.ndim > 2:
@@ -92,7 +92,7 @@ class MXFP8E4M3QuantizerRef(Quantizer):
     # ------------------------------------------------------------------
     # Reference GEMM
     # ------------------------------------------------------------------
-    def qgemm(
+    def qgemm(  # pylint: disable=unused-argument
         self,
         qx: torch.Tensor,
         qw: torch.Tensor,

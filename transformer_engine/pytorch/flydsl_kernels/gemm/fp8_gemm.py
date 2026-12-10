@@ -183,7 +183,7 @@ def _compile_kernel(
     assert LOAD_PASSES_HALF == LOAD_PASSES_A_SUBTILE == LOAD_PASSES_B_SUBTILE
 
     @fx.struct
-    class SharedStorage:
+    class SharedStorage:  # pylint: disable=missing-class-docstring
         # Each logical 256x128 page is two independent 128x128 half-pages.
         # The hot loop refills one 16-byte pass of one half-page at a time.
         a0_0: fx.Array[a_fx_dtype, LDS_ELEMS_HALF, 16]
@@ -371,7 +371,7 @@ def _compile_kernel(
             # Accept the result attribute names exposed by the supported MLIR Python bindings.
             return getattr(op, "result", getattr(op, "res", op.results[0]))
 
-        def read_pinned_accumulator(acc_idx):
+        def read_pinned_accumulator(acc_idx):  # pylint: disable=unused-variable
             acc_pin = PIN_ACC_BASE + acc_idx * 4
             r0 = _inline_asm_i32(f"v_accvgpr_read_b32 $0, a[{acc_pin + 0}]", "=v")
             r1 = _inline_asm_i32(f"v_accvgpr_read_b32 $0, a[{acc_pin + 1}]", "=v")

@@ -5,7 +5,6 @@ import warnings
 import torch
 import triton
 import triton.language as tl
-import warnings
 import transformer_engine_torch as tex
 
 from transformer_engine.pytorch.tensor.float8_tensor import Float8Quantizer, Float8CurrentScalingQuantizer
@@ -96,7 +95,7 @@ _fp8_transpose_kernels = {
     True: _fp8_transpose_2d_triton,
     False: _fp8_transpose_2d_impl,
 }
-from .layernorm import (
+from .layernorm import (  # pylint: disable=wrong-import-position
     _layernorm_fwd_triton,
     _layernorm_fwd_triton_impl,
     _layernorm_fwd_reduce_triton,

@@ -178,6 +178,8 @@ def quant_fp8_blockwise_grouped_kernel(
     for g in range(num_groups):
         padded_start = tl.load(padded_group_offs_ptr + g)
         padded_end = tl.load(padded_group_offs_ptr + g + 1)
+        # Triton <= 3.8 rejects chained comparisons, so keep the explicit `and`.
+        # pylint: disable-next=chained-comparison
         if block_start >= padded_start and block_start < padded_end:
             group_id = g
 

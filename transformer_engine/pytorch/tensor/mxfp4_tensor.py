@@ -6,6 +6,7 @@
 from __future__ import annotations
 from collections.abc import Iterable
 import math
+import os
 from typing import Optional, Tuple, Union
 
 import torch
@@ -21,9 +22,6 @@ from ..triton_kernels.cast import te_quantize_triton
 from .storage.mxfp4_tensor_storage import MXFP4TensorStorage, _FromMXFP4Func
 from ..quantized_tensor import QuantizedTensor, Quantizer
 from ._quantization_helpers import _IdentityFunc
-
-import os
-from ..triton_kernels.cast import te_quantize_triton
 
 MXFP4_BLOCK_SCALING_SIZE = MXFP8_BLOCK_SCALING_SIZE
 
@@ -167,7 +165,7 @@ class MXFP4Quantizer(Quantizer):
         rowwise_data = torch.empty(
             _logical_to_rowwise_data_shape(tuple(shape)), dtype=torch.uint8, device=device
         )
-        
+
         # Allocate PADDED scale tensors for shuffle compatibility
         rowwise_scale_K = math.ceil(K / MXFP4_BLOCK_SCALING_SIZE)
         rowwise_scale_inv = torch.zeros(
