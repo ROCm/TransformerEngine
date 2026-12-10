@@ -89,6 +89,8 @@ def _validate_common_epilogue(
     accumulate,
     alpha,
     beta,
+    supports_accumulate=False,
+    supports_alpha=False,
 ):
     """Validate features not yet implemented by the FlyDSL GEMM backend.
 
@@ -103,12 +105,16 @@ def _validate_common_epilogue(
     if quantizer is not None:
         raise FlyDSLUnsupportedError("FlyDSL GEMM output quantization is not implemented")
 
-    if float(alpha) != 1.0 or float(beta) != 0.0:
-        raise FlyDSLUnsupportedError("FlyDSL GEMM currently supports only alpha=1 and beta=0")
-
-    # TODO: Add accumulate option
-    if accumulate:
+    # TODO: Add accumulate option to the backends other than FP8 block scaling
+    if accumulate and not supports_accumulate:
         raise FlyDSLUnsupportedError("FlyDSL GEMM accumulation is not implemented")
+
+    # TODO: Add alpha to the backends other than FP8 block scaling
+    if float(alpha) != 1.0 and not supports_alpha:
+        raise FlyDSLUnsupportedError("FlyDSL GEMM currently supports only alpha=1")
+
+    if float(beta) != 0.0 and not accumulate:
+        raise FlyDSLUnsupportedError("FlyDSL GEMM supports beta != 0 only when accumulating")
 
     # Forward BIAS is implemented across all backends; the fused bias-gradient
     # (BGRADB) path is not. TODO: add BGRADB to the FlyDSL GEMM backends.
@@ -1164,6 +1170,10 @@ def _run_fp8_blockwise(
     D,
     *,
     output_dtype: torch.dtype,
+    accumulate=False,
+    alpha=1.0,
+    beta=0.0,
+    bias=None,
 ):
     """Dispatch FP8 block scaling (gfx1250) through the single TN kernel for TN/NN/NT."""
     layout = f"{'T' if transa else 'N'}{'T' if transb else 'N'}"
@@ -1196,6 +1206,10 @@ def _run_fp8_blockwise(
             f"{a_flydsl.device} and {b_flydsl.device}"
         )
 
+    if accumulate and D is None:
+        raise ValueError(
+            "FlyDSL FP8 block scaling accumulation requires an output tensor D to accumulate into"
+        )
     if D is not None:
         output_shape = torch.Size(D.shape)
     elif transb:
@@ -1229,6 +1243,10 @@ def _run_fp8_blockwise(
         b_dtype=fp8_dtypes[A._fp8_dtype],
         b_2d=bool(A._is_2D_scaled),
         pow2_scales=_fp8_blockwise_pow2_scales(A, B),
+        accumulate=accumulate,
+        alpha=alpha,
+        beta=beta,
+        bias=_resolve_bias(bias, n)[1],
     )
     return D
 
@@ -1507,6 +1525,7 @@ def te_generic_gemm_flydsl(
     if transa and transb:
         raise FlyDSLUnsupportedError("FlyDSL GEMM does not support transa=True, transb=True (TT)")
 
+    is_fp8_blockwise = a_kind == "fp8_blockwise" or b_kind == "fp8_blockwise"
     _validate_common_epilogue(
         quantizer=quantizer,
         bias=bias,
@@ -1515,6 +1534,8 @@ def te_generic_gemm_flydsl(
         accumulate=accumulate,
         alpha=alpha,
         beta=beta,
+        supports_accumulate=is_fp8_blockwise,
+        supports_alpha=is_fp8_blockwise,
     )
 
     if a_kind == "mxfp4" or b_kind == "mxfp4":
@@ -1546,14 +1567,10 @@ def te_generic_gemm_flydsl(
         )
         return D, None, None, None
 
-    if a_kind == "fp8_blockwise" or b_kind == "fp8_blockwise":
+    if is_fp8_blockwise:
         if a_kind != b_kind:
             raise ValueError(
                 "Mixed FP8 block-scaled and non-block-scaled FlyDSL GEMM inputs are not supported"
-            )
-        if bias is not None and bias.numel() != 0:
-            raise FlyDSLUnsupportedError(
-                "FlyDSL FP8 block scaling GEMM fused bias is not implemented"
             )
         if gelu:
             raise FlyDSLUnsupportedError(
@@ -1578,6 +1595,10 @@ def te_generic_gemm_flydsl(
             transb,
             D,
             output_dtype=fp8_blockwise_output_dtypes[output_dtype],
+            accumulate=accumulate,
+            alpha=alpha,
+            beta=beta,
+            bias=bias,
         )
         return D, None, None, None
 

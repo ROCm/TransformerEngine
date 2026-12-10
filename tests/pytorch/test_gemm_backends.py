@@ -37,7 +37,8 @@ epilogue, and the fused GELU_AUX / GELU_AUX_BIAS epilogues. BGRADB and DGELU are
 not implemented on any FlyDSL path yet. MXFP4 (gfx1250) covers TN / NN / NT
 with FP32 / BF16 / FP16 output against a torch.matmul reference only. FP8 block
 scaling (gfx1250) covers 1Dx1D and 1Dx2D, power-of-two (E8M0) and FP32 scales,
-same- and mixed-format FP8, TN / NN / NT and FP32 / BF16 / FP16 output against a
+same- and mixed-format FP8, TN / NN / NT and FP32 / BF16 / FP16 output, with and
+without accumulation into the output, alpha scaling and the BIAS epilogue, against a
 torch.matmul reference only. FlyDSL kernels require tile-aligned
 launch dimensions, so its shapes are aligned to the 256x256x128 kernel contract
 rather than reusing the odd-sized Triton edge-mask cases.
@@ -432,10 +433,12 @@ def _dequantize_fp8_blockwise(data, scale, fp8_dtype, is_2d):
 
 
 def create_fp8_blockwise_tensors(
-    M, K, N, layout, fp8_dtype_a, fp8_dtype_b, a_2d, pow2_scales, magnitudes=True
+    M, K, N, layout, fp8_dtype_a, fp8_dtype_b, a_2d, pow2_scales, magnitudes=True, exact=False
 ):
     """Create FP8 block-scaled inputs and references dequantized from the buffers ``layout``
-    consumes. TE's A takes 128x128 (``a_2d``) or 1x128 blocks, TE's B always 1x128 blocks."""
+    consumes. TE's A takes 128x128 (``a_2d``) or 1x128 blocks, TE's B always 1x128 blocks.
+    ``exact`` uses integer data in [-4, 4] and scales in {1/2, 1, 2}, exact in FP32 in any order.
+    """
     A_ref, B_ref = create_regular_tensors(M, K, N, layout, dtype=torch.float32)
     if magnitudes:
         # Distinct power-of-two magnitudes per row and per column, so neighbouring blocks get
@@ -456,6 +459,13 @@ def create_fp8_blockwise_tensors(
 
     A_q = quantize(A_ref, fp8_dtype_a, a_2d)
     B_q = quantize(B_ref, fp8_dtype_b, False)
+    if exact:
+        for t, fp8_dtype in ((A_q, fp8_dtype_a), (B_q, fp8_dtype_b)):
+            for data in (t._rowwise_data, t._columnwise_data):
+                ints = torch.randint(-4, 5, data.shape, device=data.device).float()
+                data.copy_(ints.to(_TORCH_FP8_DTYPES[fp8_dtype]).view(data.dtype))
+            for scale in (t._rowwise_scale_inv, t._columnwise_scale_inv):
+                scale.copy_(torch.exp2(torch.randint(-1, 2, scale.shape, device=scale.device)))
 
     def reference(t, fp8_dtype, is_2d, rowwise):
         if rowwise:
@@ -1292,10 +1302,11 @@ def _assert_fp8_blockwise_close(output, A_deq, B_deq, layout, out_dtype):
     """Compare against an FP64 reference with a per-element dot-product error bound.
 
     The gfx1250 FP8 WMMAs (scaled and plain) do not accumulate the 128 products of a K step in
-    full FP32 precision: measured error is up to ~5e-4 * sum_k |a_k * b_k| when the products span
+    full FP32 precision: measured error is up to ~7e-4 * sum_k |a_k * b_k| when the products span
     a wide exponent range. The tolerance therefore scales with sum_k |a_k * b_k| rather than with
     |expected|, which would be far too tight where products cancel. A misindexed block scale is
-    off by a power of two, i.e. O(sum_k |a_k * b_k|), and still fails.
+    off by a power of two, i.e. O(sum_k |a_k * b_k|), and still fails. hipBLASLt shows the same
+    error bit for bit.
     """
     expected = compute_pytorch_reference(A_deq.double(), B_deq.double(), layout)
     bound = compute_pytorch_reference(A_deq.double().abs(), B_deq.double().abs(), layout)
@@ -1312,6 +1323,60 @@ def _assert_fp8_blockwise_close(output, A_deq, B_deq, layout, out_dtype):
             f"output={output[r, c].item():.6g} expected={expected[r, c].item():.6g} "
             f"sum|ab|={bound[r, c].item():.6g} tol={tol[r, c].item():.6g}"
         )
+
+
+def _assert_fp8_blockwise_exact(output, expected, out_dtype):
+    """Bitwise check against ``expected`` (exact FP64) rounded once to ``out_dtype``."""
+    expected = expected.to(out_dtype)
+    bits = torch.int32 if out_dtype == torch.float32 else torch.int16
+    bad = output.view(bits) != expected.view(bits)
+    if bad.any():
+        r, c = divmod(bad.flatten().nonzero()[0].item(), bad.shape[-1])
+        raise AssertionError(
+            f"{bad.sum().item()} / {bad.numel()} elements differ; first at ({r}, {c}): "
+            f"output={output[r, c].item():.8g} expected={expected[r, c].item():.8g}"
+        )
+
+
+@requires_flydsl_fp8_blockwise_backend
+@pytest.mark.parametrize("M, K, N", FLYDSL_FP8_BLOCKWISE_SHAPES)
+@pytest.mark.parametrize("layout", LAYOUTS)
+@pytest.mark.parametrize("a_2d", [True, False], ids=["1Dx2D", "1Dx1D"])
+@pytest.mark.parametrize("scales", _FP8_BLOCKWISE_SCALES)
+@pytest.mark.parametrize(
+    "out_dtype", [torch.float32, torch.bfloat16, torch.float16], ids=["fp32", "bf16", "fp16"]
+)
+def test_flydsl_fp8_blockwise_exact(M, K, N, layout, a_2d, scales, out_dtype, monkeypatch):
+    """FP8 block-scaled FlyDSL GEMMs on exactly representable inputs match FP64 bit for bit."""
+    torch.manual_seed(42)
+    pow2 = _set_fp8_blockwise_scales(monkeypatch, scales)
+
+    e4m3 = tex.DType.kFloat8E4M3
+    A_q, B_q, A_deq, B_deq = create_fp8_blockwise_tensors(
+        M, K, N, layout, e4m3, e4m3, a_2d, pow2, exact=True
+    )
+    output = flydsl_call_gemm(A_q, B_q, layout, out_dtype=out_dtype, use_flydsl=True)
+
+    assert output.dtype == out_dtype
+    expected = compute_pytorch_reference(A_deq.double(), B_deq.double(), layout)
+    _assert_fp8_blockwise_exact(output, expected, out_dtype)
+
+
+@requires_flydsl_fp8_blockwise_backend
+@pytest.mark.parametrize("layout", LAYOUTS)
+@pytest.mark.parametrize("fp8_format", FLYDSL_FP8_FORMAT_COMBOS, ids=FLYDSL_FP8_FORMAT_IDS)
+@pytest.mark.parametrize("scales", _FP8_BLOCKWISE_SCALES)
+def test_flydsl_fp8_blockwise_exact_formats(layout, fp8_format, scales, monkeypatch):
+    """Same- and mixed-format FP8 block-scaled FlyDSL GEMMs, bitwise on exact inputs."""
+    torch.manual_seed(42)
+    pow2 = _set_fp8_blockwise_scales(monkeypatch, scales)
+
+    A_q, B_q, A_deq, B_deq = create_fp8_blockwise_tensors(
+        512, 640, 768, layout, *fp8_format, a_2d=True, pow2_scales=pow2, exact=True
+    )
+    output = flydsl_call_gemm(A_q, B_q, layout, out_dtype=torch.float32, use_flydsl=True)
+    expected = compute_pytorch_reference(A_deq.double(), B_deq.double(), layout)
+    _assert_fp8_blockwise_exact(output, expected, torch.float32)
 
 
 @requires_flydsl_fp8_blockwise_backend
@@ -1369,6 +1434,108 @@ def test_flydsl_vs_pytorch_fp8_blockwise_out_dtype(layout, out_dtype, scales, mo
 
     assert output.dtype == out_dtype
     _assert_fp8_blockwise_close(output, A_deq, B_deq, layout, out_dtype)
+
+
+_FP8_BLOCKWISE_EPILOGUES = [
+    # (alpha, beta, accumulate, bias dtype)
+    (1.0, None, True, None),
+    (1.0, -0.5, True, None),
+    (-2.5, None, False, None),
+    (0.5, -0.5, True, None),
+    (1.0, None, False, torch.bfloat16),
+    (1.0, None, False, torch.float32),
+    (-2.5, None, True, torch.bfloat16),
+    (0.5, -0.5, True, torch.float32),
+]
+_FP8_BLOCKWISE_EPILOGUE_IDS = [
+    "acc",
+    "acc-beta=-0.5",
+    "alpha=-2.5",
+    "alpha=0.5,acc-beta=-0.5",
+    "bias_bf16",
+    "bias_fp32",
+    "alpha=-2.5,acc,bias_bf16",
+    "alpha=0.5,acc-beta=-0.5,bias_fp32",
+]
+
+
+@requires_flydsl_fp8_blockwise_backend
+@pytest.mark.parametrize("layout", LAYOUTS)
+@pytest.mark.parametrize(
+    "out_dtype", [torch.float32, torch.bfloat16, torch.float16], ids=["fp32", "bf16", "fp16"]
+)
+@pytest.mark.parametrize("scales", _FP8_BLOCKWISE_SCALES)
+@pytest.mark.parametrize(
+    "alpha, beta, accumulate, bias_dtype", _FP8_BLOCKWISE_EPILOGUES, ids=_FP8_BLOCKWISE_EPILOGUE_IDS
+)
+def test_flydsl_vs_pytorch_fp8_blockwise_epilogue(
+    layout, out_dtype, scales, alpha, beta, accumulate, bias_dtype, monkeypatch
+):
+    """FP8 block-scaled FlyDSL GEMM epilogues: ``D = alpha * A @ B [+ beta * D] [+ bias]``."""
+    torch.manual_seed(42)
+    pow2 = _set_fp8_blockwise_scales(monkeypatch, scales)
+
+    # multiples of 1/4 keep D and bias exact through the epilogue
+    e4m3 = tex.DType.kFloat8E4M3
+    A_q, B_q, A_deq, B_deq = create_fp8_blockwise_tensors(
+        512, 512, 768, layout, e4m3, e4m3, True, pow2, exact=True
+    )
+    expected = alpha * compute_pytorch_reference(A_deq.double(), B_deq.double(), layout)
+
+    def quarters(shape, dtype):
+        return (torch.randint(-64, 65, shape, device="cuda") / 4).to(dtype)
+
+    d_init = quarters(expected.shape, out_dtype)
+    bias = None if bias_dtype is None else quarters(expected.shape[-1:], bias_dtype)
+    if accumulate:
+        expected += (1.0 if beta is None else beta) * d_init.double()
+    if bias is not None:
+        expected += bias.double()
+
+    _set_backend(True, "FLYDSL")
+    d = d_init.clone()
+    output, bias_grad, gelu_input, extra_output = general_gemm(
+        A=A_q,
+        B=B_q,
+        out_dtype=out_dtype,
+        layout=layout,
+        out=d,
+        alpha=alpha,
+        beta=beta,
+        accumulate=accumulate,
+        bias=bias,
+    )
+
+    assert bias_grad is None and gelu_input is None and extra_output is None
+    assert output.data_ptr() == d.data_ptr()
+    _assert_fp8_blockwise_exact(output, expected, out_dtype)
+
+
+@requires_flydsl_fp8_blockwise_backend
+def test_flydsl_fp8_blockwise_unsupported_epilogues_raise():
+    """FP8 block-scaled FlyDSL GEMM rejects GELU, DGELU and bias-gradient epilogues."""
+    from transformer_engine.pytorch.flydsl_kernels.gemm import FlyDSLUnsupportedError
+
+    torch.manual_seed(42)
+    e4m3 = tex.DType.kFloat8E4M3
+    A_q, B_q, A_deq, B_deq = create_fp8_blockwise_tensors(
+        512, 512, 768, "TN", e4m3, e4m3, True, True
+    )
+    shape = compute_pytorch_reference(A_deq, B_deq, "TN").shape
+    bias = torch.randn(shape[-1], device="cuda")
+    gelu_in = torch.randn(shape, device="cuda")
+    _set_backend(True, "FLYDSL")
+    kwargs = dict(A=A_q, B=B_q, out_dtype=torch.float32, layout="TN")
+    for epilogue in (
+        dict(gelu=True),
+        dict(gelu=True, bias=bias),
+        dict(gelu=True, grad=True, gelu_in=gelu_in),
+        dict(bias=bias, grad=True),
+    ):
+        with pytest.raises(FlyDSLUnsupportedError):
+            general_gemm(**kwargs, **epilogue)
+    with pytest.raises(ValueError):
+        general_gemm(**kwargs, bias=torch.randn(shape[0], device="cuda"))
 
 
 @requires_flydsl_fp8_blockwise_backend

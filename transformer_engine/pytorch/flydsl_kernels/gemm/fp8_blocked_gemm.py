@@ -83,11 +83,14 @@ def gemm_kernel(
     A_s: fx.Tensor,
     B_s: fx.Tensor,
     C: fx.Tensor,
+    Bias: fx.Tensor,
     M: fx.Int32,
     N: fx.Int32,
     K: fx.Int32,
     As_ld: fx.Int32,
     Bs_ld: fx.Int32,
+    alpha: fx.Float32,
+    beta: fx.Float32,
     SCALED: fx.Constexpr[int],
     B_2D: fx.Constexpr[int],
     FMT_A: fx.Constexpr[int],
@@ -98,6 +101,9 @@ def gemm_kernel(
     CLUSTER_M: fx.Constexpr[int],
     CLUSTER_N: fx.Constexpr[int],
     CLUSTER_SYNC: fx.Constexpr[int],
+    ACC: fx.Constexpr[int],
+    SCALE: fx.Constexpr[int],
+    BIAS: fx.Constexpr[int],
 ):
     # CLUSTER_M x CLUSTER_N WG clusters multicast the A/B tile and scale loads; 1 x 1 is the plain
     # kernel. CLUSTER_SYNC > 0 adds a cluster barrier every CLUSTER_SYNC K tiles to keep the
@@ -548,10 +554,12 @@ def gemm_kernel(
             results = yield loop_state(cur)
         from_state(results)
 
-    # C store through LDS in C_PASSES passes: one if the whole C tile fits in the LDS ring, else
-    # two halves. Each wave TDM-stores C_WAVE_ROWS rows per pass.
+    # C (and bias) staged through LDS in one pass if it fits the ring, else two; with ACC each wave
+    # TDM-loads its old D rows there first and lanes overwrite them in place.
+    EPI = ACC or SCALE or BIAS
     out_bytes = (4, 2, 2)[OUT_KIND]
-    C_PASSES = 1 if BLOCK_M * BLOCK_N * out_bytes <= NUM_STAGES * PAGE_WORDS * 4 else 2
+    c_tile_bytes = BLOCK_M * BLOCK_N * out_bytes
+    C_PASSES = 1 if c_tile_bytes + BLOCK_N * 4 <= NUM_STAGES * PAGE_WORDS * 4 else 2
     C_PASS_ROWS = BLOCK_M // C_PASSES
     C_WAVE_ROWS = C_PASS_ROWS // NUM_WAVES
     C_PASS_REPS = A_REPS // C_PASSES
@@ -569,33 +577,88 @@ def gemm_kernel(
     ]
     tdm_C = fx.rocdl.make_tdm_atom(gC_wave[0], [None, None], strides=[N64, None], num_warps=1)
     lds_C_wave = fx.make_view(fx.add_offset(lds_C_ptr, wave * C_WAVE_ROWS * BLOCK_N), c_wave_box)
+    if const_expr(BIAS):
+        lds_bias = fx.add_offset(
+            fx.recast_iter(fx.Float32, smem.base_ptr), c_tile_bytes // C_PASSES // 4
+        )
+        bias_box = fx.make_layout((1, BLOCK_N), (BLOCK_N, 1))
+        gBias = fx.make_view(fx.add_offset(fx.get_iter(Bias), bid_n * BLOCK_N), bias_box)
+        tdm_bias = fx.rocdl.make_tdm_atom(
+            gBias, [None, None], strides=[fx.Int64(BLOCK_N), None], num_warps=1
+        )
+
+        def bias_at(j):
+            # re-read per use: holding B_REPS bias values costs VGPRs
+            reg = fx.make_rmem_tensor(fx.make_layout(1, 1), fx.Float32)
+            fx.copy(
+                copy_atom_f32,
+                fx.make_view(
+                    fx.add_offset(lds_bias, wn * 16 + lane_mod16 + 64 * j), fx.make_layout(1, 1)
+                ),
+                reg,
+            )
+            return reg.load()[0]
 
     if const_expr(OUT_KIND == 0):
         frag_c = frag_acc
     else:
-        frag_c = [[fx.make_fragment_like(acc, out_fx) for acc in acc_row] for acc_row in frag_acc]
-        for i in range_constexpr(A_REPS):
-            for j in range_constexpr(B_REPS):
-                frag_c[i][j].store(frag_acc[i][j].load().to(out_fx))
+        if const_expr(not EPI):
+            frag_c = [
+                [fx.make_fragment_like(acc, out_fx) for acc in acc_row] for acc_row in frag_acc
+            ]
+            for i in range_constexpr(A_REPS):
+                for j in range_constexpr(B_REPS):
+                    frag_c[i][j].store(frag_acc[i][j].load().to(out_fx))
 
     # accumulator (v, j, i) is tile row wm*16 + 8*khalf + v + 32*i, column wn*16 + lane_mod16 + 64*j
     fx.rocdl.s_wait_dscnt(0)
     fx.barrier()
+    if const_expr(BIAS):
+        if wave == 0:
+            fx.copy(tdm_bias, gBias, fx.make_view(lds_bias, bias_box))
     lane_c = (wm * 16 + 8 * khalf) * BLOCK_N + wn * 16 + lane_mod16
+
+    def c_view(ii, j, v):
+        return fx.make_view(
+            fx.add_offset(lds_C_ptr, lane_c + (32 * ii + v) * BLOCK_N + 64 * j),
+            fx.make_layout(1, 1),
+        )
+
     for h in range_constexpr(C_PASSES):
         if h > 0:
             fx.rocdl.s_wait_tensorcnt(0)
             fx.barrier()
-        # sched_barrier(0x7FF) keeps the stores from being merged into ds_store_2addr
+        if const_expr(ACC):
+            fx.copy(tdm_C, gC_wave[h], lds_C_wave)
+        if const_expr(ACC or (BIAS and h == 0)):
+            fx.rocdl.s_wait_tensorcnt(0)
+            fx.barrier()
+        # sched_barrier(0x7FF) keeps the LDS accesses from being merged into ds_*_2addr
         for ii in range_constexpr(C_PASS_REPS):
             for j in range_constexpr(B_REPS):
+                if const_expr(EPI):
+                    acc = frag_acc[C_PASS_REPS * h + ii][j]
+                    vals = acc.load()
+                    if const_expr(SCALE):
+                        vals = vals * alpha
+                    if const_expr(ACC):
+                        old = fx.make_fragment_like(acc, out_fx)
+                        for v in range_constexpr(8):
+                            dst = frag_view(old, v, fx.make_layout(1, 1))
+                            fx.copy(copy_atom_c, c_view(ii, j, v), dst)
+                            fx.rocdl.sched_barrier(0x7FF)
+                        old_vals = old.load()
+                        if const_expr(OUT_KIND != 0):
+                            old_vals = old_vals.to(fx.Float32)
+                        vals = vals + old_vals * beta
+                    if const_expr(BIAS):
+                        vals = vals + bias_at(j)
+                    src = fx.make_fragment_like(acc, out_fx)
+                    src.store(vals if OUT_KIND == 0 else vals.to(out_fx))
+                else:
+                    src = frag_c[C_PASS_REPS * h + ii][j]
                 for v in range_constexpr(8):
-                    src_c = frag_view(frag_c[C_PASS_REPS * h + ii][j], v, fx.make_layout(1, 1))
-                    dst_c = fx.make_view(
-                        fx.add_offset(lds_C_ptr, lane_c + (32 * ii + v) * BLOCK_N + 64 * j),
-                        fx.make_layout(1, 1),
-                    )
-                    fx.copy(copy_atom_c, src_c, dst_c)
+                    fx.copy(copy_atom_c, frag_view(src, v, fx.make_layout(1, 1)), c_view(ii, j, v))
                     fx.rocdl.sched_barrier(0x7FF)
         fx.rocdl.s_wait_dscnt(0)
         fx.barrier()
@@ -609,11 +672,14 @@ def launch_gemm(
     A_s: fx.Tensor,
     B_s: fx.Tensor,
     C: fx.Tensor,
+    Bias: fx.Tensor,
     M: fx.Int32,
     N: fx.Int32,
     K: fx.Int32,
     As_ld: fx.Int32,
     Bs_ld: fx.Int32,
+    alpha: fx.Float32,
+    beta: fx.Float32,
     SCALED: fx.Constexpr[int],
     B_2D: fx.Constexpr[int],
     FMT_A: fx.Constexpr[int],
@@ -624,6 +690,9 @@ def launch_gemm(
     CLUSTER_M: fx.Constexpr[int],
     CLUSTER_N: fx.Constexpr[int],
     CLUSTER_SYNC: fx.Constexpr[int],
+    ACC: fx.Constexpr[int],
+    SCALE: fx.Constexpr[int],
+    BIAS: fx.Constexpr[int],
     stream: fx.Stream = fx.Stream(None),
 ):
     kernel = gemm_kernel(
@@ -632,11 +701,14 @@ def launch_gemm(
         A_s,
         B_s,
         C,
+        Bias,
         M,
         N,
         K,
         As_ld,
         Bs_ld,
+        alpha,
+        beta,
         SCALED,
         B_2D,
         FMT_A,
@@ -647,6 +719,9 @@ def launch_gemm(
         CLUSTER_M,
         CLUSTER_N,
         CLUSTER_SYNC,
+        ACC,
+        SCALE,
+        BIAS,
         value_attrs=(
             {"rocdl.cluster_dims": f"{CLUSTER_M},{CLUSTER_N},1"}
             if const_expr(CLUSTER_M * CLUSTER_N > 1)
@@ -745,15 +820,20 @@ def fp8_blocked_matmul(
     cluster=None,
     cluster_sync: int = DEFAULT_CLUSTER_SYNC,
     stream=None,
+    accumulate: bool = False,
+    alpha: float = 1.0,
+    beta: float = 1.0,
+    bias: torch.Tensor = None,
 ):
-    """D[M, N] = dequant(a, a_scale) @ dequant(b, b_scale)^T.
+    """D[M, N] = alpha * dequant(a, a_scale) @ dequant(b, b_scale)^T (+ beta * D) (+ bias).
 
     a [M, K] and b [N, K] FP8 bytes (uint8 or a float8 view) of type a_dtype / b_dtype
     (torch.float8_e4m3fn or torch.float8_e5m2). Scales are TE's FP32 scale_inv:
       a_scale  1x128 blocks, [K/128, >= M]
       b_scale  1x128 blocks, [K/128, >= N]            (b_2d=False)
                128x128 blocks, [N/128, >= K/128]      (b_2d=True)
-    pow2_scales=None reads NVTE_FP8_BLOCK_SCALING_FP32_SCALES. D float32, bfloat16 or float16.
+    pow2_scales=None reads NVTE_FP8_BLOCK_SCALING_FP32_SCALES. D float32, bfloat16 or float16;
+    bias float32 [N]. accumulate adds beta * D (beta == 0 does not read D, as in hipBLASLt).
     cluster = (cluster_m, cluster_n) multicasts the A/B loads across WG clusters; None picks
     DEFAULT_CLUSTER for K <= MCAST_MAX_K, else (1, 1). A dimension whose tile count the cluster does
     not divide falls back to 1. cluster_sync: K tiles between in-loop cluster barriers (0 = none;
@@ -795,6 +875,14 @@ def fp8_blocked_matmul(
         )
     if cluster_sync < 0:
         raise ValueError(f"cluster_sync must be >= 0, got {cluster_sync}")
+    if bias is not None:
+        if bias.dtype != torch.float32 or bias.numel() != n or bias.device != D.device:
+            raise ValueError(
+                f"bias {tuple(bias.shape)} {bias.dtype} on {bias.device} must be float32 of "
+                f"length N={n} on {D.device}"
+            )
+        if not bias.is_contiguous():
+            raise FlyDSLUnsupportedError("FlyDSL FP8 block scaling requires a contiguous bias")
     check_fp8_blocked_shape(m, n, k)
 
     k_tiles = k // BLOCK_K
@@ -830,6 +918,9 @@ def fp8_blocked_matmul(
         cluster_m,
         cluster_n,
         cluster_sync if use_cluster else 0,
+        int(accumulate and float(beta) != 0.0),
+        int(float(alpha) != 1.0),
+        int(bias is not None),
     )
     args = (
         a.view(torch.uint8),
@@ -837,11 +928,14 @@ def fp8_blocked_matmul(
         a_scale,
         b_scale,
         D,
+        bias.view(-1) if bias is not None else D,
         m,
         n,
         k,
         as_ld,
         bs_ld,
+        float(alpha),
+        float(beta),
         *constexprs,
         stream,
     )
