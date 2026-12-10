@@ -202,8 +202,7 @@ def build_recipes(names=None):
     return recipes
 
 
-# The blockwise FP8 GEMMs (gfx950 HipKittens, gfx1250 FlyDSL) read the scale format from this var
-# on every call.
+# blockwise FP8 GEMMs read the scale format from this var on every call
 PRECISION_ENV = {
     "fp8_block_e8m0": {"NVTE_FP8_BLOCK_SCALING_FP32_SCALES": None},
     "fp8_block_fp32": {"NVTE_FP8_BLOCK_SCALING_FP32_SCALES": "1"},

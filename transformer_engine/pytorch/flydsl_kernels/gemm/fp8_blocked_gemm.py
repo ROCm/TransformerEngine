@@ -39,9 +39,7 @@ NUM_WAVES = 8
 WAVE_32 = 32
 NUM_THREADS = NUM_WAVES * WAVE_32
 DEFAULT_NUM_STAGES = 4
-# Default (cluster=None): 2 x 2 WG clusters multicast the A/B loads when K <= MCAST_MAX_K, else no
-# cluster. Measured on gfx1250 over the benchmark_gemm shapes (fwd/dgrad/wgrad, M 1024-8192): 2 x 2
-# is a geomean x1.020 (worst x0.974) for K <= 8192, but x0.988 with 18 of 32 GEMMs slower above.
+# cluster=None: DEFAULT_CLUSTER for K <= MCAST_MAX_K, else (1, 1); always (1, 1) on gfx1250-strict
 DEFAULT_CLUSTER = (2, 2)
 MCAST_MAX_K = 8192
 DEFAULT_CLUSTER_SYNC = 0  # K tiles between in-loop cluster barriers; 0 = none
@@ -50,7 +48,7 @@ A_FRAG_ROWS, B_FRAG_ROWS = 32, 64  # tile rows between a wave's consecutive A / 
 ROW_GROUP = 2  # A fragment rows per scheduling group: a K tile is A_REPS // ROW_GROUP groups
 SCHED_TAIL_MMAS = 4  # WMMAs of each group left after its interleaved LDS reads
 DSRD_GROUP_MMAS = 4  # WMMAs between LDS-read groups
-# A/B LDS rows: 32 words (128 FP8) padded to 36 by the TDM, so ds_load_b128 reads avoid bank conflicts
+# A/B LDS rows padded from 32 to 36 words to avoid bank conflicts
 ROW_WORDS = BLOCK_K // 4
 LDS_ROW_WORDS = ROW_WORDS + 4
 # one LDS page holds one K tile: [A tile | B tile | A scales | B scales], all in words
@@ -109,9 +107,7 @@ def gemm_kernel(
     BIAS: fx.Constexpr[int],
     STRICT: fx.Constexpr[int],
 ):
-    # CLUSTER_M x CLUSTER_N WG clusters multicast the A/B tile and scale loads; 1 x 1 is the plain
-    # kernel. CLUSTER_SYNC > 0 adds a cluster barrier every CLUSTER_SYNC K tiles to keep the
-    # cluster's WGs in step so their loads merge (not needed for correctness); 0 never syncs.
+    # CLUSTER_SYNC > 0: cluster barrier every CLUSTER_SYNC K tiles
     USE_CLUSTER = CLUSTER_M * CLUSTER_N > 1
 
     def as_words(t, rows, words_per_row):
@@ -145,7 +141,7 @@ def gemm_kernel(
 
     k_words = K // 4
     K_iters = K // BLOCK_K
-    # global offsets in 64 bits: rows * k_words and rows * N exceed 2^31 for large shapes
+    # 64-bit global offsets: they exceed 2^31 for large shapes
     k_words64, N64 = fx.Int64(k_words), fx.Int64(N)
     A_words = as_words(A, M, k_words)
     B_words = as_words(B, N, k_words)
@@ -156,11 +152,8 @@ def gemm_kernel(
     lds_ptr = lds.ptr
     lds_C_ptr = fx.recast_iter(out_fx, smem.base_ptr)
 
-    # Per-lane LDS word offsets within a page. A operand fragment i (rows wm*16 + 32i + lane_mod16)
-    # and B fragment j (rows wn*16 + 64j + lane_mod16): this lane holds the 16 B chunks
-    # khalf, khalf + 2, khalf + 4, khalf + 6 of the row. That is the scaled-WMMA 8-bit layout; the
-    # plain WMMA's layout differs only by a K permutation applied identically to A and B, which
-    # leaves the dot product unchanged.
+    # per-lane LDS word offsets: A fragment i is rows wm*16 + 32i + lane_mod16, B fragment j rows
+    # wn*16 + 64j + lane_mod16; this lane holds 16 B chunks khalf + 2c of the row
     a_lane = PAGE_A_OFF + (wm * 16 + lane_mod16) * LDS_ROW_WORDS + 4 * khalf
     b_lane = PAGE_B_OFF + (wn * 16 + lane_mod16) * LDS_ROW_WORDS + 4 * khalf
     if const_expr(SCALED):
@@ -282,8 +275,7 @@ def gemm_kernel(
         return fx.make_view(fx.add_offset(lds_ptr, off), layout)
 
     def load_frags(base, first, n, frag_rows):
-        # fragments first .. first+n-1 (frag_rows tile rows apart) into one tensor, fragment f at
-        # words 16f; chunk c of a fragment is its words 4c .. 4c+3
+        # fragments first .. first+n-1 into one tensor, fragment f at words 16f
         frag = fx.make_rmem_tensor(fx.make_layout((16 * n,), (1,)), fx.Int32)
         for c in range_constexpr(4):
             fx.copy(
@@ -337,11 +329,8 @@ def gemm_kernel(
         # 2D: fragment j covers tile columns 64j + wn*16 .. +15, all in 128-column block j // 2
         return j // 2 if B_2D else j
 
-    # The K tile is computed in A_REPS // ROW_GROUP groups of ROW_GROUP A fragment rows x B_REPS.
-    # Carried from tile t - 1 into tile t: all of B(t), A fragments 0 .. ROW_GROUP - 1 and the
-    # scales (power-of-two: raw FP32 sa / sb, E8M0-converted on use; split: sa of the carried A
-    # rows, and sb). The groups read ahead: group 0 reads A rows 2-5, group 1 A rows 6-7 of tile
-    # t; group 2 reads B and the scales of t + 1, group 3 A rows 0-1 of t + 1.
+    # A K tile runs in A_REPS // ROW_GROUP row groups, each reading ahead the next group's operands;
+    # B, the first A rows and the scales of tile t are carried in from tile t - 1
     N_GROUPS = A_REPS // ROW_GROUP
 
     def load_carry(pw):
@@ -370,8 +359,7 @@ def gemm_kernel(
         return cur
 
     def group_scheduler(n_dsrd):
-        # Spread this group's LDS reads (issued ahead of its WMMAs in program order) over its
-        # first WMMAs in groups, keeping a WMMA tail to cover their latency.
+        # interleave this group's LDS reads with its first WMMAs
         n_mma = ROW_GROUP * B_REPS
         n_groups = max(1, (n_mma - SCHED_TAIL_MMAS) // DSRD_GROUP_MMAS)
         issued = 0
@@ -421,18 +409,12 @@ def gemm_kernel(
             prev = (i, part, sa_rows[ii], sb)
         return prev
 
-    # Power-of-two scales: tile t + 1's carry is read ahead during tile t and tile t + 1 is synced
-    # mid-tile (next_tile_sync, after group 1), refilling tile t's own page: NUM_STAGES - 1 tiles of
-    # TDM lead. Split accumulator: its partials and per-row scales leave no registers for a carry
-    # (it spills), so each tile reads its own carry after a sync at the top of the tile (tile_head),
-    # which refills tile t - 1's page: NUM_STAGES - 2 tiles of lead.
+    # power-of-two scales sync tile t + 1 mid-tile (next_tile_sync); the split accumulator has no
+    # registers for a carry and syncs each tile at its head (tile_head)
     PREFETCH = SCALED
 
     def next_tile_sync(t, pending, issue):
-        # As in mxfp8_gemm.py: wait for tile t + 1 right before its first reads, leaving the later
-        # tiles' TDM ops in flight. After group 1 nothing reads tile t's page any more, so once
-        # those reads retire and every wave is past the barrier, it is refilled with tile
-        # t + NUM_STAGES.
+        # wait for tile t + 1, then refill tile t's page (no longer read) with tile t + NUM_STAGES
         fx.rocdl.sched_barrier(0)
         fx.rocdl.s_wait_tensorcnt(pending)
         fx.rocdl.s_wait_dscnt(0)
@@ -442,8 +424,7 @@ def gemm_kernel(
             issue_tile(t + NUM_STAGES)
 
     def tile_head(t, pending, issue):
-        # wait for tile t and for every wave to be done with tile t - 1 (its reads were all
-        # consumed by WMMAs, so no LDS drain), then refill that page with tile t + NUM_STAGES - 1
+        # wait for tile t, then refill tile t - 1's page with tile t + NUM_STAGES - 1
         fx.rocdl.sched_barrier(0)
         fx.rocdl.s_wait_tensorcnt(pending)
         fx.barrier()
@@ -485,8 +466,7 @@ def gemm_kernel(
             rows_scaled(A67, 6, B_all, sa, sb)
             group_scheduler(8 if prefetch else 0)
         else:
-            # one group read ahead only: the partials and per-row scales leave no room for more.
-            # No read/WMMA pinning here: it slows this VALU-heavy (fold) path down.
+            # one group of read-ahead only: no registers for more
             sb_v = cur[2].load()
             sa01 = cur[3:5]
             A23 = load_frags(a_base, 2, 2, A_FRAG_ROWS)
@@ -515,8 +495,7 @@ def gemm_kernel(
             frag_acc[idx // B_REPS][idx % B_REPS].store(vals[n_c + idx])
         return from_carry(vals[:n_c]) if n_c else []
 
-    # prologue: tiles 0 .. TAIL - 1 (TAIL = min(K_iters, NUM_STAGES), or NUM_STAGES - 1 without
-    # PREFETCH); with PREFETCH, then read tile 0's carry
+    # prologue: issue the first TAIL tiles
     if const_expr(USE_CLUSTER):
         # start the cluster's WGs together so their first loads merge
         cluster.cluster_barrier()
@@ -560,8 +539,7 @@ def gemm_kernel(
             results = yield loop_state(cur)
         from_state(results)
 
-    # C (and bias) staged through LDS in one pass if it fits the ring, else two; with ACC each wave
-    # TDM-loads its old D rows there first and lanes overwrite them in place.
+    # C (and bias) staged through LDS; with ACC the old D rows are TDM-loaded there first
     EPI = ACC or SCALE or BIAS
     out_bytes = (4, 2, 2)[OUT_KIND]
     c_tile_bytes = BLOCK_M * BLOCK_N * out_bytes
@@ -759,26 +737,18 @@ def use_pow2_scales():
     return os.getenv(FP32_SCALES_ENV, "0") != "1"
 
 
-# Per-key cache of flyc.compile'd launchers. Calling the @flyc.jit launch_gemm directly re-traces
-# the whole kernel on every call before its artifact cache is consulted (~100 ms here on flydsl
-# 0.5.x). flyc.compile returns a CompiledFunction whose __call__ skips tracing (ctypes
-# pointer/scalar update + invoke, ~5 us). Constexpr arguments are baked in at compile time and
-# ignored on later calls, so the key must hold every Constexpr of launch_gemm; tensors, M/N/K, the
-# scale strides and the stream are runtime arguments and stay out of it.
-# NOTE: the fast path bypasses flydsl's globals-drift check; this module never mutates its
-# captured globals between launches.
+# flyc.compile'd launchers, keyed by every Constexpr of launch_gemm and the device: calling the
+# @flyc.jit launch_gemm directly re-traces the kernel on every call
 _COMPILED_LAUNCH_CACHE = {}
 
 
 def _compiled_launch(key, args):
     """Return (and cache) a flyc.compile'd launch_gemm for ``key``, compiled from ``args``."""
-    # A compiled launcher is built for the current device; key on it so a launch on another
-    # device compiles its own instead of reusing this one.
+    # launchers are per device
     key = (key, torch.cuda.current_device())
     cf = _COMPILED_LAUNCH_CACHE.get(key)
     if cf is None:
-        # compile_only: with live device arguments flyc.compile would otherwise also launch,
-        # running the GEMM twice on the first call.
+        # compile_only: flyc.compile would otherwise also launch the GEMM
         cf = flyc.compile(launch_gemm, *args, compile_only=True)
         _COMPILED_LAUNCH_CACHE[key] = cf
     return cf
@@ -849,9 +819,9 @@ def fp8_blocked_matmul(
     pow2_scales=None reads NVTE_FP8_BLOCK_SCALING_FP32_SCALES. D float32, bfloat16 or float16;
     bias float32 [N]. accumulate adds beta * D (beta == 0 does not read D, as in hipBLASLt).
     cluster = (cluster_m, cluster_n) multicasts the A/B loads across WG clusters; None picks
-    DEFAULT_CLUSTER for K <= MCAST_MAX_K, else (1, 1). A dimension whose tile count the cluster does
-    not divide falls back to 1. cluster_sync: K tiles between in-loop cluster barriers (0 = none;
-    power-of-two scales only, the FP32-scale kernel spills with it).
+    DEFAULT_CLUSTER for K <= MCAST_MAX_K, else (1, 1); always (1, 1) on gfx1250-strict. A dimension
+    whose tile count the cluster does not divide falls back to 1. cluster_sync: K tiles between
+    in-loop cluster barriers (0 = none; power-of-two scales only).
     """
     if a.ndim != 2 or b.ndim != 2 or D.ndim != 2:
         raise ValueError(
@@ -881,7 +851,8 @@ def fp8_blocked_matmul(
     if num_stages not in (2, 3, 4):
         raise ValueError(f"num_stages must be 2, 3 or 4, got {num_stages}")
     if cluster is None:
-        cluster = DEFAULT_CLUSTER if k <= MCAST_MAX_K else (1, 1)
+        # multicast clusters hang on gfx1250-strict (A0)
+        cluster = DEFAULT_CLUSTER if k <= MCAST_MAX_K and not strict_target() else (1, 1)
     cluster_m, cluster_n = (int(c) for c in cluster)
     if cluster_m < 1 or cluster_n < 1 or cluster_m * cluster_n > MAX_CLUSTER_WGS:
         raise ValueError(

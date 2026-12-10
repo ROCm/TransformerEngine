@@ -285,15 +285,12 @@ def test_gemm(microbench, case, monkeypatch):
         if any(dim % kmul for dim in contraction):
             pytest.skip(f"MXFP8 GEMM needs the contraction dim divisible by {kmul}")
     if case["Precision"].startswith("fp8_block"):
-        # TE has no blockwise FP8 backend selector: it runs FlyDSL on gfx1250 and HipKittens
-        # elsewhere, so record each arch only under the backend that runs.
+        # no blockwise FP8 backend selector: FlyDSL on gfx1250, HipKittens elsewhere
         block_backend = "flydsl" if _device_cc() == (12, 5) else "hipkittens"
         if case["Backend"] != block_backend:
             pytest.skip(f"Blockwise FP8 GEMM always runs {block_backend} on this GPU")
         if block_backend == "flydsl":
-            # FlyDSL blockwise FP8 tiles 256x256x128 and can't fall back: each GEMM needs its
-            # output dims divisible by 256 and its contraction dim by 128. bwd adds dgrad
-            # (M x K over N) and wgrad (N x K over M).
+            # FlyDSL blockwise FP8 needs 256-aligned output dims and K % 128 for every GEMM
             out_dims = ((case["M"], case["N"]) if case["Direction"] == "fwd"
                         else (case["M"], case["N"], case["K"]))
             if any(dim % 256 for dim in out_dims) or case["K"] % 128:

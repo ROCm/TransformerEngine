@@ -1183,8 +1183,7 @@ def _run_fp8_blockwise(
         raise FlyDSLUnsupportedError(
             "FlyDSL FP8 block scaling GEMM is only implemented for gfx1250"
         )
-    # Kernel operand ownership is always swapped relative to TE: kernel a is TE B (activation or
-    # gradient, 1x128 blocks), kernel b is TE A (1x128 or 128x128 blocks).
+    # Kernel operand ownership is always swapped relative to TE
     if B._is_2D_scaled:
         raise FlyDSLUnsupportedError(
             "FlyDSL FP8 block scaling supports 1Dx1D and 1Dx2D only; TE B must be 1D-scaled"

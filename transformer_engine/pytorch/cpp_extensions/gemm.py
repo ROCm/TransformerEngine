@@ -1159,9 +1159,8 @@ def general_gemm(
     # Use bfloat16 as default bias_dtype
     bias_dtype = TE_DType[torch.bfloat16 if bias is None else bias.dtype]
 
-    # MXFP4 and FP8 block-scaled GEMMs on gfx1250 run on FlyDSL (no fallback). Elsewhere MXFP4
-    # routes to AITER a4w4 ASM kernels, unless the hipBLASLt backend is opted in via
-    # NVTE_ROCM_USE_HIPBLASLT_MXFP4, and FP8 block scaling to the native backend below.
+    # MXFP4 and FP8 block scaling: FlyDSL on gfx1250 (no fallback), else MXFP4 routes to AITER
+    # a4w4 unless NVTE_ROCM_USE_HIPBLASLT_MXFP4 is set
     is_mxfp4 = isinstance(A, MXFP4TensorStorage) or isinstance(B, MXFP4TensorStorage)
     is_fp8_blockwise = isinstance(A, Float8BlockwiseQTensorStorage) or isinstance(
         B, Float8BlockwiseQTensorStorage

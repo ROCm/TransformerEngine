@@ -441,8 +441,7 @@ def create_fp8_blockwise_tensors(
     """
     A_ref, B_ref = create_regular_tensors(M, K, N, layout, dtype=torch.float32)
     if magnitudes:
-        # Distinct power-of-two magnitudes per row and per column, so neighbouring blocks get
-        # different scales and a misindexed scale shows up as a large error.
+        # distinct power-of-two scales per block, so a misindexed scale shows up
         for t in (A_ref, B_ref):
             t.mul_(torch.exp2(torch.randint(-4, 5, (t.shape[0], 1), device=t.device).float()))
             t.mul_(torch.exp2(torch.randint(-4, 5, (1, t.shape[1]), device=t.device).float()))
@@ -1299,15 +1298,8 @@ def _set_fp8_blockwise_scales(monkeypatch, scales):
 
 
 def _assert_fp8_blockwise_close(output, A_deq, B_deq, layout, out_dtype):
-    """Compare against an FP64 reference with a per-element dot-product error bound.
-
-    The gfx1250 FP8 WMMAs (scaled and plain) do not accumulate the 128 products of a K step in
-    full FP32 precision: measured error is up to ~7e-4 * sum_k |a_k * b_k| when the products span
-    a wide exponent range. The tolerance therefore scales with sum_k |a_k * b_k| rather than with
-    |expected|, which would be far too tight where products cancel. A misindexed block scale is
-    off by a power of two, i.e. O(sum_k |a_k * b_k|), and still fails. hipBLASLt shows the same
-    error bit for bit.
-    """
+    """Compare against an FP64 reference with a tolerance scaled by sum_k |a_k * b_k|: the gfx1250
+    FP8 WMMAs do not accumulate a K step in full FP32 precision."""
     expected = compute_pytorch_reference(A_deq.double(), B_deq.double(), layout)
     bound = compute_pytorch_reference(A_deq.double().abs(), B_deq.double().abs(), layout)
     # rtol covers rounding to the output dtype
