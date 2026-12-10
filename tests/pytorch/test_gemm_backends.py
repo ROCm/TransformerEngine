@@ -1288,13 +1288,30 @@ def _set_fp8_blockwise_scales(monkeypatch, scales):
     return scales == "e8m0"
 
 
-def _assert_fp8_blockwise_close(output, expected, out_dtype):
-    """Tolerances relative to the output magnitude: matrix hardware does not accumulate FP8 dot
-    products exactly (the native gfx950 blockwise GEMM is ~1e-5 off an FP64 reference), while a
-    misindexed block scale is off by O(max|expected|)."""
-    rtol = {torch.float32: 1e-3, torch.bfloat16: 1e-2, torch.float16: 2e-3}[out_dtype]
-    atol = (2e-4 if out_dtype == torch.float32 else rtol) * expected.abs().max().item()
-    assert_gemm_close(output, expected, atol=atol, rtol=rtol)
+def _assert_fp8_blockwise_close(output, A_deq, B_deq, layout, out_dtype):
+    """Compare against an FP64 reference with a per-element dot-product error bound.
+
+    The gfx1250 FP8 WMMAs (scaled and plain) do not accumulate the 128 products of a K step in
+    full FP32 precision: measured error is up to ~5e-4 * sum_k |a_k * b_k| when the products span
+    a wide exponent range. The tolerance therefore scales with sum_k |a_k * b_k| rather than with
+    |expected|, which would be far too tight where products cancel. A misindexed block scale is
+    off by a power of two, i.e. O(sum_k |a_k * b_k|), and still fails.
+    """
+    expected = compute_pytorch_reference(A_deq.double(), B_deq.double(), layout)
+    bound = compute_pytorch_reference(A_deq.double().abs(), B_deq.double().abs(), layout)
+    # rtol covers rounding to the output dtype
+    rtol = {torch.float32: 0.0, torch.bfloat16: 1e-2, torch.float16: 2e-3}[out_dtype]
+    tol = 1e-3 * bound + rtol * expected.abs()
+    err = (output.double() - expected).abs()
+    bad = err > tol
+    if bad.any():
+        i = (err / tol.clamp_min(torch.finfo(torch.float64).tiny)).argmax()
+        r, c = divmod(i.item(), err.shape[-1])
+        raise AssertionError(
+            f"{bad.sum().item()} / {bad.numel()} elements out of tolerance; worst at ({r}, {c}): "
+            f"output={output[r, c].item():.6g} expected={expected[r, c].item():.6g} "
+            f"sum|ab|={bound[r, c].item():.6g} tol={tol[r, c].item():.6g}"
+        )
 
 
 @requires_flydsl_fp8_blockwise_backend
@@ -1311,10 +1328,9 @@ def test_flydsl_vs_pytorch_fp8_blockwise(M, K, N, layout, a_2d, scales, monkeypa
         M, K, N, layout, tex.DType.kFloat8E4M3, tex.DType.kFloat8E4M3, a_2d, pow2
     )
     output = flydsl_call_gemm(A_q, B_q, layout, out_dtype=torch.float32, use_flydsl=True)
-    expected = compute_pytorch_reference(A_deq, B_deq, layout)
 
     assert output.dtype == torch.float32
-    _assert_fp8_blockwise_close(output, expected, torch.float32)
+    _assert_fp8_blockwise_close(output, A_deq, B_deq, layout, torch.float32)
 
 
 @requires_flydsl_fp8_blockwise_backend
@@ -1330,8 +1346,7 @@ def test_flydsl_vs_pytorch_fp8_blockwise_formats(layout, fp8_format, scales, mon
         512, 512, 512, layout, *fp8_format, a_2d=True, pow2_scales=pow2
     )
     output = flydsl_call_gemm(A_q, B_q, layout, out_dtype=torch.float32, use_flydsl=True)
-    expected = compute_pytorch_reference(A_deq, B_deq, layout)
-    _assert_fp8_blockwise_close(output, expected, torch.float32)
+    _assert_fp8_blockwise_close(output, A_deq, B_deq, layout, torch.float32)
 
 
 @requires_flydsl_fp8_blockwise_backend
@@ -1351,10 +1366,9 @@ def test_flydsl_vs_pytorch_fp8_blockwise_out_dtype(layout, out_dtype, scales, mo
         512, 512, 768, layout, e4m3, e4m3, True, pow2, magnitudes=False
     )
     output = flydsl_call_gemm(A_q, B_q, layout, out_dtype=out_dtype, use_flydsl=True)
-    expected = compute_pytorch_reference(A_deq, B_deq, layout)
 
     assert output.dtype == out_dtype
-    _assert_fp8_blockwise_close(output, expected, out_dtype)
+    _assert_fp8_blockwise_close(output, A_deq, B_deq, layout, out_dtype)
 
 
 @requires_flydsl_fp8_blockwise_backend
@@ -1368,8 +1382,7 @@ def test_flydsl_fp8_blockwise_fp32_quantizer_scales_without_env(monkeypatch):
         512, 512, 512, "TN", tex.DType.kFloat8E4M3, tex.DType.kFloat8E4M3, True, False
     )
     output = flydsl_call_gemm(A_q, B_q, "TN", out_dtype=torch.float32, use_flydsl=True)
-    expected = compute_pytorch_reference(A_deq, B_deq, "TN")
-    _assert_fp8_blockwise_close(output, expected, torch.float32)
+    _assert_fp8_blockwise_close(output, A_deq, B_deq, "TN", torch.float32)
 
 
 @requires_flydsl_fp8_blockwise_backend

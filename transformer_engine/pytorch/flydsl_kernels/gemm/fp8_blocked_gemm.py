@@ -467,6 +467,31 @@ def use_pow2_scales():
     return os.getenv(FP32_SCALES_ENV, "0") != "1"
 
 
+# Per-key cache of flyc.compile'd launchers. Calling the @flyc.jit launch_gemm directly re-traces
+# the whole kernel on every call before its artifact cache is consulted (~100 ms here on flydsl
+# 0.5.x). flyc.compile returns a CompiledFunction whose __call__ skips tracing (ctypes
+# pointer/scalar update + invoke, ~5 us). Constexpr arguments are baked in at compile time and
+# ignored on later calls, so the key must hold every Constexpr of launch_gemm; tensors, M/N/K, the
+# scale strides and the stream are runtime arguments and stay out of it.
+# NOTE: the fast path bypasses flydsl's globals-drift check; this module never mutates its
+# captured globals between launches.
+_COMPILED_LAUNCH_CACHE = {}
+
+
+def _compiled_launch(key, args):
+    """Return (and cache) a flyc.compile'd launch_gemm for ``key``, compiled from ``args``."""
+    # A compiled launcher is built for the current device; key on it so a launch on another
+    # device compiles its own instead of reusing this one.
+    key = (key, torch.cuda.current_device())
+    cf = _COMPILED_LAUNCH_CACHE.get(key)
+    if cf is None:
+        # compile_only: with live device arguments flyc.compile would otherwise also launch,
+        # running the GEMM twice on the first call.
+        cf = flyc.compile(launch_gemm, *args, compile_only=True)
+        _COMPILED_LAUNCH_CACHE[key] = cf
+    return cf
+
+
 def _scale_ld(scale, rows, cols, name):
     """Row stride (in FP32 words) of a row-major FP32 scale tensor covering [rows, cols]."""
     if scale.dtype != torch.float32 or scale.ndim != 2:
@@ -565,7 +590,17 @@ def fp8_blocked_matmul(
 
     if stream is None:
         stream = torch.cuda.current_stream(a.device)
-    launch_gemm(
+    # launch_gemm's Constexpr arguments, in signature order
+    constexprs = (
+        int(bool(pow2_scales)),
+        int(bool(b_2d)),
+        FP8_FMTS[a_dtype],
+        FP8_FMTS[b_dtype],
+        OUT_KINDS[D.dtype],
+        num_stages,
+        min(k_tiles, num_stages - 1),
+    )
+    args = (
         a.view(torch.uint8),
         b.view(torch.uint8),
         a_scale,
@@ -576,15 +611,10 @@ def fp8_blocked_matmul(
         k,
         as_ld,
         bs_ld,
-        int(bool(pow2_scales)),
-        int(bool(b_2d)),
-        FP8_FMTS[a_dtype],
-        FP8_FMTS[b_dtype],
-        OUT_KINDS[D.dtype],
-        num_stages,
-        min(k_tiles, num_stages - 1),
-        stream=stream,
+        *constexprs,
+        stream,
     )
+    _compiled_launch(constexprs, args)(*args)
     return D
 
 
