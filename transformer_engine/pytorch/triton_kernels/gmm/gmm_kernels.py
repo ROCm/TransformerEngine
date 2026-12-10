@@ -256,7 +256,9 @@ def gmm_kernel(
         tl.device_assert(num_tiles >= 0, "num_tiles < 0")
 
         # Loop through tiles of current MM problem.
-        while last_mm_tile <= tile < last_mm_tile + num_tiles:
+        # Triton <= 3.8 rejects chained comparisons, so keep the explicit `and`.
+        # pylint: disable-next=chained-comparison
+        while tile >= last_mm_tile and tile < last_mm_tile + num_tiles:
             # Figure out tile coordinates in current MM problem.
             tile_in_mm = tile - last_mm_tile
             tl.device_assert(tile_in_mm >= 0, "tile_in_mm < 0")
@@ -425,7 +427,9 @@ def tgmm_persistent_kernel(
         tl.device_assert(m >= 0, "m < 0")
 
         # Loop through tiles of current MM problem.
-        while last_mm_tile <= tile < last_mm_tile + num_tiles:
+        # Triton <= 3.8 rejects chained comparisons, so keep the explicit `and`.
+        # pylint: disable-next=chained-comparison
+        while tile >= last_mm_tile and tile < last_mm_tile + num_tiles:
             # Figure out tile coordinates in current MM problem.
             tile_in_mm = tile - last_mm_tile
             tl.device_assert(tile_in_mm >= 0, "tile_in_mm < 0")
