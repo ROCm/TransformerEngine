@@ -495,7 +495,7 @@ __global__ void blockwise_ref_kernel(const uint8_t* __restrict__ a,
 
 // dgelu, written out rather than taken from common/util/math.h: a reference that calls the
 // implementation's own function cannot catch a bug in it.
-__device__ inline float ref_dgelu(float x) {
+__device__ __host__ inline float ref_dgelu(float x) {
   const float t = tanhf(0.79788456f * x * (1.f + 0.044715f * x * x));
   return 0.5f * x * ((1.f - t * t) * (0.79788456f + 0.1070322243f * x * x)) + 0.5f * (1.f + t);
 }
@@ -875,11 +875,8 @@ void performTest(const TestParams& params) {
     RefD,
     params.use_gelu ? &RefPreGeluOut : nullptr);
 
-  // On gfx1250, hipBLASLt MXFP8 kernels expect pre-swizzled scales. HipKittens takes both formats:
-  // NVTE_TEST_MXFP8_SWIZZLE=1 runs the HipKittens cases with swizzled scales too.
-  const char *swz_env = std::getenv("NVTE_TEST_MXFP8_SWIZZLE");
-  const bool swizzle_hk = swz_env != nullptr && swz_env[0] == '1';
-  if (use_mxfp8 && (params.force_hipblaslt || swizzle_hk) && prop.major == 12 && prop.minor == 5) {
+  // On gfx1250, hipBLASLt MXFP8 kernels expect pre-swizzled scales; HipKittens takes compact ones.
+  if (use_mxfp8 && params.force_hipblaslt && prop.major == 12 && prop.minor == 5) {
     swizzle_mxfp8_scales(A, !a_colwise);
     swizzle_mxfp8_scales(B, !b_colwise);
   }
@@ -2065,9 +2062,7 @@ TEST(BlockwiseRulesGEMMTestSuite, GroupedRejectsUnalignedData) {
   performGroupedRejectsTest(/*k1=*/256, /*b1_offset=*/16, kBlockwiseAlignError);
 }
 
-#endif  // __HIP_PLATFORM_AMD__
 
-#ifdef __HIP_PLATFORM_AMD__
 // gfx1250 HipKittens 16-bit epilogue suite (NVTE_ROCM_USE_HIPBLASLT=0): the epilogues the main suites never run
 // (grad BGRADB / DGELU, beta != 0, alpha != 1) plus bias / GELU, on edge (M, N not multiples of 256, K not a multiple
 // of 128), 8-wave and 4-wave tile shapes. fp32 product on the GPU, epilogue and bias-gradient reference on the CPU.
@@ -2088,15 +2083,6 @@ __global__ void hk_ref_product(const T *__restrict__ a, const T *__restrict__ b,
     acc += av * bv;
   }
   p[j * m + i] = acc;
-}
-
-static float hk_ref_gelu(float x) {
-  return 0.5f * x * (1.f + tanhf(0.79788456f * x * (1.f + 0.044715f * x * x)));
-}
-
-static float hk_ref_dgelu(float x) {
-  const float t = tanhf(0.79788456f * x * (1.f + 0.044715f * x * x));
-  return 0.5f * x * ((1.f - t * t) * (0.79788456f + 0.1070322243f * x * x)) + 0.5f * (1.f + t);
 }
 
 template <typename T, typename D_Type>
@@ -2176,9 +2162,9 @@ void performHkEpilogueTest(size_t m, size_t k, size_t n, HkEpi epi) {
       if (bias_in) x += static_cast<float>(bias.rowwise_cpu_dptr<D_Type>()[i]);
       if (gelu) {
         ref_aux[idx] = static_cast<T>(x);
-        x = hk_ref_gelu(x);
+        x = ref_gelu(x);
       }
-      if (dgelu) x *= hk_ref_dgelu(static_cast<float>(aux.rowwise_cpu_dptr<T>()[idx]));
+      if (dgelu) x *= ref_dgelu(static_cast<float>(aux.rowwise_cpu_dptr<T>()[idx]));
       ref_d[idx] = static_cast<D_Type>(x);
     }
   }

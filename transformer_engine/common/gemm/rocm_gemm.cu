@@ -2454,8 +2454,10 @@ bool try_kittens_gemm(const Tensor *inputA, cublasOperation_t transa, const Tens
   if (!supported || (!hipblaslt_unsupported && use_hipblaslt(gfx1250))) {
     return false;
   }
-  // gfx1250 MXFP8: both operands MXFP8 (their scales compact or GEMM-swizzled, per operand)
-  if (gfx1250 && is_mxfp8 && !(a_mxfp8 && b_mxfp8)) {
+  // MXFP8: compact scales only (TE's gfx1250 quantizers never emit GEMM-swizzled ones; hipBLASLt takes those), and on
+  // gfx1250 both operands MXFP8
+  if (is_mxfp8 && (inputA->with_gemm_swizzled_scales || inputB->with_gemm_swizzled_scales ||
+                   (gfx1250 && !(a_mxfp8 && b_mxfp8)))) {
     return false;
   }
 
@@ -2469,28 +2471,13 @@ bool try_kittens_gemm(const Tensor *inputA, cublasOperation_t transa, const Tens
                              static_cast<int>(outputPreGelu->data.dtype), grad, alpha, beta, cu_count,
                              workspace, workspaceSize, stream);
   }
-  // Swizzled scales: per operand, with the row pitch of the scale tensor the GEMM reads (row-wise: scale_inv.shape[0],
-  // column-wise: columnwise_scale_inv.shape[1]); TE pads it to 4 on gfx1250, not to 128.
-  auto mx_pitch = [](const Tensor *t, const void *scale) -> int {
-    if (scale == t->scale_inv.dptr && t->scale_inv.shape.size() == 2) {
-      return static_cast<int>(t->scale_inv.shape[0]);
-    }
-    if (scale == t->columnwise_scale_inv.dptr && t->columnwise_scale_inv.shape.size() == 2) {
-      return static_cast<int>(t->columnwise_scale_inv.shape[1]);
-    }
-    return 0;
-  };
-  const bool a_swizzled = inputA->with_gemm_swizzled_scales;
-  const bool b_swizzled = inputB->with_gemm_swizzled_scales;
   return kittens_mxfp8_gemm(p.A, p.B, outputD->data.dptr, p.A_scale_inv, p.B_scale_inv, m, n, k,
                             transa == CUBLAS_OP_T, transb == CUBLAS_OP_T,
                             static_cast<int>(p.Atype), static_cast<int>(p.Btype),
                             inputBias->data.dptr, static_cast<int>(inputBias->data.dtype),
                             outputPreGelu->data.dptr, static_cast<int>(outputD->data.dtype),
                             static_cast<int>(outputPreGelu->data.dtype), grad, alpha, beta, cu_count,
-                            workspace, workspaceSize, stream, a_swizzled, b_swizzled,
-                            a_swizzled ? mx_pitch(inputA, p.A_scale_inv) : 0,
-                            b_swizzled ? mx_pitch(inputB, p.B_scale_inv) : 0);
+                            workspace, workspaceSize, stream);
 }
 #endif
 

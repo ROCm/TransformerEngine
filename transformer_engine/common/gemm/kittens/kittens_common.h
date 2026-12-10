@@ -119,12 +119,6 @@ struct MXFP8GemmArgs {
     void *workspace;
     size_t workspace_size;
     hipStream_t stream;
-    // Per operand: scales gfx1250 GEMM-swizzled (group-major [K/128][pitch][4]) or compact (row-major [rows][K/32]),
-    // and the swizzled row pitch (TE's scale_inv.shape[0] / columnwise_scale_inv.shape[1]; 0 = rows rounded up to 128).
-    bool a_swizzled;
-    bool b_swizzled;
-    int scale_a_pitch;
-    int scale_b_pitch;
 };
 
 struct MXFP8GroupedGemmArgs {
@@ -189,7 +183,7 @@ inline bool kittens_mxfp8_gemm(
     void *aux_gelu, int out_dtype, int aux_dtype,
     bool grad, float alpha, float beta, int cu_count,
     void *workspace, size_t workspace_size,
-    hipStream_t stream, bool a_swizzled, bool b_swizzled, int scale_a_pitch, int scale_b_pitch) {
+    hipStream_t stream) {
     MXFP8GemmBackend *backend = MXFP8GemmBackend::get();
     if (backend == nullptr) {
         return false;
@@ -198,8 +192,7 @@ inline bool kittens_mxfp8_gemm(
     MXFP8GemmArgs args{
         A, B, C, scale_A, scale_B, M, N, K, transa, transb,
         a_dtype, b_dtype, bias, bias_dtype, aux_gelu, out_dtype, aux_dtype,
-        grad, alpha, beta, cu_count, workspace, workspace_size, stream,
-        a_swizzled, b_swizzled, scale_a_pitch, scale_b_pitch};
+        grad, alpha, beta, cu_count, workspace, workspace_size, stream};
     return backend->gemm(args);
 }
 
