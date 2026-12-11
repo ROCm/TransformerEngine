@@ -2777,7 +2777,7 @@ void NVFP4Quantizer::quantize_impl(const TensorWrapper& input, TensorWrapper& ou
           nvte_hadamard_transform_amax(input.data(), amax_and_transform.data(), 0,
                                        this->rht_matrix_random_sign_mask_t, stream);
         });
-      } else
+      } else  // NOLINT(readability/braces)
 #endif
       if (compute_amax && !this->disable_second_level_scale) {
         NVTE_SCOPED_GIL_RELEASE({

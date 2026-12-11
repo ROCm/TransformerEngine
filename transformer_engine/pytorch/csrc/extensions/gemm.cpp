@@ -370,7 +370,7 @@ std::vector<py::object> gemm(py::handle A, bool transa, py::handle B, bool trans
                                                 accumulate, use_split_accumulator,
                                                 extra_output_tensor, main_stream);
           });
-        } else
+        } else  // NOLINT(readability/braces)
 #endif
         {
           NVTE_SCOPED_GIL_RELEASE({
@@ -438,7 +438,7 @@ std::vector<py::object> gemm(py::handle A, bool transa, py::handle B, bool trans
                                                     main_stream);
               }
             });
-          } else
+          } else  // NOLINT(readability/braces)
 #endif
           {
           NVTE_SCOPED_GIL_RELEASE({

@@ -284,7 +284,7 @@ __global__ void __launch_bounds__(kThreadsPerBlock) block_scaled_1d_cast_transpo
 
   // Step 1: Load input to shared memory
 #if defined(__gfx942__)
-  if constexpr (!use_chunked_lds<IType>())
+  if constexpr (!use_chunked_lds<IType>())  // NOLINT(readability/braces)
 #endif
   {
     constexpr int r_stride = kThreadsPerBlock / kNumThreadsLoad;  // stride in rows of shared memory
@@ -411,7 +411,7 @@ __global__ void __launch_bounds__(kThreadsPerBlock) block_scaled_1d_cast_transpo
         r_g += r_stride;
       }
     }
-  } else
+  } else  // NOLINT(readability/braces)
 #endif
   if (return_rowwise) {
     constexpr int r_stride =
@@ -583,7 +583,7 @@ __global__ void __launch_bounds__(kThreadsPerBlock) block_scaled_1d_cast_transpo
         }
       }
     }
-  } else
+  } else  // NOLINT(readability/braces)
 #endif
   if (return_columnwise_gemm_ready) {
     constexpr int c_stride =
@@ -767,7 +767,7 @@ __global__ void __launch_bounds__(kThreadsPerBlock) block_scaled_1d_cast_transpo
         }
       }
     }
-  } else
+  } else  // NOLINT(readability/braces)
 #endif
   if (return_columnwise_compact) {
     // thread tile should be 4x16, 16 means 8 smem reads
@@ -868,7 +868,7 @@ __global__ void __launch_bounds__(kThreadsPerBlock) block_scaled_1d_cast_transpo
       // this section shouldn't matter since we only have one iteration
     }
   }
-}
+}  // NOLINT(readability/fn_size)
 
 }  // namespace
 }  // namespace transformer_engine

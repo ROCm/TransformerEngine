@@ -95,7 +95,7 @@ void layernorm_fwd(const Tensor& x,      // BxSxhidden_size
     // TODO: add check for GPU ARCH
     norm_backend = NVTE_Norm_Backend::Cudnn;
     gamma_in_weight_dtype = use_zero_centered_gamma_in_weight_dtype();
-  } else
+  } else  // NOLINT(readability/braces)
 #endif //__HIP_PLATFORM_AMD__
   {
     norm_backend = NVTE_Norm_Backend::Te;
@@ -200,7 +200,7 @@ void layernorm_bwd(const Tensor& dz, const Tensor& x, const Tensor& mu, const Te
     // TODO: add check for GPU ARCH
     norm_backend = NVTE_Norm_Backend::Cudnn;
     gamma_in_weight_dtype = use_zero_centered_gamma_in_weight_dtype();
-  } else
+  } else  // NOLINT(readability/braces)
 #endif
   {
     norm_backend = NVTE_Norm_Backend::Te;
