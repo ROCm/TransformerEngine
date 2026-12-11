@@ -14,7 +14,6 @@ import warnings
 import weakref
 
 import functools
-import os
 import torch
 from torch.utils.cpp_extension import IS_HIP_EXTENSION
 
@@ -89,7 +88,7 @@ from ...debug.pytorch.debug_quantization import DebugQuantizer
 from ...debug.pytorch.debug_state import TEDebugState
 
 if IS_HIP_EXTENSION:
-    from transformer_engine.pytorch.triton_kernels.grouped_gemm import general_grouped_gemm_triton
+    from transformer_engine.pytorch.triton_kernels.grouped_gemm import general_grouped_gemm_triton  # pylint: disable=ungrouped-imports
 
 __all__ = ["GroupedLinear", "is_module_grouped_tensor_path_supported"]
 
@@ -442,7 +441,7 @@ def _grouped_linear_forward_impl(
     if fp8 and hasattr(args.fp8_recipe, "fp8_gemm_fprop"):
         fprop_use_split_accumulator = args.fp8_recipe.fp8_gemm_fprop.use_split_accumulator
     if use_grouped_gemm_triton:
-        general_grouped_gemm_func = general_grouped_gemm_triton
+        general_grouped_gemm_func = general_grouped_gemm_triton  # pylint: disable=possibly-used-before-assignment
         kwargs = {"m_splits_tensor": args.rocm_m_splits_tensor}
     else:
         general_grouped_gemm_func = general_grouped_gemm
@@ -1768,7 +1767,7 @@ class _GroupedLinear(torch.autograd.Function):
             return None
         for i, g in enumerate(tensors):
             if (
-                g is None
+                g is None  # pylint: disable=too-many-boolean-expressions
                 or g.dtype != g0.dtype
                 or g.device != g0.device
                 or tuple(g.shape) != (n, k)
@@ -1916,7 +1915,7 @@ class _GroupedLinear(torch.autograd.Function):
         if in_features % 128 != 0:
             return False
         if (
-            use_bias
+            use_bias  # pylint: disable=too-many-boolean-expressions
             or backward_override
             or cpu_offloading
             or save_original_input

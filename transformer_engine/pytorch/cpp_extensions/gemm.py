@@ -17,9 +17,7 @@ from torch.utils.cpp_extension import IS_HIP_EXTENSION
 import transformer_engine_torch as tex
 from ..constants import MXFP8_BLOCK_SCALING_SIZE, NVFP4_BLOCK_SCALING_SIZE, TE_DType, DType
 from ..utils import ceil_div, get_cached_ones_tensor, get_sm_count, _empty_tensor, get_gemm_backend
-if IS_HIP_EXTENSION:
-    from ..utils import get_device_compute_capability
-    from ..utils import cast_if_needed
+from ..utils import get_device_compute_capability, cast_if_needed
 
 from ..quantized_tensor import QuantizedTensorStorage, Quantizer
 from ..tensor.float8_blockwise_tensor import Float8BlockQuantizer
@@ -185,7 +183,7 @@ def _fp4_gemm_core(A_fp4, A_scales, B_fp4, B_scales, out_dtype=torch.bfloat16,
     (starts with ``_ZN``) or empty (heuristic). Otherwise routes to the CK
     blockscale backend, matching AITER's own ``gemm_a4w4`` dispatcher.
     """
-    import aiter
+    import aiter  # pylint: disable=redefined-builtin
     from aiter.ops.shuffle import shuffle_weight
     from aiter.ops.gemm_op_a4w4 import gemm_a4w4_blockscale
 
@@ -1108,7 +1106,6 @@ def general_gemm(
         isinstance(A, NVFP4TensorStorage) or isinstance(B, NVFP4TensorStorage)
     ):
         assert ub is None, "User buffers (comm overlap) are not supported with NVFP4"
-        import math
         bf16_size = torch.bfloat16.itemsize
         fp4_extra = 0
         if isinstance(A, NVFP4TensorStorage):

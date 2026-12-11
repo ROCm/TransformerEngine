@@ -745,22 +745,23 @@ def assert_dim_for_fp8_exec(*tensors: List[torch.Tensor]) -> None:
 if IS_HIP_EXTENSION:
     @functools.lru_cache(maxsize=None)
     def is_mi200():
-      """check whether this machine is mi200/210/250"""
-      import re
-      return (re.search('AMD Instinct MI2.0', torch.cuda.get_device_name(torch.cuda.current_device())) is not None)
+        """check whether this machine is mi200/210/250"""
+        import re
+        return (re.search('AMD Instinct MI2.0', torch.cuda.get_device_name(torch.cuda.current_device())) is not None)
 
     @functools.lru_cache(maxsize=None)
     def is_mi308():
-      """check whether this machine is mi308"""
-      import re
-      return (re.search('AMD Instinct MI308', torch.cuda.get_device_name(torch.cuda.current_device())) is not None)
+        """check whether this machine is mi308"""
+        import re
+        return (re.search('AMD Instinct MI308', torch.cuda.get_device_name(torch.cuda.current_device())) is not None)
 
 @functools.lru_cache(maxsize=None)
 def is_fp8_fnuz():
+    """Return whether the current device uses the FNUZ FP8 formats (gfx942)."""
     return IS_HIP_EXTENSION and get_device_compute_capability() == (9, 4)
 
-get_torch_float8_e4m3_type = lambda: torch.float8_e4m3fnuz if is_fp8_fnuz() else torch.float8_e4m3fn
-get_torch_float8_e5m2_type = lambda: torch.float8_e5m2fnuz if is_fp8_fnuz() else torch.float8_e5m2
+get_torch_float8_e4m3_type = lambda: torch.float8_e4m3fnuz if is_fp8_fnuz() else torch.float8_e4m3fn  # pylint: disable=unnecessary-lambda-assignment
+get_torch_float8_e5m2_type = lambda: torch.float8_e5m2fnuz if is_fp8_fnuz() else torch.float8_e5m2  # pylint: disable=unnecessary-lambda-assignment
 
 def check_gemm_dims(inp: torch.Tensor, weight: torch.Tensor, fp8: bool) -> None:
     """Emit the TN GEMM (``y = x @ w^T``) dim constraints as ``torch._check``
@@ -785,12 +786,12 @@ def check_gemm_dims(inp: torch.Tensor, weight: torch.Tensor, fp8: bool) -> None:
 
 
 def is_bf16_compatible() -> bool:
-    if IS_HIP_EXTENSION:
-        # only MI200 and newer machines support bf16
-        return get_device_compute_capability() in ((9, 4), (9, 5), (12, 5)) or is_mi200()
     """Replaces torch.cuda.is_bf16_compatible() with an explicit
     check on device compute capability to enforce sm_80 or higher.
     """
+    if IS_HIP_EXTENSION:
+        # only MI200 and newer machines support bf16
+        return get_device_compute_capability() in ((9, 4), (9, 5), (12, 5)) or is_mi200()
     return torch.cuda.get_device_capability()[0] >= 8
 
 
@@ -822,7 +823,7 @@ def is_non_tn_fp8_gemm_supported() -> bool:
     """Checks whether the device supports
     non-TN layouts for FP8 GEMMs.
     """
-    # TODO: release until rocm support non-TN fp8 gemms
+    # TODO: release until rocm support non-TN fp8 gemms  # pylint: disable=fixme
     if IS_HIP_EXTENSION:
         return False
     device_capability = torch.cuda.get_device_capability()

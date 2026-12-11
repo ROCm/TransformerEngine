@@ -14,9 +14,9 @@ import logging
 
 import torch
 import torch.nn.functional as F
+from torch.utils.cpp_extension import IS_HIP_EXTENSION
 from torch.fx.experimental.symbolic_shapes import guard_scalar
 from torch.nn.parameter import Parameter
-from torch.utils.cpp_extension import IS_HIP_EXTENSION
 
 from transformer_engine.common.recipe import (
     Format,

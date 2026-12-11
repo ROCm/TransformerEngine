@@ -76,8 +76,6 @@ from ..jit import no_torch_dynamo
 from ..graph import is_graph_capturing
 from ..tensor.float8_tensor import Float8Tensor, Float8CurrentScalingQuantizer
 from ..tensor.mxfp8_tensor import MXFP8Quantizer
-if IS_HIP_EXTENSION:
-    from ..tensor.mxfp4_tensor import MXFP4Quantizer
 from ..tensor.nvfp4_tensor import NVFP4Quantizer
 from ..tensor.float8_blockwise_tensor import Float8BlockQuantizer
 from ..tensor.hybrid_tensor import HybridQuantizer
@@ -110,6 +108,7 @@ from ..export import is_in_onnx_export_mode, assert_warmed_up
 from ...debug.pytorch.debug_state import TEDebugState
 
 if IS_HIP_EXTENSION:
+    from ..tensor.mxfp4_tensor import MXFP4Quantizer
     from ..triton_kernels.norms_common import te_layernorm_bwd_triton, te_rmsnorm_bwd_triton
 
 __all__ = ["LayerNormMLP"]
@@ -2067,7 +2066,7 @@ def _layernorm_mlp_backward_impl(
         dbeta = None
         if args.normalization == "LayerNorm":
             use_layernorm_triton = bool( int(os.environ.get('NVTE_USE_LAYERNORM_TRITON', '0')) ) and IS_HIP_EXTENSION
-            layernorm_bwd_func = te_layernorm_bwd_triton if use_layernorm_triton else tex.layernorm_bwd
+            layernorm_bwd_func = te_layernorm_bwd_triton if use_layernorm_triton else tex.layernorm_bwd  # pylint: disable=possibly-used-before-assignment
             dgrad, dgamma, dbeta = layernorm_bwd_func(
                 dgrad,
                 inputmat,
@@ -2079,7 +2078,7 @@ def _layernorm_mlp_backward_impl(
             )
         elif args.normalization == "RMSNorm":
             use_rmsnorm_triton = bool( int(os.environ.get('NVTE_USE_RMSNORM_TRITON', '0')) ) and IS_HIP_EXTENSION
-            rmsnorm_bwd_func = te_rmsnorm_bwd_triton if use_rmsnorm_triton else tex.rmsnorm_bwd
+            rmsnorm_bwd_func = te_rmsnorm_bwd_triton if use_rmsnorm_triton else tex.rmsnorm_bwd  # pylint: disable=possibly-used-before-assignment
             dgrad, dgamma = rmsnorm_bwd_func(
                 dgrad,
                 inputmat,
@@ -3065,7 +3064,7 @@ class LayerNormMLP(TransformerEngineBaseModule):
                     (MXFP8Quantizer, Float8BlockQuantizer, NVFP4Quantizer, HybridQuantizer),
                 ),
             )
-            if IS_HIP_EXTENSION and isinstance(fc2_input_quantizer, MXFP4Quantizer):
+            if IS_HIP_EXTENSION and isinstance(fc2_input_quantizer, MXFP4Quantizer):  # pylint: disable=possibly-used-before-assignment
                 fc2_input_quantizer.set_usage(rowwise=True, columnwise=True)
             fc2_input_quantizer.internal = True
             fc2_input_quantizer.optimize_for_gemm = True

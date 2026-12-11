@@ -1457,7 +1457,7 @@ def _layernorm_linear_backward_impl(
         nvtx_range_push(f"{nvtx_label}.norm")
         if args.normalization == "LayerNorm":
             use_layernorm_triton = bool( int(os.environ.get('NVTE_USE_LAYERNORM_TRITON', '0')) ) and IS_HIP_EXTENSION
-            layernorm_bwd_func = te_layernorm_bwd_triton if use_layernorm_triton else tex.layernorm_bwd
+            layernorm_bwd_func = te_layernorm_bwd_triton if use_layernorm_triton else tex.layernorm_bwd  # pylint: disable=possibly-used-before-assignment
             dgrad, dgamma, dbeta = layernorm_bwd_func(
                 dgrad,
                 inputmat,
@@ -1469,7 +1469,7 @@ def _layernorm_linear_backward_impl(
             )
         elif args.normalization == "RMSNorm":
             use_rmsnorm_triton = bool( int(os.environ.get('NVTE_USE_RMSNORM_TRITON', '0')) ) and IS_HIP_EXTENSION
-            rmsnorm_bwd_func = te_rmsnorm_bwd_triton if use_rmsnorm_triton else tex.rmsnorm_bwd
+            rmsnorm_bwd_func = te_rmsnorm_bwd_triton if use_rmsnorm_triton else tex.rmsnorm_bwd  # pylint: disable=possibly-used-before-assignment
             dgrad, dgamma = rmsnorm_bwd_func(
                 dgrad,
                 inputmat,
@@ -1777,7 +1777,7 @@ class LayerNormLinear(TransformerEngineBaseModule):
 
         self.wgrad_store = WeightGradStore(delay_wgrad_compute, ub_bulk_wgrad)
 
-        self.keep_fp8_weight_transpose_cache = keep_fp8_weight_transpose_cache if IS_HIP_EXTENSION else True   
+        self.keep_fp8_weight_transpose_cache = keep_fp8_weight_transpose_cache if IS_HIP_EXTENSION else True
         self.use_fsdp2 = use_fsdp2 if IS_HIP_EXTENSION else False
 
         if tp_group is None:

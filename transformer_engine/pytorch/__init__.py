@@ -11,6 +11,7 @@
 import functools
 
 import torch
+from torch.utils.cpp_extension import IS_HIP_EXTENSION as _IS_HIP_EXTENSION  # pylint: disable=ungrouped-imports
 
 from transformer_engine.common import load_framework_extension
 from transformer_engine.pytorch.torch_version import torch_version
@@ -78,9 +79,8 @@ from transformer_engine.pytorch import ops
 from transformer_engine.pytorch import optimizers
 from transformer_engine.pytorch.export import onnx_export
 from transformer_engine.pytorch.cross_entropy import parallel_cross_entropy
-from torch.utils.cpp_extension import IS_HIP_EXTENSION as _IS_HIP_EXTENSION
 if not _IS_HIP_EXTENSION:
-    from transformer_engine.pytorch.optimizers.newton_schulz import (
+    from transformer_engine.pytorch.optimizers.newton_schulz import (  # pylint: disable=ungrouped-imports
         CusolverMpCtx,
         newton_schulz,
         newton_schulz_tp,

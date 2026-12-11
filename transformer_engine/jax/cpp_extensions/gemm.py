@@ -21,6 +21,7 @@ from jax import dtypes
 from jax.sharding import NamedSharding, PartitionSpec
 from jax.experimental.custom_partitioning import SdyShardingRule
 
+# pylint: disable=wrong-import-position,wrong-import-order
 from ..util import is_hip_extension
 
 from transformer_engine_jax import (
@@ -36,6 +37,10 @@ if not is_hip_extension():
         get_cgemm_num_max_streams,
         get_grouped_gemm_setup_workspace_size,
     )
+else:
+    nvte_built_with_cublasmp = initialize_cgemm_communicator = None
+    is_collective_gemm_with_cublasmp = get_cgemm_num_max_streams = None
+    get_grouped_gemm_setup_workspace_size = None
 
 from .base import BasePrimitive, register_primitive
 from .quantization import grouped_quantize

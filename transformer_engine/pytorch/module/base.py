@@ -60,15 +60,11 @@ from ..tensor.float8_blockwise_tensor import Float8BlockQuantizer
 from ..tensor.hybrid_tensor import HybridQuantizer
 from ..tensor.identity_tensor import IdentityQuantizer
 from ..tensor.utils import is_custom
-if IS_HIP_EXTENSION:
-    from ..tensor.fsdp2_allgather_tensor import FSDPAGTensor
-    from ..triton_kernels.cast import te_quantize_triton
 from ..tensor.storage.float8_tensor_storage import Float8TensorStorage
 from ..tensor.storage.mxfp8_tensor_storage import MXFP8TensorStorage
 from ..tensor.storage.nvfp4_tensor_storage import NVFP4TensorStorage
 from ..tensor.storage.hybrid_tensor_storage import HybridQuantizedTensorStorage
 from ..utils import (
-    get_device_compute_capability,
     is_non_tn_fp8_gemm_supported,
     torch_get_autocast_gpu_dtype,
     get_device_compute_capability,
@@ -81,6 +77,10 @@ from ...common.recipe import DelayedScaling, Recipe
 from ...debug.pytorch.debug_state import TEDebugState
 from ...debug.pytorch.debug_quantization import DebugQuantizer, DebugQuantizedTensor
 from ...debug.pytorch.utils import next_iter_when_debug_should_be_run, any_feature_enabled
+
+if IS_HIP_EXTENSION:
+    from ..tensor.fsdp2_allgather_tensor import FSDPAGTensor
+    from ..triton_kernels.cast import te_quantize_triton
 
 __all__ = [
     "initialize_ub",
@@ -772,7 +772,7 @@ def fused_ag_gemm_eligible(
     """Whether the fused AG+GEMM backend covers this call."""
     if not _ub_is_fused(name):
         return True  # not our backend
-    # TODO: Drop these as the kernel gains fp8, bias and gelu support.
+    # TODO: Drop these as the kernel gains fp8, bias and gelu support.  # pylint: disable=fixme
     if gelu or bias is not None:
         return False
     # The kernel implements MXFP8 1D block scaling only; other FP8 recipes fall back.
@@ -800,7 +800,7 @@ def fused_rs_gemm_eligible(
         return True  # not our backend
     if is_dgrad:
         return False
-    # TODO: Drop these as the kernel gains fp8, bias and gelu support.
+    # TODO: Drop these as the kernel gains fp8, bias and gelu support.  # pylint: disable=fixme
     if gelu or bias is not None:
         return False
     if fp8 and not mxfp8:
@@ -855,7 +855,7 @@ def fused_bulk_rs_eligible(
     """Whether this call may use the bulk reduce-scatter overlap."""
     if not IS_HIP_EXTENSION:
         return True
-    # TODO: Add bias support
+    # TODO: Add bias support  # pylint: disable=fixme
     eligible = (
         _ub_is_fused(name) and (not fp8 or mxfp8) and dtype == torch.bfloat16 and bias is None
     )
@@ -2196,10 +2196,10 @@ class TransformerEngineBaseModule(torch.nn.Module, ABC):
                 param = quantizer(param)
             if IS_HIP_EXTENSION and self.use_fsdp2 and not self.primary_weights_in_fp8 and fp8_meta_index is not None:
                 self.keep_fp8_weight_transpose_cache = False
-                param = FSDPAGTensor(
-                    param, 
-                    module=self, 
-                    fp8_meta_index=fp8_meta_index, 
+                param = FSDPAGTensor(  # pylint: disable=possibly-used-before-assignment
+                    param,
+                    module=self,
+                    fp8_meta_index=fp8_meta_index,
                     keep_fp8_weight_transpose_cache=self.keep_fp8_weight_transpose_cache
                 )
 

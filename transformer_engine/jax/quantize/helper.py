@@ -24,7 +24,17 @@ import jax
 import jax.numpy as jnp
 from flax.core.frozen_dict import FrozenDict
 
+# pylint: disable=wrong-import-position,wrong-import-order
+from ..util import is_hip_extension, get_jnp_float8_e4m3_type, get_jnp_float8_e5m2_type
+
 from transformer_engine_jax import DType
+if not is_hip_extension():
+    from transformer_engine_jax import (
+        get_cublasLt_version,
+        get_cuda_version,
+    )
+else:
+    get_cublasLt_version = get_cuda_version = None
 from transformer_engine.common.recipe import (
     Recipe,
     DelayedScaling,
@@ -45,14 +55,6 @@ from transformer_engine.jax.version_utils import jax_version_meet_requirement
 from .metadata import QuantizeMeta
 from .scaling_modes import ScalingMode
 from .device_utils import get_device_compute_capability
-
-from ..util import is_hip_extension, get_jnp_float8_e4m3_type, get_jnp_float8_e5m2_type
-
-if not is_hip_extension():
-    from transformer_engine_jax import (  # pylint: disable=ungrouped-imports
-        get_cublasLt_version,
-        get_cuda_version,
-    )
 
 __all__ = [
     "get_global_quantize_recipe",

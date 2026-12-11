@@ -12,6 +12,7 @@ import warnings
 import weakref
 
 import torch
+from torch.utils.cpp_extension import IS_HIP_EXTENSION
 
 import transformer_engine_torch as tex
 
@@ -91,7 +92,6 @@ from ..quantized_tensor import (
     QuantizedTensorStorage,
     Quantizer,
     prepare_for_saving,
-    restore_from_saved,
     restore_from_func_ctx,
 )
 from ..dynamo import (
@@ -112,7 +112,6 @@ from ..cpu_offload import (
     mark_activation_offload,
 )
 from ...debug.pytorch.debug_state import TEDebugState
-from torch.utils.cpp_extension import IS_HIP_EXTENSION
 
 __all__ = ["Linear"]
 
@@ -1005,7 +1004,7 @@ def _linear_forward_fake(
 
         # Mirror the impl's save-time columnwise usage for the dgrad GEMM.
         if (
-            args.backward_override is None
+            args.backward_override is None  # pylint: disable=too-many-boolean-expressions
             and args.input_requires_grad
             and args.keep_fp8_weight_transpose_cache
             and not args.use_fsdp2

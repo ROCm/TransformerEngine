@@ -17,6 +17,7 @@ from collections import deque
 from typing import Callable, List, Optional, Dict, Any, Tuple, Union
 
 import torch
+from torch.utils.cpp_extension import IS_HIP_EXTENSION
 import transformer_engine_torch as tex
 from transformer_engine.common.recipe import (
     Recipe,
@@ -34,7 +35,6 @@ from .constants import dist_group_type, DType
 from .utils import get_device_compute_capability, get_gemm_backend
 from .jit import jit_fuser
 
-from torch.utils.cpp_extension import IS_HIP_EXTENSION
 from .utils import get_torch_float8_e4m3_type, get_torch_float8_e5m2_type
 
 __all__ = [
@@ -160,8 +160,7 @@ def _compute_fp8_support() -> Tuple[bool, str]:
         gpu_arch = get_device_compute_capability()
         if gpu_arch in ((9, 4), (9, 5), (12, 5)):
             return True, ""
-        else:
-            return False, "Device arch gfx94x or newer is required for FP8 execution."
+        return False, "Device arch gfx94x or newer is required for FP8 execution."
     if get_device_compute_capability() >= (9, 0):  # hopper and above
         return True, ""
     if get_device_compute_capability() < (8, 9):  # pre-ada
@@ -179,7 +178,7 @@ def _compute_mxfp8_support() -> Tuple[bool, str]:
         if os.getenv("NVTE_ROCM_ENABLE_MXFP8", "0") == "0":
             return False, "MXFP8 support is not enabled."
         gpu_arch = get_device_compute_capability()
-        if gpu_arch in ((9, 5),): #TODO: enable for gfx1250 when GEMM is available
+        if gpu_arch in ((9, 5),): #TODO: enable for gfx1250 when GEMM is available  # pylint: disable=fixme
             return True, ""
         return False, "Device arch gfx95x or newer is required for MXFP8 execution."
     if get_device_compute_capability() >= (12, 0):
@@ -205,7 +204,7 @@ def _compute_fp8_block_scaling_support() -> Tuple[bool, str]:
     """Return if fp8 block scaling support is available"""
     if IS_HIP_EXTENSION:
         gpu_arch = get_device_compute_capability()
-        if gpu_arch in ((9, 4), (9, 5)):  # TODO: enable for gfx1250 when GEMM is available
+        if gpu_arch in ((9, 4), (9, 5)):  # TODO: enable for gfx1250 when GEMM is available  # pylint: disable=fixme
             return True, ""
         return False, "Device arch gfx94x or gfx95x is required for FP8 block scaling execution."
     if get_device_compute_capability() >= (9, 0) and float(torch.version.cuda) >= 12.9:
@@ -224,7 +223,7 @@ def _compute_mxfp4_support() -> Tuple[bool, str]:
             return True, ""
         if gpu_arch == (12, 5):
             try:
-                from .flydsl_kernels.gemm import te_generic_gemm_flydsl  # noqa: F401
+                from .flydsl_kernels.gemm import te_generic_gemm_flydsl  # noqa: F401  # pylint: disable=unused-import
             except ImportError as e:
                 return False, f"MXFP4 on gfx1250 requires the FlyDSL GEMM backend: {e}"
             return True, ""

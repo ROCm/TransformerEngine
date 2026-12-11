@@ -13,10 +13,9 @@ import os
 from typing import Optional
 
 import torch
-from torch.utils.cpp_extension import IS_HIP_EXTENSION
 
 from transformer_engine_torch import layernorm_bwd, layernorm_fwd
-
+from torch.utils.cpp_extension import IS_HIP_EXTENSION
 from ...constants import TE_DType
 from ...cpu_offload import is_cpu_offload_enabled, mark_activation_offload
 from ...export import is_in_onnx_export_mode
@@ -212,7 +211,7 @@ class LayerNorm(BasicOperation):
         # Compute layer norm
         sm_margin = self._sm_margins["forward" if ctx.requires_grad else "inference"]
         use_layernorm_triton = bool( int(os.environ.get('NVTE_USE_LAYERNORM_TRITON', '0')) ) and IS_HIP_EXTENSION
-        layernorm_fwd_func = te_layernorm_fwd_triton if use_layernorm_triton else layernorm_fwd
+        layernorm_fwd_func = te_layernorm_fwd_triton if use_layernorm_triton else layernorm_fwd  # pylint: disable=possibly-used-before-assignment
         y, means, rstdevs = layernorm_fwd_func(
             x,
             w,
@@ -256,7 +255,7 @@ class LayerNorm(BasicOperation):
 
         # Compute layer norm backward pass
         use_layernorm_triton = bool( int(os.environ.get('NVTE_USE_LAYERNORM_TRITON', '0')) ) and IS_HIP_EXTENSION
-        layernorm_bwd_func = te_layernorm_bwd_triton if use_layernorm_triton else layernorm_bwd
+        layernorm_bwd_func = te_layernorm_bwd_triton if use_layernorm_triton else layernorm_bwd  # pylint: disable=possibly-used-before-assignment
         dx, dw, db = layernorm_bwd_func(
             dy,
             x,

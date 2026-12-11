@@ -135,7 +135,8 @@ class CachedWheelsCommand(_bdist_wheel):
         """Acts a proxy before _bdist_wheel.run() and downloads a prebuilt wheel if available."""
         if rocm_build():
             print("ROCm build detected, building from source...")
-            return super().run()
+            super().run()
+            return
 
         if FORCE_BUILD:
             super().run()

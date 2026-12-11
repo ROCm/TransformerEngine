@@ -19,8 +19,8 @@ from jax._src import dispatch
 from jax import ffi
 from packaging.version import Version as PkgVersion
 
-from .misc import is_hip_extension
 import transformer_engine_jax
+from .misc import is_hip_extension
 
 # GSPMD sharding propagation (infer_sharding_from_operands) is removed in JAX > 0.9.1.
 # Only register it for older JAX versions to maintain backwards compatibility.

@@ -59,7 +59,7 @@ def _make_row_id_map_token_major(
         row_id_map.stride(0),
         row_id_map.stride(1),
     )
-    _row_id_map_block_counts_kernel[(num_blocks,)](
+    _row_id_map_block_counts_kernel[(num_blocks,)](  # pylint: disable=possibly-used-before-assignment
         routing_map,
         block_counts,
         row_id_map,
@@ -70,10 +70,10 @@ def _make_row_id_map_token_major(
         block_t,
         block_e,
     )
-    _row_id_map_block_scan_kernel[(num_experts,)](
+    _row_id_map_block_scan_kernel[(num_experts,)](  # pylint: disable=possibly-used-before-assignment
         block_counts, num_blocks, triton.next_power_of_2(num_blocks)
     )
-    _row_id_map_block_rows_kernel[(num_blocks,)](
+    _row_id_map_block_rows_kernel[(num_blocks,)](  # pylint: disable=possibly-used-before-assignment
         routing_map,
         block_counts,
         row_id_map,
@@ -326,7 +326,7 @@ def unpermute_with_mask_map(
         permuted_probs is not None
         and num_tokens > 0
         and IS_HIP_EXTENSION
-        and get_device_compute_capability() == (12, 5)
+        and get_device_compute_capability() == (12, 5)  # pylint: disable=possibly-used-before-assignment
     )
     # pylint: disable=unnecessary-lambda-assignment
     grid = lambda META: (num_tokens, triton.cdiv(hidden_size, META["BLOCK_SIZE"]))
@@ -362,7 +362,7 @@ def unpermute_with_mask_map(
     )
     if split_probs:
         block_t, block_e = _token_block(num_experts)
-        _unpermute_probs_kernel[(triton.cdiv(num_tokens, block_t),)](
+        _unpermute_probs_kernel[(triton.cdiv(num_tokens, block_t),)](  # pylint: disable=possibly-used-before-assignment
             row_id_map,
             permuted_probs,
             pad_offsets,

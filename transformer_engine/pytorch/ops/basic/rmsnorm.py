@@ -13,10 +13,9 @@ import os
 from typing import Optional
 
 import torch
-from torch.utils.cpp_extension import IS_HIP_EXTENSION
 
 from transformer_engine_torch import rmsnorm_bwd, rmsnorm_fwd
-
+from torch.utils.cpp_extension import IS_HIP_EXTENSION
 from ...constants import TE_DType
 from ...cpu_offload import is_cpu_offload_enabled, mark_activation_offload
 from ...export import is_in_onnx_export_mode
@@ -37,7 +36,7 @@ from .._common import (
 if IS_HIP_EXTENSION:
     from ...triton_kernels.norms_common import (
         te_rmsnorm_bwd_triton,
-        te_rmsnorm_fwd_triton,
+        te_rmsnorm_fwd_triton
     )
 
 
@@ -198,7 +197,7 @@ class RMSNorm(BasicOperation):
         # Compute RMSNorm
         sm_margin = self._sm_margins["forward" if ctx.requires_grad else "inference"]
         # Compute RMSNorm forward pass
-        rmsnorm_fwd_func = te_rmsnorm_fwd_triton if self.use_rmsnorm_triton else rmsnorm_fwd
+        rmsnorm_fwd_func = te_rmsnorm_fwd_triton if self.use_rmsnorm_triton else rmsnorm_fwd  # pylint: disable=possibly-used-before-assignment
         y, _, rstdevs = rmsnorm_fwd_func(
             x,
             w,
@@ -240,7 +239,7 @@ class RMSNorm(BasicOperation):
         w = maybe_dequantize(self.weight, dtype).view((inner_dim,))
 
         # Compute RMSNorm backward pass
-        rmsnorm_bwd_func = te_rmsnorm_bwd_triton if self.use_rmsnorm_triton else rmsnorm_bwd
+        rmsnorm_bwd_func = te_rmsnorm_bwd_triton if self.use_rmsnorm_triton else rmsnorm_bwd  # pylint: disable=possibly-used-before-assignment
         dx, dw = rmsnorm_bwd_func(
             dy,
             x,

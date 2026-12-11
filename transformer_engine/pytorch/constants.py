@@ -11,6 +11,7 @@ from types import SimpleNamespace
 from typing import Union
 import torch
 import torch.distributed
+from torch.utils.cpp_extension import IS_HIP_EXTENSION
 import transformer_engine_torch as tex
 
 
@@ -118,14 +119,14 @@ TE_DType = {
     torch.half: DType.kFloat16,
     torch.bfloat16: DType.kBFloat16,
 }
-from torch.utils.cpp_extension import IS_HIP_EXTENSION
 if IS_HIP_EXTENSION:
-    TE_DType.update({torch.float8_e4m3fnuz: tex.DType.kFloat8E4M3, 
+    TE_DType.update({torch.float8_e4m3fnuz: tex.DType.kFloat8E4M3,
                      torch.float8_e5m2fnuz: tex.DType.kFloat8E5M2})
 
 _FP8_KEYS = (DType.kFloat8E4M3, DType.kFloat8E5M2)
 
 class Custom_DType_Dict(dict):
+    """Dict that resolves FP8 DType keys to the FP8 torch dtype of the current device."""
     def __missing__(self, key):
         if key in _FP8_KEYS:
             # Imported lazily rather than at module level: on ROCm a top-level
