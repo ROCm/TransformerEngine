@@ -9,6 +9,7 @@ helpers used by the Python-side Triton GEMM path to reconstruct rowwise
 data from a columnwise-only ``Float8TensorStorage`` and to pick the
 correct pre-quantized copy from an ``MXFP8TensorStorage``.
 """
+# pylint: disable=missing-function-docstring
 
 import torch
 

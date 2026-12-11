@@ -68,7 +68,7 @@ def _num_xcds():
 def _chiplet_transform_chunked(
     pid,
     NUM_SMS: tl.constexpr,
-    NUM_XCDS: tl.constexpr,
+    NUM_XCDS: tl.constexpr,  # pylint: disable=redefined-outer-name
     CHUNK_SIZE: tl.constexpr,
 ):
     if pid > (NUM_SMS // (NUM_XCDS * CHUNK_SIZE)) * (NUM_XCDS * CHUNK_SIZE):
@@ -237,7 +237,7 @@ def _grouped_mxfp4_persistent_gemm_kernel(
     BLOCK_SIZE_K: tl.constexpr,  # logical K per iter
     GROUP_SIZE_M: tl.constexpr,
     NUM_SMS: tl.constexpr,
-    NUM_XCDS: tl.constexpr,
+    NUM_XCDS: tl.constexpr,  # pylint: disable=redefined-outer-name
     CHUNK_SIZE: tl.constexpr,
     CACHE_MODIFIER: tl.constexpr,
     VEC: tl.constexpr,
@@ -571,7 +571,7 @@ def _grouped_mxfp4_variable_k_gemm_kernel(
     BLOCK_SIZE_K: tl.constexpr,  # logical reduction over M_g
     GROUP_SIZE_M: tl.constexpr,
     NUM_SMS: tl.constexpr,
-    NUM_XCDS: tl.constexpr,
+    NUM_XCDS: tl.constexpr,  # pylint: disable=redefined-outer-name
     CHUNK_SIZE: tl.constexpr,
     CACHE_MODIFIER: tl.constexpr,
     VEC: tl.constexpr,

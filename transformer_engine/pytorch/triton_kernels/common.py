@@ -1,6 +1,9 @@
 # Copyright (c) 2025-2026, Advanced Micro Devices, Inc. All rights reserved.
 # License for AMD contributions = MIT. See LICENSE for more information
 
+"""Shared helpers for the Triton kernels: arch queries, AMD compiler knobs and dtype mappings."""
+# pylint: disable=missing-function-docstring
+
 import contextlib
 import os
 from functools import cache
@@ -88,8 +91,8 @@ def _amd_compiler_knobs(*, is_tn: bool, overrides: dict | None = None):
             else:
                 os.environ[env_key] = env_val
 
-get_torch_e4m3_type = lambda: torch.float8_e4m3fn if not is_cdna3() else torch.float8_e4m3fnuz
-get_torch_e5m2_type = lambda: torch.float8_e5m2 if not is_cdna3() else torch.float8_e5m2fnuz
+get_torch_e4m3_type = lambda: torch.float8_e4m3fn if not is_cdna3() else torch.float8_e4m3fnuz  # pylint: disable=unnecessary-lambda-assignment
+get_torch_e5m2_type = lambda: torch.float8_e5m2 if not is_cdna3() else torch.float8_e5m2fnuz  # pylint: disable=unnecessary-lambda-assignment
 
 # Convert te dtype to torch type.
 def te_dtype_to_torch_dtype(te_dtype):

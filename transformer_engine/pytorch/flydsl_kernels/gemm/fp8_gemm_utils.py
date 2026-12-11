@@ -5,6 +5,9 @@
 #
 # Adapted by AMD from the FlyDSL project's GEMM utility helpers.
 
+"""FP8 helpers for the FlyDSL GEMM kernels: buffer views and LDS loaders."""
+# pylint: disable=missing-function-docstring
+
 import flydsl.expr as fx
 from flydsl._mlir import ir
 from flydsl._mlir.dialects import llvm as _llvm, vector
@@ -15,7 +18,7 @@ from flydsl.expr.utils.arith import _to_raw as as_mlir_value
 
 # Dtype-independent primitives live in the shared module; re-export them so the
 # GEMM kernels can keep importing them from this per-dtype module unchanged.
-from .gemm_common_utils import (  # pylint: disable=unused-import
+from .gemm_common_utils import (  # pylint: disable=redefined-builtin,unused-import
     barrier,
     cdiv,
     ceildiv,

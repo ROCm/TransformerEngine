@@ -3,6 +3,7 @@
 # See LICENSE for license information.
 
 """FSDP2 all-gather wrapper tensor for FP8/MXFP8 parameter transport."""
+# pylint: disable=missing-function-docstring
 
 from typing import Any, Optional, Tuple, cast
 

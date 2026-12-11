@@ -10,6 +10,7 @@ Extensible ``CustomRecipe`` quantizer factories built on the existing
   * ``a8w4_quantizer_factory``          -- Kimi-K3 a8w4: MXFP8 E4M3 activation x
                                            MXFP4 E2M1 weight.
 """
+# pylint: disable=missing-function-docstring
 
 from __future__ import annotations
 

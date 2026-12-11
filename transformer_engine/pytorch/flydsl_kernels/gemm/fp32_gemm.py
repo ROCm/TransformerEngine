@@ -13,6 +13,7 @@ to the core directly; NN/NT layout normalization is handled by the wrapper.
 This module imports ``flydsl`` at import time and must therefore be imported
 lazily only after FlyDSL availability has been confirmed.
 """
+# pylint: disable=redefined-outer-name
 
 import functools
 
@@ -28,7 +29,7 @@ from flydsl.expr.typing import Vector as Vec
 # Transformer Engine-local FlyDSL utilities.
 from .exceptions import FlyDSLUnsupportedError
 from .gemm_common_utils import require_block_tiling, require_launch_size
-from .fp16_gemm_utils import (
+from .fp16_gemm_utils import (  # pylint: disable=redefined-builtin
     G2SLoader,
     S2RLoader,
     compute_global_swizzle,

@@ -17,7 +17,7 @@ from .fp8_gemm import fp8_matmul
 from .mxfp8_gemm import mxfp8_matmul
 from .mxfp4_gemm import mxfp4_matmul
 
-# TODO: Some backend-independent GEMM wrapper utilities overlap with the
+# TODO: Some backend-independent GEMM wrapper utilities overlap with the  # pylint: disable=fixme
 # Triton GEMM backend (PR#667), including operand classification, logical
 # output-shape derivation, and quantized-storage inspection. Once both
 # integrations stabilize, factor the genuinely common pieces into a shared
@@ -105,7 +105,7 @@ def _validate_common_epilogue(
     if float(alpha) != 1.0 or float(beta) != 0.0:
         raise FlyDSLUnsupportedError("FlyDSL GEMM currently supports only alpha=1 and beta=0")
 
-    # TODO: Add accumulate option
+    # TODO: Add accumulate option  # pylint: disable=fixme
     if accumulate:
         raise FlyDSLUnsupportedError("FlyDSL GEMM accumulation is not implemented")
 
@@ -589,7 +589,7 @@ def _run_fp32_gemm(
     # NN/NT layouts into the [M, K] x [N, K] kernel contract with explicit
     # transpose copies here in the wrapper. The core (like every other dtype
     # backend) consumes b as [N, K] directly and performs no internal transpose.
-    # TODO: Optimize FP32 NN/NT execution.
+    # TODO: Optimize FP32 NN/NT execution.  # pylint: disable=fixme
     if bool(transb):
         a_tn = B_flat.transpose(0, 1).contiguous()
     else:

@@ -33,7 +33,7 @@ class _FromMXFP4Func(torch.autograd.Function):
         # If no cached data, we would need to dequantize from rowwise FP4 data
         # This path should not be hit in forward-only MXFP4 training
 
-        # TODO: Implement MXFP4 dequantization from packed FP4 using AITER kernels
+        # TODO: Implement MXFP4 dequantization from packed FP4 using AITER kernels  # pylint: disable=fixme
         raise NotImplementedError(
             "MXFP4 dequantization from packed FP4 not yet implemented. "
             "This should only be called during model teardown with cached high-precision data."

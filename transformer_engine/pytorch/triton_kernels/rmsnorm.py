@@ -1,6 +1,9 @@
 # Copyright (c) 2025-2026, Advanced Micro Devices, Inc. All rights reserved.
 # License for AMD contributions = MIT. See LICENSE for more information
 
+"""Triton RMSNorm forward and backward kernels."""
+# pylint: disable=missing-function-docstring
+
 import triton
 import triton.language as tl
 from .utils import use_cuda_graph_autotune

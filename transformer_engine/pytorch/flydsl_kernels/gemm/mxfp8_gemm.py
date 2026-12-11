@@ -280,7 +280,7 @@ def _compile_kernel(
     a_transpose_read = layout == "NT"
     b_transpose_read = layout in ("NN", "NT")
 
-    BLOCK_M, BLOCK_N, BLOCK_K = _BLOCK_M, _BLOCK_N, _BLOCK_K
+    BLOCK_M, BLOCK_N, BLOCK_K = _BLOCK_M, _BLOCK_N, _BLOCK_K  # pylint: disable=redefined-outer-name
 
     fp8_input_types = {
         torch.float8_e4m3fn: (fx.Float8E4M3FN, 0),
@@ -690,7 +690,7 @@ def _compile_kernel(
             return getattr(op, "result", getattr(op, "res", op.results[0]))
 
         def _to_raw_inline_asm_operand(value):
-            # TODO: Replace arith._to_raw once FlyDSL exposes a supported public
+            # TODO: Replace arith._to_raw once FlyDSL exposes a supported public  # pylint: disable=fixme
             # API for passing wrapped values to llvm.InlineAsmOp. _to_raw is
             # deprecated, but remains heavily used internally by FlyDSL.
             return arith._to_raw(value)

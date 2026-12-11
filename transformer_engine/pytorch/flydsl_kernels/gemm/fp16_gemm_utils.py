@@ -11,6 +11,7 @@ label, so the half-precision (FP16/BF16) and FP32 cores all share them; each
 core selects its own MFMA opcode. The module keeps its historical
 ``fp16_gemm_utils`` filename.
 """
+# pylint: disable=missing-function-docstring
 
 import flydsl.expr as fx
 from flydsl._mlir import ir
@@ -21,7 +22,7 @@ from flydsl.expr.utils.arith import _to_raw as as_mlir_value
 
 # Dtype-independent primitives live in the shared module; re-export them so the
 # GEMM kernels can keep importing them from this per-dtype module unchanged.
-from .gemm_common_utils import (  # pylint: disable=unused-import
+from .gemm_common_utils import (  # pylint: disable=redefined-builtin,unused-import
     barrier,
     cdiv,
     ceildiv,
@@ -62,7 +63,7 @@ def compute_global_transpose_swizzle(
     """
     offsets = []
     n_waves = fx.block_dim.x // 64
-    for round in range_constexpr(n_rounds):
+    for round in range_constexpr(n_rounds):  # pylint: disable=redefined-builtin
         linear_row = lane_id // 8 + wave_id * 8 + round * (n_waves * 8)
         col_bytes = (lane_id % 8) * 16
 

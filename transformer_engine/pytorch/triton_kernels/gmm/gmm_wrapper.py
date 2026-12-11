@@ -8,6 +8,8 @@
 # ------------------------------------------------------------------------------
 
 # PyTorch
+"""Python entry points for the Triton grouped GEMM (GMM) kernels."""
+
 import math
 import torch
 from torch import Tensor

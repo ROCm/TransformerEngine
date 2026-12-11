@@ -8,6 +8,7 @@ Pure-Python/NumPy reference for MXFP4 quantization with 32-element blocks
 and E8M0 (power-of-two) scales.  Used by tests to validate the native
 MXFP4Quantizer kernels (Triton and C++).
 """
+# pylint: disable=missing-function-docstring
 
 import dataclasses
 from typing import Optional, Tuple

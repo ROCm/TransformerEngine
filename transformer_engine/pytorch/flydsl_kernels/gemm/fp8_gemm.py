@@ -13,6 +13,7 @@ normalization is performed by the Transformer Engine wrapper.
 This module imports ``flydsl`` at import time and must therefore be imported
 lazily only after FlyDSL availability has been confirmed.
 """
+# pylint: disable=redefined-outer-name
 
 import functools
 
@@ -29,7 +30,7 @@ from .exceptions import FlyDSLUnsupportedError
 from .gemm_common_utils import require_block_tiling, require_launch_size
 
 # Transformer Engine-local FlyDSL utilities.
-from .fp8_gemm_utils import (
+from .fp8_gemm_utils import (  # pylint: disable=redefined-builtin
     G2SLoader,
     S2RLoader,
     compute_global_swizzle,

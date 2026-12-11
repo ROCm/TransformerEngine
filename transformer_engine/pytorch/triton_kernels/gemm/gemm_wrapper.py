@@ -11,6 +11,7 @@
   Float8Tensor / MXFP8Tensor inputs and dispatches to the right kernel;
   used by ``cpp_extensions.gemm.general_gemm`` when NVTE_GEMM_BACKEND=TRITON
 """
+# pylint: disable=missing-function-docstring
 
 import torch
 import triton
@@ -143,7 +144,7 @@ def matmul(a, b, c, a_scale, b_scale, c_scale, bias, c_amax, epilogue='DEFAULT',
         c_amax.zero_()
 
     # 1D launch kernel where each block gets its own program.
-    grid = lambda META: (triton.cdiv(M, META['BLOCK_SIZE_M']) * triton.cdiv(N, META['BLOCK_SIZE_N']), )
+    grid = lambda META: (triton.cdiv(M, META['BLOCK_SIZE_M']) * triton.cdiv(N, META['BLOCK_SIZE_N']), )  # pylint: disable=unnecessary-lambda-assignment
     matmul_kernel[grid](
         a, b, c,
         a_scale, b_scale, c_scale,
@@ -211,7 +212,7 @@ def mxfp8_matmul(a, a_scale, b, b_scale, c, M, N, K, a_fp8_dtype, b_fp8_dtype,
     fp8_format_b = te_dtype_to_triton_format(b_fp8_dtype)
 
     # Launch kernel
-    grid = lambda META: (
+    grid = lambda META: (  # pylint: disable=unnecessary-lambda-assignment
         triton.cdiv(M, META['BLOCK_SIZE_M']) * triton.cdiv(N, META['BLOCK_SIZE_N']),
     )
 
@@ -486,7 +487,7 @@ def te_generic_gemm_triton(A,
     # Fixed upstream in triton-lang/triton PR #9567 (commit eaaa75cf5, 2026-02-27).
     # Not yet included in any pytorch-triton-rocm release as of PyTorch 2.11.
     # Expected in PyTorch 2.12+ once the Triton pin is bumped.
-    # TODO: Remove this guard once pytorch-triton-rocm includes the fix.
+    # TODO: Remove this guard once pytorch-triton-rocm includes the fix.  # pylint: disable=fixme
     if (a_fp8_dtype is not None and b_fp8_dtype is not None
             and a_fp8_dtype != b_fp8_dtype):
         raise ValueError(

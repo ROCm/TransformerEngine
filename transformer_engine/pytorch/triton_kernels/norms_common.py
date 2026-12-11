@@ -1,6 +1,9 @@
 # Copyright (c) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # License for AMD contributions = MIT. See LICENSE for more information
 
+"""Python entry points for the Triton LayerNorm and RMSNorm kernels."""
+# pylint: disable=missing-function-docstring,unnecessary-lambda-assignment
+
 import warnings
 import torch
 import triton
@@ -165,7 +168,7 @@ def _rows_per_pid(rows, hidden, num_sms, cap_ladder):
 
 # triton drop-in replacement for transformer_engine::pytorch::rmsnorm_fwd
 def te_rmsnorm_fwd_triton(
-    input: torch.Tensor,
+    input: torch.Tensor,  # pylint: disable=redefined-builtin
     weight: torch.Tensor,
     eps: float,
     ln_out: torch.Tensor,
@@ -191,7 +194,7 @@ def te_rmsnorm_fwd_triton(
 
 # triton drop-in replacement for transformer_engine::pytorch::layernorm_fwd
 def te_layernorm_fwd_triton(
-    input: torch.Tensor,
+    input: torch.Tensor,  # pylint: disable=redefined-builtin
     weight: torch.Tensor,
     bias: torch.Tensor,
     eps: float,
@@ -330,7 +333,7 @@ def _te_norm_fwd_triton(
     kernel_func = _norm_kernels[kernel][autotune]
     input_row_stride = input_tensor.stride(0)
     output_row_stride=out_ptr.stride(0)
-    kwargs = dict(
+    kwargs = dict(  # pylint: disable=use-dict-literal
         input_ptr=input_tensor,
         output_ptr=out_ptr,
         g_ptr=weight,
@@ -349,7 +352,7 @@ def _te_norm_fwd_triton(
     )
     if kernel == 'layer':
         kwargs["APPLY_ATOMIC"]=APPLY_ATOMIC
-        kwargs["PERSISTENT"]=False # TODO: Improve persistent algo performance
+        kwargs["PERSISTENT"]=False # TODO: Improve persistent algo performance  # pylint: disable=fixme
         kwargs["b_ptr"]=bias
         kwargs["mean_ptr"]=mu
         # LayerNorm emits the column-major fp8 copy via in-kernel strided stores.
@@ -466,7 +469,7 @@ def te_rmsnorm_bwd_triton(dz, x, rsigma, gamma, sm_margin, zero_centered_gamma, 
     # See forward: gate i64 offsets on actual overflow to stay on the fast i32 path.
     needs_i64_offsets_bwd = max(x_.stride(0), dz_.stride(0), dx.stride(0)) * M + N >= _I32_OFFSET_LIMIT
     bwd_kernel = _rmsnorm_bwd_kernels[autotune]
-    bwd_kwargs = dict(
+    bwd_kwargs = dict(  # pylint: disable=use-dict-literal
         n_rows=M, n_cols=N,
         ZERO_CENTERED_GAMMA=zero_centered_gamma,
         BLOCK_SIZE=blk_size,
@@ -504,7 +507,7 @@ def te_rmsnorm_bwd_triton(dz, x, rsigma, gamma, sm_margin, zero_centered_gamma, 
     return dx.view(x_shape), dgamma
 
 # drop in replacement for transformer_engine::pytorch::layernorm_bwd
-# TODO: Add support for `sm_margin > 0`.
+# TODO: Add support for `sm_margin > 0`.  # pylint: disable=fixme
 def te_layernorm_bwd_triton(
     dz: torch.Tensor,
     x: torch.Tensor,

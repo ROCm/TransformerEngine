@@ -2,6 +2,9 @@
 # License for AMD contributions = MIT. See LICENSE for more information
 
 
+"""Triton LayerNorm forward and backward kernels."""
+# pylint: disable=missing-function-docstring
+
 from itertools import product
 
 import triton

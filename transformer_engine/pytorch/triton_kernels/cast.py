@@ -2,6 +2,7 @@
 # License for AMD contributions = MIT. See LICENSE for more information
 
 """Python interface for cast extensions"""
+# pylint: disable=missing-function-docstring
 from typing import Optional
 
 import functools
@@ -134,7 +135,7 @@ def te_quantize_triton(
 
     return out
 
-def te_dequantize_triton(input, dtype: tex.DType):
+def te_dequantize_triton(input, dtype: tex.DType):  # pylint: disable=redefined-builtin
     if isinstance(input, MXFP8TensorStorage):
         return te_dequantize_mxfp8_triton(input, dtype)
     if isinstance(input, Float8TensorStorage):

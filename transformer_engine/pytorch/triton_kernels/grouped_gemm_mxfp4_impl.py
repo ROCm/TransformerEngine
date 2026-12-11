@@ -2,6 +2,7 @@
 # License for AMD contributions = MIT. See LICENSE for more information
 
 """TE-side quantization bridge + dispatch for grouped MXFP4 GEMM (gfx950, gfx1250)."""
+# pylint: disable=missing-function-docstring
 
 from __future__ import annotations
 

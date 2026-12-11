@@ -7,6 +7,9 @@
 # ------------------------------------------------------------------------------
 
 # Python standard library
+"""Triton grouped GEMM (GMM) kernels and their tuned configurations."""
+# pylint: disable=missing-function-docstring
+
 import functools
 import json
 import os.path
@@ -152,7 +155,7 @@ def get_config(
                 key = "default"
 
     assert (
-        key in get_config._config_dict[gmm_type]
+        key in get_config._config_dict[gmm_type]  # pylint: disable=possibly-used-before-assignment
     ), f"Configuration key '{key}' is absent for {gmm_type}."
 
     config = get_config._config_dict[gmm_type][key].copy()

@@ -1,6 +1,9 @@
 # Copyright (c) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
 # License for AMD contributions = MIT. See LICENSE for more information
 
+"""Triton cast, cast-transpose and amax kernels for FP8, MXFP8 and MXFP4."""
+# pylint: disable=missing-function-docstring,unnecessary-lambda-assignment
+
 import os
 
 import torch
@@ -742,7 +745,7 @@ def _cast_transpose_triton_mxfp4(
 
 # Reshapes input of any given shape to 2D for processing,
 # then uses the Triton kernel to perform casting and transposition efficiently.
-def te_cast_transpose_noop_triton(input, noop_flag, input_scale, cast_out, trans_out, amax_out, scale_inv_out, otype, current_scaling, eps, force_pow_2_scales):
+def te_cast_transpose_noop_triton(input, noop_flag, input_scale, cast_out, trans_out, amax_out, scale_inv_out, otype, current_scaling, eps, force_pow_2_scales):  # pylint: disable=redefined-builtin
 
     row_length = input.shape[-1] if len(input.shape) > 0 else 1
     num_rows = input.numel() // row_length
@@ -822,7 +825,7 @@ def te_cast_transpose_noop_triton(input, noop_flag, input_scale, cast_out, trans
         # Delayed scaling
         _cast_transpose_triton[grid](input_2d_view, noop_flag, triton.reinterpret(cast_out_2d_view, tl_dtype), triton.reinterpret(trans_out_2d_view, tl_dtype), input_stride_M, input_stride_N, trans_out_stride_M, trans_out_stride_N, num_rows, row_length, input_scale, amax_out, scale_inv_out, get_fp8_max(otype), use_noop)
 
-def te_cast_transpose_mxfp8_triton(input, out, noop_flag=None):  # pylint: disable=unused-argument
+def te_cast_transpose_mxfp8_triton(input, out, noop_flag=None):  # pylint: disable=redefined-builtin,unused-argument
     row_length = input.shape[-1] if len(input.shape) > 0 else 1
     num_rows = input.numel() // row_length
     input_2d_view = input.reshape(num_rows, row_length)
@@ -909,7 +912,7 @@ def mxfp8_e4m3_rowwise_downcast(x, transpose_scale=False):
     return data, scale
 
 
-def te_dequantize_mxfp8_triton(input, dtype):
+def te_dequantize_mxfp8_triton(input, dtype):  # pylint: disable=redefined-builtin
     input_metadata = input.get_metadata()
     use_rowwise_scaling = input_metadata["rowwise_data"] is not None
     x_ptr = None
@@ -949,7 +952,7 @@ def te_dequantize_mxfp8_triton(input, dtype):
 
     return out
 
-def te_cast_transpose_mxfp4_triton(input, out, noop_flag=None):  # pylint: disable=unused-argument
+def te_cast_transpose_mxfp4_triton(input, out, noop_flag=None):  # pylint: disable=redefined-builtin,unused-argument
     # Reshape input to 2D: (M, N) logical
     N = input.shape[-1] if len(input.shape) > 0 else 1
     M = input.numel() // N
@@ -1129,7 +1132,7 @@ def _reduce_bias_triton(A, out, stride_am, stride_an, M, N, BLOCK_M: tl.constexp
 def reduce_dbias_kernel(partial_dbias, dtype):
     return partial_dbias.to(torch.float32).sum(axis=0).to(dtype)
 
-def te_cast_transpose_dbias_triton(input, input_scale, amax_out, scale_inv_out, otype):
+def te_cast_transpose_dbias_triton(input, input_scale, amax_out, scale_inv_out, otype):  # pylint: disable=redefined-builtin
     M, N = input.shape
     cast_out = torch.empty(M, N, dtype=torch.uint8, device='cuda')
     trans_out = torch.empty(N, M, dtype=torch.uint8, device='cuda')

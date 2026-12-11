@@ -6,6 +6,9 @@
 # adapted from AMD Primus-Turbo (primus_turbo/triton/quantization/quant_blockwise.py
 # and primus_turbo/pytorch/kernels/quantization/quantization_impl.py).
 
+"""Triton kernels for blockwise FP8 quantization."""
+# pylint: disable=missing-function-docstring
+
 import torch
 import triton
 import triton.language as tl

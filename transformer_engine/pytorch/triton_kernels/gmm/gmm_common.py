@@ -8,6 +8,9 @@
 # ------------------------------------------------------------------------------
 
 # PyTorch
+"""Shared helpers for the Triton grouped GEMM (GMM) kernels."""
+# pylint: disable=missing-function-docstring
+
 import torch
 from torch import Tensor
 
