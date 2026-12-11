@@ -41,6 +41,12 @@ if tensor_dump_dir_env is not None:
     TENSOR_DUMP_DIR = pathlib.Path(tensor_dump_dir_env)
 recipe_available, reason_for_no_recipe = te.is_fp8_block_scaling_available(return_reason=True)
 recipe_emulated = get_device_compute_capability() >= (10, 0)
+_is_gfx1250 = IS_HIP_EXTENSION and get_device_compute_capability() == (12, 5)
+
+
+def skip_if_unsupported_module_shape(batch_size: int, hidden_size: int, out_size: int):
+    if _is_gfx1250 and (batch_size % 256 or hidden_size % 256 or out_size % 256):
+        pytest.skip("FlyDSL FP8 block scaling GEMM needs M and N divisible by 256")
 
 
 class GetRecipes:
@@ -403,6 +409,9 @@ class TestFP8BlockScalingRecipeLinear(TestFP8RecipeLinearBase):
         [
             # batch_size is the wgrad K; ROCm blockwise FP8 GEMMs require K % 128 == 0.
             (128 if IS_HIP_EXTENSION else 16, 256, 128),
+            # gfx1250 FlyDSL needs M, N % 256 == 0
+            (256, 512, 256),
+            (512, 512, 512),
         ],
     )
     @pytest.mark.parametrize("dtype", [torch.bfloat16], ids=["bf16"])
@@ -422,6 +431,7 @@ class TestFP8BlockScalingRecipeLinear(TestFP8RecipeLinearBase):
         dtype,
         use_bias=True,
     ):
+        skip_if_unsupported_module_shape(batch_size, hidden_size, out_size)
         fp8_zero_tolerance_tensor_dumps_recipe2 = None
         # check tensor dumps dir, if the dir exists, then read files to get y, dgrad, wgrad, bgrad
         # if we cannot get all four tensors, then still set the tensor dump to None
@@ -464,6 +474,9 @@ class TestFP8BlockScalingRecipeLayerNormLinear(TestFP8RecipeLayerNormLinearBase)
         [
             # batch_size is the wgrad K; ROCm blockwise FP8 GEMMs require K % 128 == 0.
             (128 if IS_HIP_EXTENSION else 16, 256, 128),
+            # gfx1250 FlyDSL needs M, N % 256 == 0
+            (256, 512, 256),
+            (512, 512, 512),
         ],
     )
     @pytest.mark.parametrize("dtype", [torch.bfloat16], ids=["bf16"])
@@ -483,6 +496,7 @@ class TestFP8BlockScalingRecipeLayerNormLinear(TestFP8RecipeLayerNormLinearBase)
         dtype,
         use_bias=True,
     ):
+        skip_if_unsupported_module_shape(batch_size, hidden_size, out_size)
         fp8_zero_tolerance_tensor_dumps_recipe2 = None
         # check tensor dumps dir, if the dir exists, then read files to get y, dgrad, wgrad, bgrad
         # if we cannot get all four tensors, then still set the tensor dump to None

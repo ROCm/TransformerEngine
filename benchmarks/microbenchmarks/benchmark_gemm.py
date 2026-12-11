@@ -56,8 +56,9 @@ RECIPES = build_recipes()
 # unified selector) or the legacy NVTE_USE_GEMM_TRITON=1 toggle (PR #667), resolved
 # per build by _triton_gemm_env. mxfp8 defaults to HipKittens, forced to hipBLASLt via
 # NVTE_ROCM_USE_HIPBLASLT_MXFP8 (rocm_gemm.cu). fp8 has a single backend. Blockwise FP8
-# (fp8_block_*) GEMMs only run on HipKittens (rocm_gemm.cu). FlyDSL
-# (gfx950-only, BF16/FP8/MXFP8) is NVTE_GEMM_BACKEND=FLYDSL (cpp_extensions/gemm.py).
+# (fp8_block_*) has no selector: it runs FlyDSL on gfx1250 (no fallback) and HipKittens
+# elsewhere (rocm_gemm.cu). FlyDSL (gfx950: BF16/FP8/MXFP8) is NVTE_GEMM_BACKEND=FLYDSL
+# (cpp_extensions/gemm.py).
 # mxfp4 has no selector: on gfx1250 every MXFP4 GEMM runs FlyDSL (PR #786, no fallback);
 # on gfx950 it runs AITER a4w4 unless NVTE_ROCM_USE_HIPBLASLT_MXFP4=1 (cpp_extensions/
 # gemm.py); that hipBLASLt path fails in the te.Linear backward, so it isn't benchmarked.
@@ -80,8 +81,8 @@ GEMM_BACKENDS = {
 _BACKENDS_BY_PRECISION = {
     "bf16": ["hipblaslt", "triton", "flydsl"],
     "fp8": ["hipblaslt", "flydsl"],
-    "fp8_block_e8m0": ["hipkittens"],
-    "fp8_block_fp32": ["hipkittens"],
+    "fp8_block_e8m0": ["hipkittens", "flydsl"],
+    "fp8_block_fp32": ["hipkittens", "flydsl"],
     "mxfp8": ["hipblaslt", "hipkittens", "flydsl"],
     "mxfp4": ["aiter", "flydsl"],
 }
@@ -284,11 +285,23 @@ def test_gemm(microbench, case, monkeypatch):
         if any(dim % kmul for dim in contraction):
             pytest.skip(f"MXFP8 GEMM needs the contraction dim divisible by {kmul}")
     if case["Precision"].startswith("fp8_block"):
-        # HipKittens' blockwise kernel needs GEMM dims divisible by 16; gfx942 needs K % 128
-        # (TE pads only the grouped GEMM), so be conservative there.
-        kmul = 128 if _device_cc() == (9, 4) else 16
-        if any(dim % kmul for dim in (case["M"], case["N"], case["K"])):
-            pytest.skip(f"Blockwise FP8 GEMM needs M/N/K divisible by {kmul}")
+        # no blockwise FP8 backend selector: FlyDSL on gfx1250, HipKittens elsewhere
+        block_backend = "flydsl" if _device_cc() == (12, 5) else "hipkittens"
+        if case["Backend"] != block_backend:
+            pytest.skip(f"Blockwise FP8 GEMM always runs {block_backend} on this GPU")
+        if block_backend == "flydsl":
+            # FlyDSL blockwise FP8 needs 256-aligned output dims and K % 128 for every GEMM
+            out_dims = ((case["M"], case["N"]) if case["Direction"] == "fwd"
+                        else (case["M"], case["N"], case["K"]))
+            if any(dim % 256 for dim in out_dims) or case["K"] % 128:
+                pytest.skip("FlyDSL blockwise FP8 GEMM needs 256-aligned output dims and K "
+                            "divisible by 128")
+        else:
+            # HipKittens' blockwise kernel needs GEMM dims divisible by 16; gfx942 needs K % 128
+            # (TE pads only the grouped GEMM), so be conservative there.
+            kmul = 128 if _device_cc() == (9, 4) else 16
+            if any(dim % kmul for dim in (case["M"], case["N"], case["K"])):
+                pytest.skip(f"Blockwise FP8 GEMM needs M/N/K divisible by {kmul}")
     if case["Backend"] == "triton" and not _triton_gemm_supported():
         pytest.skip("Triton GEMM backend not available in this TE build")
     if case["Backend"] == "triton" and _device_cc() == (12, 5):
@@ -299,6 +312,7 @@ def test_gemm(microbench, case, monkeypatch):
             and (case["N"] % 256 or case["K"] % 256)):
         pytest.skip("HipKittens MXFP8 GEMM needs 256-aligned N/K")
     if (case["Backend"] == "flydsl" and case["Precision"] != "mxfp4"
+            and not case["Precision"].startswith("fp8_block")
             and not _flydsl_gemm_supported()):
         pytest.skip("FlyDSL GEMM backend not available (needs gfx950 + flydsl package)")
     if case["Backend"] == "aiter" and importlib.util.find_spec("aiter") is None:

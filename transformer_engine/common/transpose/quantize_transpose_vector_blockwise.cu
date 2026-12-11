@@ -884,10 +884,12 @@ void quantize_transpose_vector_blockwise(const SimpleTensor& input, SimpleTensor
                                          cudaStream_t stream) {
   NVTE_API_CALL(quantize_transpose_vector_blockwise);
 
+#ifndef __HIP_PLATFORM_AMD__
   if (transformer_engine::cuda::sm_arch() >= 100) {
     NVTE_CHECK(pow2_scale, "On Blackwell and newer, the FP8 block scaling recipe is emulated ",
                "with MXFP8, which requires using power of two scaling factors.");
   }
+#endif  // __HIP_PLATFORM_AMD__
 
   const size_t row_length = input.shape.size() > 0 ? input.shape.at(input.shape.size() - 1) : 1u;
   size_t num_elements = row_length;
