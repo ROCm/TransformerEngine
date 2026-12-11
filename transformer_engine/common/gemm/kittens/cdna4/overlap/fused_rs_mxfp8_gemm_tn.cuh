@@ -79,18 +79,18 @@ void persistent_rs_mxfp8_gemm(const gl<fp8e4m3, 1, 1, -1, -1> A, const gl<fp8e4m
     const int N_TOTAL = B.rows();
     const int k_iters = K / BLOCK_K;
 
-    const size_t band_elems = (size_t)BLOCK_COL * M;
+    const size_t band_elems = static_cast<size_t>(BLOCK_COL) * M;
 
     #include "mxfp8_tn_prologue.inc"
 
-    if ((int)blockIdx.x < ncomm) {
+    if (static_cast<int>(blockIdx.x) < ncomm) {
         // The comm workgroups are the reduce-scatter: they read all eight sources and write `out` once.
         pull_reduce_all_sent<TP, true>(my_pe, ncomm, bands, local_stage, peers, out, band_elems,
                                        warn_ticks, next_stage);
     }
 
-    const int hy_ncw = (int)gridDim.x - ncomm;
-    const int hy_vid = (int)blockIdx.x - ncomm;
+    const int hy_ncw = static_cast<int>(gridDim.x) - ncomm;
+    const int hy_vid = static_cast<int>(blockIdx.x) - ncomm;
     const int hy_R   = (hy_ncw > 0) ? (num_tiles / hy_ncw) : 0;
     const int hy_S   = hy_R * hy_ncw;
     int hy_left      = (hy_vid >= 0) ? hy_R : 0;
@@ -183,11 +183,11 @@ static void launch_persistent_rs(int M, int N_TOTAL, int K, fp8e4m3 *d_a, fp8e4m
     const int bands   = (N_TOTAL / tp_size) / BLOCK_COL;
     const int k_iters = K / BLOCK_K;
 
-    gl<fp8e4m3, 1, 1, -1, -1> A_gl(d_a, nullptr, nullptr, (size_t)M,       (size_t)K);
-    gl<fp8e4m3, 1, 1, -1, -1> B_gl(d_b, nullptr, nullptr, (size_t)N_TOTAL, (size_t)K);
+    gl<fp8e4m3, 1, 1, -1, -1> A_gl(d_a, nullptr, nullptr, static_cast<size_t>(M),       static_cast<size_t>(K));
+    gl<fp8e4m3, 1, 1, -1, -1> B_gl(d_b, nullptr, nullptr, static_cast<size_t>(N_TOTAL), static_cast<size_t>(K));
 
     // The staging buffer in full is exactly the [N_TOTAL, M] output the AG TN path writes.
-    gl<bf16, 1, 1, -1, -1> C_stage(d_local_stage, nullptr, nullptr, (size_t)N_TOTAL, (size_t)M);
+    gl<bf16, 1, 1, -1, -1> C_stage(d_local_stage, nullptr, nullptr, static_cast<size_t>(N_TOTAL), static_cast<size_t>(M));
 
     gl<fp8e8m0, -1, 1, 16, 64> SA_gl(reinterpret_cast<kittens::fp8e8m0 *>(const_cast<uint32_t *>(packed_sa)),
                                      k_iters * tiles_M, nullptr, nullptr, nullptr);

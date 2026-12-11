@@ -113,8 +113,6 @@ _flash_attn_varlen_bwd = None
 
 if IS_HIP_EXTENSION and os.getenv("NVTE_FLASH_ATTN_AITER", "0") == "1":
     try:
-        import aiter
-        import triton
         from aiter.ops.triton.mha import flash_attn_func, flash_attn_varlen_func
         from aiter.ops.triton.mha import _flash_attn_forward as _flash_attn_fwd
         from aiter.ops.triton.mha import flash_attn_onekernel_backward as _flash_attn_bwd

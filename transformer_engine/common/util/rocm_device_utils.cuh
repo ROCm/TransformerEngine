@@ -54,7 +54,7 @@ uint32_t rocm_cvt_4xfloat8(float s0, float s1, float s2, float s3, float scale) 
     static_assert(std::is_same_v<OType, transformer_engine::fp8e4m3> ||
                   std::is_same_v<OType, transformer_engine::fp8e5m2>,
                   "OType must be fp8e4m3 or fp8e5m2");
-    typedef short v2i16_t __attribute__((ext_vector_type(2)));
+    typedef int16_t v2i16_t __attribute__((ext_vector_type(2)));
     v2i16_t r = {0, 0};
     if constexpr (std::is_same_v<OType, transformer_engine::fp8e4m3>) {
         r = __builtin_amdgcn_cvt_scalef32_pk_fp8_f32(r, s0, s1, scale, false);
@@ -80,14 +80,14 @@ struct alignas(sizeof(T) * N) NTVec {
             *reinterpret_cast<__attribute__((__vector_size__(16))) int *>(this) =
                 __builtin_nontemporal_load(reinterpret_cast<const __attribute__((__vector_size__(16))) int *>(ptr));
         } else if constexpr (sizeof(NTVec) == 8) {
-            *reinterpret_cast<unsigned long long *>(this) =
-                __builtin_nontemporal_load(reinterpret_cast<const unsigned long long *>(ptr));
+            *reinterpret_cast<uint64_t *>(this) =
+                __builtin_nontemporal_load(reinterpret_cast<const uint64_t *>(ptr));
         } else if constexpr (sizeof(NTVec) == 4) {
             *reinterpret_cast<unsigned int *>(this) =
                 __builtin_nontemporal_load(reinterpret_cast<const unsigned int *>(ptr));
         } else if constexpr (sizeof(NTVec) == 2) {
-            *reinterpret_cast<unsigned short *>(this) =
-                __builtin_nontemporal_load(reinterpret_cast<const unsigned short *>(ptr));
+            *reinterpret_cast<uint16_t *>(this) =
+                __builtin_nontemporal_load(reinterpret_cast<const uint16_t *>(ptr));
         } else {
             load(ptr);
         }
@@ -102,14 +102,14 @@ struct alignas(sizeof(T) * N) NTVec {
             __builtin_nontemporal_store(*reinterpret_cast<const __attribute__((__vector_size__(16))) int *>(this),
                                         reinterpret_cast<__attribute__((__vector_size__(16))) int *>(ptr));
         } else if constexpr (sizeof(NTVec) == 8) {
-            __builtin_nontemporal_store(*reinterpret_cast<const unsigned long long *>(this),
-                                        reinterpret_cast<unsigned long long *>(ptr));
+            __builtin_nontemporal_store(*reinterpret_cast<const uint64_t *>(this),
+                                        reinterpret_cast<uint64_t *>(ptr));
         } else if constexpr (sizeof(NTVec) == 4) {
             __builtin_nontemporal_store(*reinterpret_cast<const unsigned int *>(this),
                                         reinterpret_cast<unsigned int *>(ptr));
         } else if constexpr (sizeof(NTVec) == 2) {
-            __builtin_nontemporal_store(*reinterpret_cast<const unsigned short *>(this),
-                                        reinterpret_cast<unsigned short *>(ptr));
+            __builtin_nontemporal_store(*reinterpret_cast<const uint16_t *>(this),
+                                        reinterpret_cast<uint16_t *>(ptr));
         } else {
             store(ptr);
         }

@@ -7,8 +7,6 @@
 """Pure Python base classes for quantization."""
 
 from __future__ import annotations
-from torch.utils.cpp_extension import IS_HIP_EXTENSION
-import os
 from typing import NamedTuple, Optional, Tuple, Iterable, Any, Dict, Union, get_type_hints
 import abc
 import enum
@@ -17,6 +15,7 @@ import math
 
 import torch
 from torch.utils._pytree import tree_map
+from torch.utils.cpp_extension import IS_HIP_EXTENSION
 
 import transformer_engine_torch as tex
 

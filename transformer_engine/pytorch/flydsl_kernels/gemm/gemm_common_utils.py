@@ -11,6 +11,7 @@ These helpers carry no dtype specialization, so the per-dtype utils modules
 private copies. Anything that varies by element type (global-swizzle layouts,
 G2S/S2R loaders, buffer-tensor makers) stays in the per-dtype modules.
 """
+# pylint: disable=missing-function-docstring
 
 import flydsl.expr as fx
 from flydsl.expr import arith, const_expr, range_constexpr, rocdl
@@ -203,7 +204,7 @@ def pack_i32x4_i32x8(lo, hi):
 def compute_global_swizzle(lane_id, wave_id, row_stride, n_rounds, preshuffled=False):
     offsets = []
     n_waves = fx.block_dim.x // 64
-    for round in range_constexpr(n_rounds):
+    for round in range_constexpr(n_rounds):  # pylint: disable=redefined-builtin
         if const_expr(preshuffled):
             row = lane_id % 8 + wave_id * 8 + round * (n_waves * 8)
             col = (lane_id // 8) * 16

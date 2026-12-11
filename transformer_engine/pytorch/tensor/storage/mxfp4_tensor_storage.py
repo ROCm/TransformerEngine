@@ -29,11 +29,11 @@ class _FromMXFP4Func(torch.autograd.Function):
         if hasattr(tensor, '_data') and tensor._data is not None:
             # Return cached high-precision data (used during model initialization/teardown)
             return tensor._data.to(dtype) if tensor._data.dtype != dtype else tensor._data
-        
+
         # If no cached data, we would need to dequantize from rowwise FP4 data
         # This path should not be hit in forward-only MXFP4 training
 
-        # TODO: Implement MXFP4 dequantization from packed FP4 using AITER kernels
+        # TODO: Implement MXFP4 dequantization from packed FP4 using AITER kernels  # pylint: disable=fixme
         raise NotImplementedError(
             "MXFP4 dequantization from packed FP4 not yet implemented. "
             "This should only be called during model teardown with cached high-precision data."
@@ -75,7 +75,7 @@ class MXFP4TensorStorage(QuantizedTensorStorage):
     _shuffle_rowwise_data: bool
     _shuffle_columnwise_data: bool
 
-    def __new__(
+    def __new__(  # pylint: disable=keyword-arg-before-vararg
         cls,
         rowwise_data: Optional[torch.Tensor],
         rowwise_scale_inv: torch.Tensor,
@@ -198,7 +198,7 @@ class MXFP4TensorStorage(QuantizedTensorStorage):
     ):
         """
         Update the usage of the MXFP4TensorStorage.
-    
+
         """
 
         # Default usage is based on available data

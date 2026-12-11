@@ -63,7 +63,7 @@ __device__ inline void store_output(OType *c_ptr, const AccType &acc,
     #pragma unroll
     for (int i = 0; i < AccType::height; i++) {
         const int m0 = m_off + i * 16 + row_g;
-        const size_t row_base = (size_t)m0 * N;
+        const size_t row_base = static_cast<size_t>(m0) * N;
         #pragma unroll
         for (int j = 0; j < AccType::width; j++) {
             const int col = n_off + j * 16 + col_g;
@@ -233,7 +233,7 @@ __device__ inline void load_tile_masked(ST &dst, const T *src_base, int row_stri
     constexpr int total           = (ST::rows * ST::cols) / elem_per_memcpy;
     const int row_base = row_blk * ST::rows;
     const int k_base   = k_blk * ST::cols;
-    const T *src_ptr = src_base + (size_t)row_base * row_stride_elems + k_base;
+    const T *src_ptr = src_base + static_cast<size_t>(row_base) * row_stride_elems + k_base;
     const uint32_t dst_ptr = reinterpret_cast<uintptr_t>(&dst.data[0]);
     constexpr int sub_rows = ST::underlying_subtile_rows;
     constexpr int sub_cols = ST::underlying_subtile_cols;
@@ -247,7 +247,7 @@ __device__ inline void load_tile_masked(ST &dst, const T *src_base, int row_stri
         float4 v = {0.f, 0.f, 0.f, 0.f};
         if (row_base + row < row_dim && k_base + col < K)
             v = kittens::load_global_vec4(
-                reinterpret_cast<const float4 *>(src_ptr + (size_t)row * row_stride_elems + col));
+                reinterpret_cast<const float4 *>(src_ptr + static_cast<size_t>(row) * row_stride_elems + col));
         const int sub_id = (row / sub_rows) * subs_per_row + (col / sub_cols);
         const int sub_off = sub_id * sub_bytes;
         const int r = row % sub_rows, c = col % sub_cols;
@@ -263,8 +263,8 @@ __device__ __forceinline__ void mfma_fmt(float2 (&D)[2], const kittens::fp8e4m3_
                                          const kittens::fp8e4m3_4 (&B)[8], const float2 (&C)[2]) {
     typedef __attribute__((__vector_size__(8 * sizeof(int)))) int intx8_t;
     typedef __attribute__((__vector_size__(4 * sizeof(float)))) float floatx4_t;
-    *(floatx4_t*)D = {__builtin_amdgcn_mfma_scale_f32_16x16x128_f8f6f4(
-        *(intx8_t*)A, *(intx8_t*)B, *(floatx4_t*)C, CBSZ, BLGP, 0, 0, 0, 0)};
+    *reinterpret_cast<floatx4_t*>(D) = {__builtin_amdgcn_mfma_scale_f32_16x16x128_f8f6f4(
+        *reinterpret_cast<const intx8_t*>(A), *reinterpret_cast<const intx8_t*>(B), *reinterpret_cast<const floatx4_t*>(C), CBSZ, BLGP, 0, 0, 0, 0)};
 }
 
 template <int CBSZ, int BLGP, typename RT_C, typename RT_A, typename RT_B>
@@ -512,7 +512,7 @@ __device__ inline void store_output_t(OType *c_ptr, const AccType &acc,
     for (int w = 0; w < AccType::width; w++) {
         const int m = m_off + w * 16 + m_g;
         if (m >= M) continue;
-        OType *row = c_ptr + (size_t)m * N;
+        OType *row = c_ptr + static_cast<size_t>(m) * N;
         #pragma unroll
         for (int h = 0; h < AccType::height; h++) {
             const int n0 = n_off + h * 16 + n_g;
@@ -634,7 +634,7 @@ __device__ __forceinline__ void load4_contig(const void *p, size_t idx, float (&
     struct alignas(sizeof(T) * 4) Quad { T e[4]; };
     const Quad q = *reinterpret_cast<const Quad *>(reinterpret_cast<const T *>(p) + idx);
     #pragma unroll
-    for (int r = 0; r < 4; r++) out[r] = (float)q.e[r];
+    for (int r = 0; r < 4; r++) out[r] = static_cast<float>(q.e[r]);
 }
 
 // idx is 4*(lane/16) plus multiples of 16, so the run is 4-element aligned for any element width
@@ -650,7 +650,7 @@ __device__ __forceinline__ void read_elem4(const void *p, int dtype, size_t idx,
     }
     #pragma unroll
     for (int r = 0; r < 4; r++) {
-        out[r] = (idx + r < limit) ? read_elem(p, dtype, (int)(idx + r)) : 0.0f;
+        out[r] = (idx + r < limit) ? read_elem(p, dtype, static_cast<int>(idx + r)) : 0.0f;
     }
 }
 
@@ -671,7 +671,7 @@ __device__ inline void apply_epilogue_t(
     for (int w = 0; w < AccType::width; w++) {          // width indexes M once transposed
         const int m = m_off + w * 16 + m_g;
         if (m >= M) continue;
-        const size_t row_base = (size_t)m * N;
+        const size_t row_base = static_cast<size_t>(m) * N;
         #pragma unroll
         for (int h = 0; h < AccType::height; h++) {     // height indexes N
             const int n0 = n_off + h * 16 + n_g;
@@ -686,7 +686,7 @@ __device__ inline void apply_epilogue_t(
             // the compiler hoists all eight tiles' worth, which spills.
             float bias_v[4];
             if constexpr (HAS_BIAS) {
-                read_elem4(bias, bias_dtype, (size_t)n0, (size_t)N, bias_v);
+                read_elem4(bias, bias_dtype, static_cast<size_t>(n0), static_cast<size_t>(N), bias_v);
             }
             #pragma unroll
             for (int r = 0; r < 4; r++) {

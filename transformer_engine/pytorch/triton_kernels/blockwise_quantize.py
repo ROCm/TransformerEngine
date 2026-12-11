@@ -6,6 +6,9 @@
 # adapted from AMD Primus-Turbo (primus_turbo/triton/quantization/quant_blockwise.py
 # and primus_turbo/pytorch/kernels/quantization/quantization_impl.py).
 
+"""Triton kernels for blockwise FP8 quantization."""
+# pylint: disable=missing-function-docstring
+
 import torch
 import triton
 import triton.language as tl
@@ -178,6 +181,8 @@ def quant_fp8_blockwise_grouped_kernel(
     for g in range(num_groups):
         padded_start = tl.load(padded_group_offs_ptr + g)
         padded_end = tl.load(padded_group_offs_ptr + g + 1)
+        # Triton <= 3.8 rejects chained comparisons, so keep the explicit `and`.
+        # pylint: disable-next=chained-comparison
         if block_start >= padded_start and block_start < padded_end:
             group_id = g
 

@@ -5,6 +5,9 @@
 # This file is from aiter project (https://github.com/ROCm/aiter)
 # commit:8dfaf0a, directory: aiter/ops/triton/utils/_triton/pid_preprocessing.py
 
+"""Program-ID remapping helpers (XCD and grid swizzling) for the Triton GMM kernels."""
+# pylint: disable=missing-function-docstring
+
 import triton
 import triton.language as tl
 

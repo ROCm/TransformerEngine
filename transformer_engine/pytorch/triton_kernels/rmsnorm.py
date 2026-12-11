@@ -1,7 +1,9 @@
 # Copyright (c) 2025-2026, Advanced Micro Devices, Inc. All rights reserved.
 # License for AMD contributions = MIT. See LICENSE for more information
 
-import torch
+"""Triton RMSNorm forward and backward kernels."""
+# pylint: disable=missing-function-docstring
+
 import triton
 import triton.language as tl
 from .utils import use_cuda_graph_autotune
@@ -127,7 +129,7 @@ def _rmsnorm_fwd_triton_impl(
                 x = tl.load(input_ptrs).to(tl.float32)
                 g_ptrs = g_ptr + cols
                 g = tl.load(g_ptrs).to(tl.float32)
-                if (ZERO_CENTERED_GAMMA):
+                if ZERO_CENTERED_GAMMA:
                     g += 1
                 rms_norm = x * norm_factor * g
                 output_ptrs = row_output_ptr + cols
@@ -149,7 +151,7 @@ def _rmsnorm_fwd_triton_impl(
             x = tl.load(input_ptrs, mask=mask, other=0.0, cache_modifier=".cg").to(tl.float32)
             g_ptrs = g_ptr + cols
             g = tl.load(g_ptrs, mask=mask, other=0.0).to(tl.float32)
-            if (ZERO_CENTERED_GAMMA):
+            if ZERO_CENTERED_GAMMA:
                 g += 1
             rms_norm = x * norm_factor * g
             output_ptrs = row_output_ptr + cols
@@ -167,7 +169,7 @@ def _rmsnorm_fwd_triton_impl(
         inv_n_cols = 1.0 / n_cols
         if HOIST_GAMMA:
             g = tl.load(g_ptr + col_offsets, mask=mask, other=0.0).to(tl.float32)
-            if (ZERO_CENTERED_GAMMA):
+            if ZERO_CENTERED_GAMMA:
                 g += 1
         n_chunks = tl.cdiv(n_rows, ROWS_PER_PID)
         for chunk_idx in tl.range(row_start, n_chunks, NUM_PRGMS, num_stages=2):
@@ -195,7 +197,7 @@ def _rmsnorm_fwd_triton_impl(
 
                 if not HOIST_GAMMA:
                     g = tl.load(g_ptr + col_offsets, mask=mask, other=0.0).to(tl.float32)
-                    if (ZERO_CENTERED_GAMMA):
+                    if ZERO_CENTERED_GAMMA:
                         g += 1
                 rms_norm = row * norm_factor * g
 
@@ -262,7 +264,7 @@ def _rmsnorm_bwd_triton_impl(grad_output_ptr, input_ptr, g_ptr, rsigma_ptr, dx_p
                 grad_output = tl.load(grad_output_ptrs).to(tl.float32)
                 g_ptrs = g_ptr + cols
                 g = tl.load(g_ptrs).to(tl.float32)
-                if (ZERO_CENTERED_GAMMA):
+                if ZERO_CENTERED_GAMMA:
                     g += 1.
                 grad_sum += tl.sum(grad_output * x * g, axis=0)
 
@@ -275,7 +277,7 @@ def _rmsnorm_bwd_triton_impl(grad_output_ptr, input_ptr, g_ptr, rsigma_ptr, dx_p
             grad_output = tl.load(grad_output_ptrs, mask=mask, other=0.0).to(tl.float32)
             g_ptrs = g_ptr + cols
             g = tl.load(g_ptrs, mask=mask, other=0.0).to(tl.float32)
-            if (ZERO_CENTERED_GAMMA):
+            if ZERO_CENTERED_GAMMA:
                 g += 1.
             grad_sum += tl.sum(grad_output * x * g, axis=0)
 
@@ -300,7 +302,7 @@ def _rmsnorm_bwd_triton_impl(grad_output_ptr, input_ptr, g_ptr, rsigma_ptr, dx_p
 
                 g_ptrs = g_ptr + cols
                 g = tl.load(g_ptrs).to(tl.float32)
-                if (ZERO_CENTERED_GAMMA):
+                if ZERO_CENTERED_GAMMA:
                     g += 1.
                 grad_input = norm_factor * (grad_output * g - c_scalar * x)
 
@@ -325,7 +327,7 @@ def _rmsnorm_bwd_triton_impl(grad_output_ptr, input_ptr, g_ptr, rsigma_ptr, dx_p
             grad_output = tl.load(grad_output_ptrs, mask=mask, other=0.0).to(tl.float32)
             g_ptrs = g_ptr + cols
             g = tl.load(g_ptrs, mask=mask, other=0.0).to(tl.float32)
-            if (ZERO_CENTERED_GAMMA):
+            if ZERO_CENTERED_GAMMA:
                 g += 1.
             grad_input = norm_factor * (grad_output * g - c_scalar * x)
 
@@ -345,7 +347,7 @@ def _rmsnorm_bwd_triton_impl(grad_output_ptr, input_ptr, g_ptr, rsigma_ptr, dx_p
         dg_col_redux = tl.zeros((BLOCK_SIZE, ), dtype=tl.float32)
 
         g = tl.load(g_ptr + col_offsets, mask=mask, other=0.0).to(tl.float32)
-        if (ZERO_CENTERED_GAMMA):
+        if ZERO_CENTERED_GAMMA:
             g += 1.
 
         # Persistent outer loop with multi-row-per-chunk.
@@ -399,7 +401,7 @@ _rmsnorm_bwd_triton = triton.autotune(
 
 
 @triton.jit
-def _rmsnorm_bwd_dg_reduce_triton_impl(dg_in_ptr, dg_out_ptr, dg_in_stride, n_rows, n_cols, BLOCK_SIZE_M: tl.constexpr,
+def _rmsnorm_bwd_dg_reduce_triton_impl(dg_in_ptr, dg_out_ptr, dg_in_stride, n_rows, n_cols, BLOCK_SIZE_M: tl.constexpr,  # pylint: disable=unused-argument
                                   BLOCK_SIZE_N: tl.constexpr):
     # we want parallelism in N direction
     # if N is small, we will just use one CU,

@@ -5,17 +5,20 @@
 #
 # Adapted by AMD from the FlyDSL project's GEMM utility helpers.
 
+"""FP8 helpers for the FlyDSL GEMM kernels: buffer views and LDS loaders."""
+# pylint: disable=missing-function-docstring
+
 import flydsl.expr as fx
 from flydsl._mlir import ir
 from flydsl._mlir.dialects import llvm as _llvm, vector
 from flydsl._mlir.dialects.fly_rocdl import TargetAddressSpace
-from flydsl.expr import const_expr, range_constexpr, rocdl
+from flydsl.expr import const_expr, range_constexpr, rocdl  # pylint: disable=unused-import
 from flydsl.expr.typing import Vector as Vec
 from flydsl.expr.utils.arith import _to_raw as as_mlir_value
 
 # Dtype-independent primitives live in the shared module; re-export them so the
 # GEMM kernels can keep importing them from this per-dtype module unchanged.
-from .gemm_common_utils import (
+from .gemm_common_utils import (  # pylint: disable=redefined-builtin,unused-import
     barrier,
     cdiv,
     ceildiv,
@@ -46,6 +49,8 @@ def make_fp8_buffer_tensor(arg_i8, fp8_ir_t):
 
 
 class G2SLoader:
+    """Global-to-LDS tile loader built on 128-bit buffer-to-LDS copies."""
+
     def __init__(self, gl_src, gl_offsets, n_load_steps, lds_dtype, wave_id):
         self.g2lds_atom = fx.make_copy_atom(fx.rocdl.BufferCopyLDS128b(), 128)
         self.LdsPtr_t = fx.PointerType.get(lds_dtype, 2, 512)
@@ -75,6 +80,8 @@ class G2SLoader:
 
 
 class S2RLoader:
+    """LDS-to-register loader for the FP8 MFMA operand fragments."""
+
     def __init__(self, wave_idx, n_tiles):
         self.lane_id = fx.thread_idx.x % 64
         self.wave_idx = wave_idx

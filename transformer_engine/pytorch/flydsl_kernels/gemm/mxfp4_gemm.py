@@ -7,6 +7,7 @@ D[M, N] = a[M, K] @ b[N, K]^T with K-contiguous packed FP4 operands and E8M0 sca
 MXFP4 columnwise storage is a materialized transpose, so this one kernel serves TN/NN/NT.
 Tiles are staged with TDM into a 3-stage LDS pipeline and C is written back through LDS by TDM.
 """
+# pylint: disable=missing-function-docstring
 
 import torch
 
@@ -109,7 +110,7 @@ def gemm_kernel(
         lds_B.ptr,
         fx.make_layout(((BLOCK_N, ROW_WORDS), NUM_STAGES), ((LDS_ROW_WORDS, 1), PAGE_B)),
     )
-    pad = dict(pad_interval=ROW_WORDS, pad_amount=LDS_ROW_WORDS - ROW_WORDS)
+    pad = dict(pad_interval=ROW_WORDS, pad_amount=LDS_ROW_WORDS - ROW_WORDS)  # pylint: disable=use-dict-literal
 
     PAGE_S = BLOCK_M * SCALE_GROUP
     lds_As = smem.allocate(fx.Array[fx.Int32, SCALE_STAGES * PAGE_S]).peek()
@@ -213,11 +214,11 @@ def gemm_kernel(
         gB_full, [None, None], strides=[fx.Int64(k_words), None], num_warps=1, **pad
     )
 
-    bC = fx.slice(fx.zipped_divide(C, (BLOCK_M, BLOCK_N)), (None, (bid_m, bid_n)))
+    bC = fx.slice(fx.zipped_divide(C, (BLOCK_M, BLOCK_N)), (None, (bid_m, bid_n)))  # pylint: disable=unused-variable
 
     mma_atom = fx.make_mma_atom(fx.rocdl.WMMAScale(16, 16, 128, fx.Float4E2M1FN))
     tiled_mma = fx.make_tiled_mma(mma_atom, fx.make_layout((2, 4, 1), (1, 2, 0)))
-    thr_mma = tiled_mma.thr_slice(tid)
+    thr_mma = tiled_mma.thr_slice(tid)  # pylint: disable=unused-variable
 
     copy_atom_i32 = fx.make_copy_atom(fx.UniversalCopy128b(), fx.Int32)
     copy_atom_s32 = fx.make_copy_atom(fx.UniversalCopy32b(), fx.Int32)

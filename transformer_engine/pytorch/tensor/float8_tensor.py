@@ -10,6 +10,7 @@ from typing import Any, Dict, Optional, Tuple, Iterable, Union
 import warnings
 import torch
 from torch.distributed.fsdp._fully_shard._fsdp_common import TrainingState
+from torch.utils.cpp_extension import IS_HIP_EXTENSION
 import transformer_engine_torch as tex
 
 from transformer_engine.common.recipe import (
@@ -28,7 +29,6 @@ from ._quantization_helpers import (
 )
 from ..constants import dist_group_type, DType
 
-from torch.utils.cpp_extension import IS_HIP_EXTENSION
 if IS_HIP_EXTENSION:
     from ..triton_kernels.cast import te_quantize_triton
     import os
@@ -135,12 +135,11 @@ class Float8Quantizer(Quantizer):
     def quantize_impl(self, tensor: torch.Tensor) -> QuantizedTensor:
         """Quantize tensor implementation"""
         if IS_HIP_EXTENSION:
-            from ..triton_kernels.cast import te_quantize_triton
+            from ..triton_kernels.cast import te_quantize_triton  # pylint: disable=redefined-outer-name
             use_cast_transpose_triton =  bool( int(os.environ.get('NVTE_USE_CAST_TRANSPOSE_TRITON', '0')) )
             quantize_func = te_quantize_triton if use_cast_transpose_triton else tex.quantize
             return quantize_func(tensor, self)
-        else:
-            return tex.quantize(tensor, self)
+        return tex.quantize(tensor, self)
 
     def calibrate(self, tensor: torch.Tensor) -> None:
         amin, amax = tensor.aminmax()
@@ -337,12 +336,11 @@ class Float8CurrentScalingQuantizer(Quantizer):
     def quantize_impl(self, tensor: torch.Tensor) -> QuantizedTensor:
         """Quantize tensor implementation"""
         if IS_HIP_EXTENSION:
-            from ..triton_kernels.cast import te_quantize_triton
+            from ..triton_kernels.cast import te_quantize_triton  # pylint: disable=redefined-outer-name
             use_cast_transpose_triton =  bool( int(os.environ.get('NVTE_USE_CAST_TRANSPOSE_TRITON', '0')) )
             quantize_func = te_quantize_triton if use_cast_transpose_triton else tex.quantize
             return quantize_func(tensor, self)
-        else:
-            return tex.quantize(tensor, self)
+        return tex.quantize(tensor, self)
 
     def calibrate(self, tensor: torch.Tensor) -> None:
         # current scaling don't need to calibrate

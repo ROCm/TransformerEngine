@@ -782,8 +782,8 @@ inline void nvte_cast_transpose_mxfp4_fused_shuffle(
         te_mxfp4::cast_transpose_mxfp4_shuffled<ROW, COL, SHUF_SCALES, HAD, SHUF_ROW, SHUF_COL> \
             <<<grid, block, 0, stream>>>( \
                 (const uint16_t*)input, \
-                (uint8_t*)rowwise_fp4, (uint8_t*)rowwise_scale, \
-                (uint8_t*)colwise_fp4, (uint8_t*)colwise_scale, \
+                reinterpret_cast<uint8_t*>(rowwise_fp4), reinterpret_cast<uint8_t*>(rowwise_scale), \
+                reinterpret_cast<uint8_t*>(colwise_fp4), reinterpret_cast<uint8_t*>(colwise_scale), \
                 M, N, \
                 rowwise_scale_stride, colwise_scale_stride, \
                 rowwise_scale_N, rowwise_scale_M_pad, rowwise_scale_N_pad, \
@@ -812,11 +812,9 @@ inline void nvte_cast_transpose_mxfp4_fused_shuffle(
         } while(0)
 
     if (shuffle_scales) {
-        if (use_hadamard) { DISPATCH_SHUFFLE(true, true); }
-        else              { DISPATCH_SHUFFLE(false, true); }
+        if (use_hadamard) { DISPATCH_SHUFFLE(true, true); } else { DISPATCH_SHUFFLE(false, true); }
     } else {
-        if (use_hadamard) { DISPATCH_SHUFFLE(true, false); }
-        else              { DISPATCH_SHUFFLE(false, false); }
+        if (use_hadamard) { DISPATCH_SHUFFLE(true, false); } else { DISPATCH_SHUFFLE(false, false); }
     }
 
     #undef DISPATCH_SHUFFLE

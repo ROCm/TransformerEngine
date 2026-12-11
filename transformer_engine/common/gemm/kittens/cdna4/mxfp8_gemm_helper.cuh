@@ -29,7 +29,7 @@ __device__ __forceinline__ void pack_scale_tile(const uint8_t *__restrict__ scal
                 p  =  (uint32_t)scales[base]              | ((uint32_t)scales[base +     dim] << 8)
                    | ((uint32_t)scales[base + 2 * dim] << 16) | ((uint32_t)scales[base + 3 * dim] << 24);
             } else {
-                __builtin_memcpy(&p, &scales[(size_t)row * scale_K + kb_base], 4);
+                __builtin_memcpy(&p, &scales[static_cast<size_t>(row) * scale_K + kb_base], 4);
             }
         }
         tile[i] = p; // OOB tail (i>=256) zero-filled
@@ -55,12 +55,12 @@ __global__ void pack_scales_kernel(const uint8_t *__restrict__ scales, uint32_t 
         if (tile_id >= k_iters * tiles_local) return;
         k_iter   = tile_id / tiles_local;
         cblk     = tile_id % tiles_local;
-        out_tile = (size_t)k_iter * tiles_per_col + cblk_off + cblk;
+        out_tile = static_cast<size_t>(k_iter) * tiles_per_col + cblk_off + cblk;
     } else {
         if (tile_id >= k_iters * tiles_per_col) return;
         k_iter   = tile_id / tiles_per_col;
         cblk     = tile_id % tiles_per_col;
-        out_tile = (size_t)tile_id;
+        out_tile = static_cast<size_t>(tile_id);
     }
     pack_scale_tile<COLWISE, STEP, NG>(scales, ln, dim, scale_K, k_iter, cblk, out_tile);
 }
@@ -170,11 +170,11 @@ __device__ __forceinline__ ScaleLoad prefill_scale_load(const GL &sa, const GL &
                                                         int sa_tiles_per_k, int sb_tiles_per_k, ST (&smem)[2][3]) {
     constexpr uint32_t TILE_BYTES = sizeof(ST);
     static_assert(TILE_BYTES == WAVE_LOAD_BYTES);
-    const uint8_t *sa_ptr = reinterpret_cast<const uint8_t *>(sa.raw_ptr) + (size_t)sa_tile * TILE_BYTES;
-    const uint8_t *sb_ptr = reinterpret_cast<const uint8_t *>(sb.raw_ptr) + (size_t)sb_tile * TILE_BYTES - TILE_BYTES;
+    const uint8_t *sa_ptr = reinterpret_cast<const uint8_t *>(sa.raw_ptr) + static_cast<size_t>(sa_tile) * TILE_BYTES;
+    const uint8_t *sb_ptr = reinterpret_cast<const uint8_t *>(sb.raw_ptr) + static_cast<size_t>(sb_tile) * TILE_BYTES - TILE_BYTES;
     ScaleLoad d;
-    d.sa_srd = kittens::make_srsrc(sa_ptr, (uint32_t)((size_t)(sa.batch() - sa_tile) * TILE_BYTES));
-    d.sb_srd = kittens::make_srsrc(sb_ptr, (uint32_t)((size_t)(sb.batch() - sb_tile + 1) * TILE_BYTES));
+    d.sa_srd = kittens::make_srsrc(sa_ptr, static_cast<uint32_t>(static_cast<size_t>(sa.batch() - sa_tile) * TILE_BYTES));
+    d.sb_srd = kittens::make_srsrc(sb_ptr, static_cast<uint32_t>(static_cast<size_t>(sb.batch() - sb_tile + 1) * TILE_BYTES));
 #pragma unroll
     for (int i = 0; i < 4; i++) {
         d.sa_srd[i] = __builtin_amdgcn_readfirstlane(d.sa_srd[i]);

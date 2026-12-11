@@ -92,7 +92,7 @@ __global__ void fmha_bwd_grad_v_mfma_16x16_kernel(
     const int q_offset  = get_token_offset(batch_idx, uniform_seq_len, cu_seqlens_q_padded);
     const int kv_offset = get_token_offset(batch_idx, uniform_seq_len, cu_seqlens_kv_padded);
     // 64-bit base of this sequence and head; indices within it fit in 32 bits
-    T* grad_V_seq = grad_V + ((size_t)kv_offset * head_num + head_idx) * head_dim;
+    T* grad_V_seq = grad_V + (static_cast<size_t>(kv_offset) * head_num + head_idx) * head_dim;
 
     __shared__ __attribute__((aligned(128))) float attn_lds[lds_q_rows * attn_pad];
     __shared__ __attribute__((aligned(128))) bhalf_t Q_lds_bwd[lds_q_rows * hd_pad];
@@ -109,11 +109,11 @@ __global__ void fmha_bwd_grad_v_mfma_16x16_kernel(
         {
             if(r < actual_q)
             {
-                const T* q_src = Q + ((size_t)(q_offset + r) * head_num + head_idx) * head_dim;
-                *(bf16x8*)(&Q_lds_bwd[r * hd_pad + col]) = bwd_load_cvt_bf16x8(q_src + col);
+                const T* q_src = Q + (static_cast<size_t>(q_offset + r) * head_num + head_idx) * head_dim;
+                *reinterpret_cast<bf16x8*>(&Q_lds_bwd[r * hd_pad + col]) = bwd_load_cvt_bf16x8(q_src + col);
             }
             else
-                *(bf16x8*)(&Q_lds_bwd[r * hd_pad + col]) = bf16x8{0, 0, 0, 0, 0, 0, 0, 0};
+                *reinterpret_cast<bf16x8*>(&Q_lds_bwd[r * hd_pad + col]) = bf16x8{0, 0, 0, 0, 0, 0, 0, 0};
         }
     }
 
@@ -127,11 +127,11 @@ __global__ void fmha_bwd_grad_v_mfma_16x16_kernel(
         {
             if(r < seq_kv)
             {
-                const T* k_src = K + ((size_t)(kv_offset + r) * head_num + head_idx) * head_dim;
-                *(bf16x8*)(&K_lds_bwd[r * hd_pad + col]) = bwd_load_cvt_bf16x8(k_src + col);
+                const T* k_src = K + (static_cast<size_t>(kv_offset + r) * head_num + head_idx) * head_dim;
+                *reinterpret_cast<bf16x8*>(&K_lds_bwd[r * hd_pad + col]) = bwd_load_cvt_bf16x8(k_src + col);
             }
             else
-                *(bf16x8*)(&K_lds_bwd[r * hd_pad + col]) = bf16x8{0, 0, 0, 0, 0, 0, 0, 0};
+                *reinterpret_cast<bf16x8*>(&K_lds_bwd[r * hd_pad + col]) = bf16x8{0, 0, 0, 0, 0, 0, 0, 0};
         }
     }
 
@@ -172,7 +172,7 @@ __global__ void fmha_bwd_grad_v_mfma_16x16_kernel(
                 float S = acc[i] * scale;
                 // Rows past actual_q are masked; clamp them to a row that has an LSE entry
                 float lse =
-                    softmax_lse[((size_t)(q_offset + min(q_row, actual_q - 1)) * head_num + head_idx)];
+                    softmax_lse[(static_cast<size_t>(q_offset + min(q_row, actual_q - 1)) * head_num + head_idx)];
                 float pr = masked ? 0.0f : expf(S - lse);
                 P_reg[reg_base + i] = pr;
             }
@@ -216,12 +216,12 @@ __global__ void fmha_bwd_grad_v_mfma_16x16_kernel(
         {
             if(r < actual_q)
             {
-                const T* do_src = grad_O + ((size_t)(q_offset + r) * head_num + head_idx) * head_dim;
-                *(bf16x8*)(&dO_lds[r * hd_pad + do_col]) = bwd_load_cvt_bf16x8(do_src + do_col);
+                const T* do_src = grad_O + (static_cast<size_t>(q_offset + r) * head_num + head_idx) * head_dim;
+                *reinterpret_cast<bf16x8*>(&dO_lds[r * hd_pad + do_col]) = bwd_load_cvt_bf16x8(do_src + do_col);
             }
             else
             {
-                *(bf16x8*)(&dO_lds[r * hd_pad + do_col]) = bf16x8{0, 0, 0, 0, 0, 0, 0, 0};
+                *reinterpret_cast<bf16x8*>(&dO_lds[r * hd_pad + do_col]) = bf16x8{0, 0, 0, 0, 0, 0, 0, 0};
             }
         }
     }
@@ -340,8 +340,8 @@ __global__ void fmha_bwd_fused_mfma_16x16_kernel(
     const int q_offset  = get_token_offset(batch_idx, uniform_seq_len, cu_seqlens_q_padded);
     const int kv_offset = get_token_offset(batch_idx, uniform_seq_len, cu_seqlens_kv_padded);
     // 64-bit bases of this sequence and head; indices within them fit in 32 bits
-    T* grad_Q_seq = grad_Q + ((size_t)q_offset * head_num + head_idx) * head_dim;
-    T* grad_K_seq = grad_K + ((size_t)kv_offset * head_num + head_idx) * head_dim;
+    T* grad_Q_seq = grad_Q + (static_cast<size_t>(q_offset) * head_num + head_idx) * head_dim;
+    T* grad_K_seq = grad_K + (static_cast<size_t>(kv_offset) * head_num + head_idx) * head_dim;
 
     __shared__ __attribute__((aligned(128))) bhalf_t Q_lds[lds_q_rows * hd_pad];
     __shared__ __attribute__((aligned(128))) bhalf_t dO_lds[lds_q_rows * hd_pad];
@@ -358,12 +358,12 @@ __global__ void fmha_bwd_fused_mfma_16x16_kernel(
         {
             if(r < actual_q)
             {
-                const T* q_src = Q + ((size_t)(q_offset + r) * head_num + head_idx) * head_dim;
-                *(bf16x8*)(&Q_lds[r * hd_pad + col]) = bwd_load_cvt_bf16x8(q_src + col);
+                const T* q_src = Q + (static_cast<size_t>(q_offset + r) * head_num + head_idx) * head_dim;
+                *reinterpret_cast<bf16x8*>(&Q_lds[r * hd_pad + col]) = bwd_load_cvt_bf16x8(q_src + col);
             }
             else
             {
-                *(bf16x8*)(&Q_lds[r * hd_pad + col]) = bf16x8{0, 0, 0, 0, 0, 0, 0, 0};
+                *reinterpret_cast<bf16x8*>(&Q_lds[r * hd_pad + col]) = bf16x8{0, 0, 0, 0, 0, 0, 0, 0};
             }
         }
     }
@@ -378,12 +378,12 @@ __global__ void fmha_bwd_fused_mfma_16x16_kernel(
         {
             if(r < actual_q)
             {
-                const T* do_src = grad_O + ((size_t)(q_offset + r) * head_num + head_idx) * head_dim;
-                *(bf16x8*)(&dO_lds[r * hd_pad + col]) = bwd_load_cvt_bf16x8(do_src + col);
+                const T* do_src = grad_O + (static_cast<size_t>(q_offset + r) * head_num + head_idx) * head_dim;
+                *reinterpret_cast<bf16x8*>(&dO_lds[r * hd_pad + col]) = bwd_load_cvt_bf16x8(do_src + col);
             }
             else
             {
-                *(bf16x8*)(&dO_lds[r * hd_pad + col]) = bf16x8{0, 0, 0, 0, 0, 0, 0, 0};
+                *reinterpret_cast<bf16x8*>(&dO_lds[r * hd_pad + col]) = bf16x8{0, 0, 0, 0, 0, 0, 0, 0};
             }
         }
     }
@@ -398,15 +398,15 @@ __global__ void fmha_bwd_fused_mfma_16x16_kernel(
         for(int r = row; r < lds_kv_rows; r += (256 / threads_per_row))
         {
             const int clamped_r = min(r, clamped_max);
-            const T* v_src = V + ((size_t)(kv_offset + clamped_r) * head_num + head_idx) * head_dim;
-            *(bf16x8*)(&KV_lds[r * hd_pad + col]) = bwd_load_cvt_bf16x8(v_src + col);
+            const T* v_src = V + (static_cast<size_t>(kv_offset + clamped_r) * head_num + head_idx) * head_dim;
+            *reinterpret_cast<bf16x8*>(&KV_lds[r * hd_pad + col]) = bwd_load_cvt_bf16x8(v_src + col);
         }
     }
 
     __syncthreads();
 
     // grad_attn = dO @ V^T via MFMA (all 4 warps redundant)
-    float grad_attn[q_tiles * kv_tiles * 4];
+    float grad_attn[q_tiles * kv_tiles * 4];  // NOLINT(runtime/arrays)
 
     #pragma unroll
     for(int qt = 0; qt < q_tiles; qt++)
@@ -446,14 +446,14 @@ __global__ void fmha_bwd_fused_mfma_16x16_kernel(
         for(int r = row; r < lds_kv_rows; r += (256 / threads_per_row))
         {
             const int clamped_r = min(r, clamped_max);
-            const T* k_src = K + ((size_t)(kv_offset + clamped_r) * head_num + head_idx) * head_dim;
-            *(bf16x8*)(&KV_lds[r * hd_pad + col]) = bwd_load_cvt_bf16x8(k_src + col);
+            const T* k_src = K + (static_cast<size_t>(kv_offset + clamped_r) * head_num + head_idx) * head_dim;
+            *reinterpret_cast<bf16x8*>(&KV_lds[r * hd_pad + col]) = bwd_load_cvt_bf16x8(k_src + col);
         }
     }
 
     __syncthreads();
 
-    float attn_reg[q_tiles * kv_tiles * 4];
+    float attn_reg[q_tiles * kv_tiles * 4];  // NOLINT(runtime/arrays)
 
     #pragma unroll
     for(int qt = 0; qt < q_tiles; qt++)
@@ -488,14 +488,14 @@ __global__ void fmha_bwd_fused_mfma_16x16_kernel(
                 float S = acc_s[i] * scale;
                 // Rows past actual_q are masked; clamp them to a row that has an LSE entry
                 float lse =
-                    softmax_lse[((size_t)(q_offset + min(q_row, actual_q - 1)) * head_num + head_idx)];
+                    softmax_lse[(static_cast<size_t>(q_offset + min(q_row, actual_q - 1)) * head_num + head_idx)];
                 attn_reg[reg_base + i] = masked ? 0.0f : expf(S - lse);
             }
         }
     }
 
     // Softmax backward: grad_score = attn * (grad_attn - dot_sum)
-    float grad_score[q_tiles * kv_tiles * 4];
+    float grad_score[q_tiles * kv_tiles * 4];  // NOLINT(runtime/arrays)
 
     #pragma unroll
     for(int qt = 0; qt < q_tiles; qt++)

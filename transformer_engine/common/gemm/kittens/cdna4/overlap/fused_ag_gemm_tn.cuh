@@ -40,15 +40,15 @@ void persistent_ag_bf16_gemm(const gl<bf16, 1, 1, -1, -1> A, const gl<bf16, 1, 1
     const int k_tiles = K / K_STEP;
 
 #include "tn_prologue.inc"
-    bf16 *c_base           = (bf16 *)&C[{0, 0, 0, 0}];
+    bf16 *c_base           = reinterpret_cast<bf16 *>(&C[{0, 0, 0, 0}]);
 
     const int NGATH = (tp_size - 1) * gath_wg;
-    if ((int)blockIdx.x < NGATH) {
-        char *gb = (char *)&A[{0, 0, 0, 0}];
+    if (static_cast<int>(blockIdx.x) < NGATH) {
+        char *gb = reinterpret_cast<char *>(&A[{0, 0, 0, 0}]);
         gather_all<1, true>(my_pe, gath_wg, tiles_per_chunk, gb, peers, chunk_bytes, arrive);
     }
 
-    const bool static_sched = (num_tiles <= SCHED_ROUNDS * (int)gridDim.x);
+    const bool static_sched = (num_tiles <= SCHED_ROUNDS * static_cast<int>(gridDim.x));
     int sched_iter = 0;
     while (true) {
         __shared__ int s_tile_idx;
@@ -56,7 +56,7 @@ void persistent_ag_bf16_gemm(const gl<bf16, 1, 1, -1, -1> A, const gl<bf16, 1, 1
             if (xcd_bucket) {
 #include "../xcd_steal.inc"
             } else {
-                s_tile_idx = static_sched ? (int)(blockIdx.x + (long)sched_iter * gridDim.x)
+                s_tile_idx = static_sched ? static_cast<int>(blockIdx.x + static_cast<int64_t>(sched_iter) * gridDim.x)
                                           : atomicAdd(tile_counter, 1);
             }
         }
@@ -69,7 +69,7 @@ void persistent_ag_bf16_gemm(const gl<bf16, 1, 1, -1, -1> A, const gl<bf16, 1, 1
         if (desc.chunk_id != my_pe) {
             const int tm                   = desc.tile_m - desc.chunk_id * tiles_per_chunk;
             const unsigned needed_arrivals = (unsigned)gath_wg;
-            unsigned int *f                = &arrive[(size_t)desc.chunk_id * tiles_per_chunk + tm];
+            unsigned int *f                = &arrive[static_cast<size_t>(desc.chunk_id) * tiles_per_chunk + tm];
             if (threadIdx.x == 0) {
                 do {
                 } while (AG_SPIN(f) < needed_arrivals);
@@ -133,7 +133,7 @@ static std::vector<TileDesc> build_work_queue(int M, int N_total, int K, int tp_
     const int tiles_per_chunk = m_local / BLOCK_ROW;
 
     std::vector<TileDesc> queue;
-    queue.reserve((size_t)tiles_N * tiles_per_chunk * tp_size);
+    queue.reserve(static_cast<size_t>(tiles_N) * tiles_per_chunk * tp_size);
 
     const int N_GROUP = 16;
 
@@ -174,9 +174,9 @@ static void launch_persistent(int M, int N_TOTAL, int K, bf16 *d_a, bf16 *d_b, b
     const int tiles_N         = N_TOTAL / BLOCK_COL;
     const int tiles_per_chunk = m_local / BLOCK_ROW;
 
-    gl<bf16, 1, 1, -1, -1> A_gl(d_a, nullptr, nullptr, (size_t)M,       (size_t)K);
-    gl<bf16, 1, 1, -1, -1> B_gl(d_b, nullptr, nullptr, (size_t)N_TOTAL, (size_t)K);
-    gl<bf16, 1, 1, -1, -1> C_gl(d_c, nullptr, nullptr, (size_t)M,       (size_t)N_TOTAL);
+    gl<bf16, 1, 1, -1, -1> A_gl(d_a, nullptr, nullptr, static_cast<size_t>(M),       static_cast<size_t>(K));
+    gl<bf16, 1, 1, -1, -1> B_gl(d_b, nullptr, nullptr, static_cast<size_t>(N_TOTAL), static_cast<size_t>(K));
+    gl<bf16, 1, 1, -1, -1> C_gl(d_c, nullptr, nullptr, static_cast<size_t>(M),       static_cast<size_t>(N_TOTAL));
 
     // Gatherers are dedicated (blockIdx < NGATH) and only join the compute queue once their peer's chunk has landed.
     const int NGATH = (tp_size - 1) * gath_wg;
@@ -274,8 +274,8 @@ void persistent_ag_mxfp8_gemm(const gl<fp8e4m3, 1, 1, -1, -1> A, const gl<fp8e4m
 #include "mxfp8_tn_prologue.inc"
 
     const int NGATH = (tp_size - 1) * gath_wg;
-    if ((int)blockIdx.x < NGATH) {
-        char *gb = (char *)&B[{0, 0, 0, 0}];
+    if (static_cast<int>(blockIdx.x) < NGATH) {
+        char *gb = reinterpret_cast<char *>(&B[{0, 0, 0, 0}]);
         if (interleave_scales) {
             // scale_smem is untouched until this block joins the compute queue, which it cannot
             // do before the gather finishes -- so stage the pack there rather than grow the LDS.
@@ -290,7 +290,7 @@ void persistent_ag_mxfp8_gemm(const gl<fp8e4m3, 1, 1, -1, -1> A, const gl<fp8e4m
         }
     }
 
-    const bool static_sched = (num_tiles <= SCHED_ROUNDS * (int)gridDim.x);
+    const bool static_sched = (num_tiles <= SCHED_ROUNDS * static_cast<int>(gridDim.x));
     int sched_iter = 0;
     while (true) {
         __shared__ int s_tile_idx;
@@ -298,7 +298,7 @@ void persistent_ag_mxfp8_gemm(const gl<fp8e4m3, 1, 1, -1, -1> A, const gl<fp8e4m
             if (xcd_bucket) {
 #include "../xcd_steal.inc"
             } else {
-                s_tile_idx = static_sched ? (int)(blockIdx.x + (long)sched_iter * gridDim.x)
+                s_tile_idx = static_sched ? static_cast<int>(blockIdx.x + static_cast<int64_t>(sched_iter) * gridDim.x)
                                           : atomicAdd(tile_counter, 1);
             }
         }
@@ -311,7 +311,7 @@ void persistent_ag_mxfp8_gemm(const gl<fp8e4m3, 1, 1, -1, -1> A, const gl<fp8e4m
         if (desc.chunk_id != my_pe) {
             const int tn                   = desc.tile_n - desc.chunk_id * tiles_per_chunk;
             const unsigned needed_arrivals = (unsigned)gath_wg;
-            unsigned int *f                = &arrive[(size_t)desc.chunk_id * tiles_per_chunk + tn];
+            unsigned int *f                = &arrive[static_cast<size_t>(desc.chunk_id) * tiles_per_chunk + tn];
             if (threadIdx.x == 0) {
                 do {
                 } while (AG_SPIN(f) < needed_arrivals);
@@ -382,7 +382,7 @@ static std::vector<TileDesc> build_work_queue(int M, int N_total, int K, int tp_
     const int tiles_per_chunk = n_local / BLOCK_COL;
 
     std::vector<TileDesc> queue;
-    queue.reserve((size_t)tiles_M * tiles_per_chunk * tp_size);
+    queue.reserve(static_cast<size_t>(tiles_M) * tiles_per_chunk * tp_size);
 
     // Grouping runs over the free axis, which is M now that the gather chunks N.
     const int M_GROUP = 16;
@@ -428,9 +428,9 @@ static void launch_persistent(int M, int N_TOTAL, int K, fp8e4m3 *d_a, fp8e4m3 *
     const int tiles_per_chunk = n_local / BLOCK_COL;
     const int k_iters = K / BLOCK_K;
 
-    gl<fp8e4m3, 1, 1, -1, -1> A_gl(d_a, nullptr, nullptr, (size_t)M,       (size_t)K);
-    gl<fp8e4m3, 1, 1, -1, -1> B_gl(d_b, nullptr, nullptr, (size_t)N_TOTAL, (size_t)K);
-    gl<bf16, 1, 1, -1, -1> C_gl(d_c, nullptr, nullptr, (size_t)N_TOTAL, (size_t)M);
+    gl<fp8e4m3, 1, 1, -1, -1> A_gl(d_a, nullptr, nullptr, static_cast<size_t>(M),       static_cast<size_t>(K));
+    gl<fp8e4m3, 1, 1, -1, -1> B_gl(d_b, nullptr, nullptr, static_cast<size_t>(N_TOTAL), static_cast<size_t>(K));
+    gl<bf16, 1, 1, -1, -1> C_gl(d_c, nullptr, nullptr, static_cast<size_t>(N_TOTAL), static_cast<size_t>(M));
 
     gl<fp8e8m0, -1, 1, 16, 64> SA_gl(reinterpret_cast<kittens::fp8e8m0 *>(const_cast<uint32_t *>(packed_sa)),
                                      k_iters * tiles_M, nullptr, nullptr, nullptr);

@@ -11,13 +11,13 @@
   Float8Tensor / MXFP8Tensor inputs and dispatches to the right kernel;
   used by ``cpp_extensions.gemm.general_gemm`` when NVTE_GEMM_BACKEND=TRITON
 """
+# pylint: disable=missing-function-docstring
 
 import torch
+import triton
 
 import transformer_engine_torch as tex
 from transformer_engine.pytorch.constants import MXFP8_BLOCK_SCALING_SIZE
-
-import triton
 
 from ..common import te_dtype_to_torch_dtype
 from .gemm_kernels import matmul_kernel, mxfp8_matmul_kernel
@@ -144,7 +144,7 @@ def matmul(a, b, c, a_scale, b_scale, c_scale, bias, c_amax, epilogue='DEFAULT',
         c_amax.zero_()
 
     # 1D launch kernel where each block gets its own program.
-    grid = lambda META: (triton.cdiv(M, META['BLOCK_SIZE_M']) * triton.cdiv(N, META['BLOCK_SIZE_N']), )
+    grid = lambda META: (triton.cdiv(M, META['BLOCK_SIZE_M']) * triton.cdiv(N, META['BLOCK_SIZE_N']), )  # pylint: disable=unnecessary-lambda-assignment
     matmul_kernel[grid](
         a, b, c,
         a_scale, b_scale, c_scale,
@@ -204,16 +204,15 @@ def mxfp8_matmul(a, a_scale, b, b_scale, c, M, N, K, a_fp8_dtype, b_fp8_dtype,
     def te_dtype_to_triton_format(dtype):
         if dtype == tex.DType.kFloat8E4M3:
             return "e4m3"
-        elif dtype == tex.DType.kFloat8E5M2:
+        if dtype == tex.DType.kFloat8E5M2:
             return "e5m2"
-        else:
-            raise ValueError(f"Unsupported FP8 dtype for MXFP8: {dtype}")
+        raise ValueError(f"Unsupported FP8 dtype for MXFP8: {dtype}")
 
     fp8_format_a = te_dtype_to_triton_format(a_fp8_dtype)
     fp8_format_b = te_dtype_to_triton_format(b_fp8_dtype)
 
     # Launch kernel
-    grid = lambda META: (
+    grid = lambda META: (  # pylint: disable=unnecessary-lambda-assignment
         triton.cdiv(M, META['BLOCK_SIZE_M']) * triton.cdiv(N, META['BLOCK_SIZE_N']),
     )
 
@@ -267,6 +266,7 @@ def te_gemm_triton(A,
                    accumulate,
                    use_split_accumulator
                    ):
+    # pylint: disable=unused-argument
     '''
     Returns:
         None
@@ -320,9 +320,9 @@ def te_gemm_triton(A,
     if B_scale_inverse.numel():
         B_scale_inverse = B_scale_inverse[B_fp8_tensor]
 
-    m = A.shape[0] if transa else A.shape[1]
-    k = A.shape[1] if transa else A.shape[0]
-    n = B.shape[1] if transb else B.shape[0]
+    m = A.shape[0] if transa else A.shape[1]  # pylint: disable=unused-variable
+    k = A.shape[1] if transa else A.shape[0]  # pylint: disable=unused-variable
+    n = B.shape[1] if transb else B.shape[0]  # pylint: disable=unused-variable
 
     assert not (transa and transb), 'TT layout not allowed'
 
@@ -372,6 +372,7 @@ def te_generic_gemm_triton(A,
                             bulk_overlap,
                             alpha=1.0,
                             beta=0.0):
+    # pylint: disable=unused-argument
 
     # Classify operands once; downstream branches read the storage attributes
     # directly. _classify_input raises on unsupported QuantizedTensorStorage
@@ -432,7 +433,7 @@ def te_generic_gemm_triton(A,
         # Debug: print available data
         import os
         if os.getenv("DEBUG_MXFP8_SELECT"):
-            print(f"[DEBUG] MXFP8 data selection:")
+            print("[DEBUG] MXFP8 data selection:")
             print(f"  A shape: {A_size}, transA={transa}")
             if getattr(A, '_rowwise_data', None) is not None:
                 print(f"    A rowwise: data {A._rowwise_data.shape}, scale {A._rowwise_scale_inv.shape}")
@@ -458,7 +459,7 @@ def te_generic_gemm_triton(A,
 
         # Debug output
         if os.getenv("DEBUG_MXFP8_SELECT"):
-            print(f"[DEBUG] MXFP8 selection with logical transpose:")
+            print("[DEBUG] MXFP8 selection with logical transpose:")
             print(f"  transA={transa}, transB={transb}")
             print(f"  A selected: data {A_data.shape}, scale {a_scale_inv.shape}")
             print(f"  B selected: data {B_data.shape}, scale {b_scale_inv.shape}")
@@ -486,7 +487,7 @@ def te_generic_gemm_triton(A,
     # Fixed upstream in triton-lang/triton PR #9567 (commit eaaa75cf5, 2026-02-27).
     # Not yet included in any pytorch-triton-rocm release as of PyTorch 2.11.
     # Expected in PyTorch 2.12+ once the Triton pin is bumped.
-    # TODO: Remove this guard once pytorch-triton-rocm includes the fix.
+    # TODO: Remove this guard once pytorch-triton-rocm includes the fix.  # pylint: disable=fixme
     if (a_fp8_dtype is not None and b_fp8_dtype is not None
             and a_fp8_dtype != b_fp8_dtype):
         raise ValueError(
@@ -537,9 +538,9 @@ def te_generic_gemm_triton(A,
     B0 = product(B_size[:-1])
     B1 = product(B_size[-1:])
 
-    m = A0 if transa else A1  # Original code
-    k = A1 if transa else A0  # Original code
-    n = B1 if transb else B0  # Original code
+    m = A0 if transa else A1  # Original code  # pylint: disable=unused-variable
+    k = A1 if transa else A0  # Original code  # pylint: disable=unused-variable
+    n = B1 if transb else B0  # Original code  # pylint: disable=unused-variable
 
     assert not (transa and transb), 'TT layout not allowed'
 
@@ -691,7 +692,7 @@ def te_generic_gemm_triton(A,
 
         # Verify operands are compatible for matmul
         if a_row_major.shape[1] != b_row_major.shape[0]:
-            print(f"[ERROR] Dimension mismatch after swap/transpose:")
+            print("[ERROR] Dimension mismatch after swap/transpose:")
             print(f"  a_row_major: {a_row_major.shape}")
             print(f"  b_row_major: {b_row_major.shape}")
             print(f"  Cannot multiply: {a_row_major.shape} @ {b_row_major.shape}")
@@ -702,7 +703,7 @@ def te_generic_gemm_triton(A,
         # Debug output
         import os
         if os.getenv("DEBUG_MXFP8_GEMM"):
-            print(f"\n[DEBUG] MXFP8 GEMM call:")
+            print("\n[DEBUG] MXFP8 GEMM call:")
             print(f"  BLAS API: A{A_size}, B{B_size}, trans={'T' if transa else 'N'}{'T' if transb else 'N'}")
 
             # Identify the operation type based on shapes and transpose flags
@@ -716,16 +717,16 @@ def te_generic_gemm_triton(A,
 
             # For wgrad, provide more details about the tensor interpretation
             if op_type == "wgrad (NT)":
-                print(f"  Interpreting wgrad tensors:")
+                print("  Interpreting wgrad tensors:")
                 print(f"    A (grad_output): original shape {A_size}")
                 print(f"      After flatten: {A_flat.shape}")
                 print(f"    B (input): original shape {B_size}")
                 print(f"      After flatten: {B_flat.shape}")
-                print(f"    Expected: dY^T @ X where dY=[batch*seq, out_feat], X=[batch*seq, in_feat]")
+                print("    Expected: dY^T @ X where dY=[batch*seq, out_feat], X=[batch*seq, in_feat]")
 
             print(f"  Operation type: {op_type}")
             print(f"  Expected output shape: {D_shape}")
-            print(f"  After operand swap and transpose for Triton:")
+            print("  After operand swap and transpose for Triton:")
             print(f"    First operand: {a_row_major.shape} (from B, transb={transb})")
             print(f"    Second operand: {b_row_major.shape} (from A, transa={transa})")
             print(f"    Output: {d_row_major.shape}")

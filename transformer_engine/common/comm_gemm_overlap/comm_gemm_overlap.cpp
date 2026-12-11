@@ -841,7 +841,7 @@ void CommOverlapP2PBase::initialize(const std::vector<size_t> &buffer_shape, DTy
       // Fused RS holds two stage halves, alternating on epoch parity.
       _num_ubuf_chunks = _tp_size * 2;
       buffer_bytes = kittens_fused_rs_region_bytes(buffer_chunk_bytes, _tp_size);
-    } else
+    } else  // NOLINT(readability/braces)
 #endif
     {
       // GEMM + RS overlap: Allocate `2 x tp_size - 1` buffers to hold recieved GEMM chunk

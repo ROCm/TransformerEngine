@@ -123,8 +123,9 @@ else:
 
 
 def set_jit_fusion_options() -> None:
-  if not IS_HIP_EXTENSION:
     """Set PyTorch JIT layer fusion options."""
+    if IS_HIP_EXTENSION:
+        return
     # flags required to enable jit fusion kernels
     if torch_version() >= (2, 2, 0):
         pass

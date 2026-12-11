@@ -12,8 +12,7 @@
 #include <cstddef>
 
 #define KITTENS_BOOL_SWITCH(val, NAME, ...) \
-    if (val) { constexpr bool NAME = true; __VA_ARGS__ } \
-    else { constexpr bool NAME = false; __VA_ARGS__ }
+    if (val) { constexpr bool NAME = true; __VA_ARGS__ } else { constexpr bool NAME = false; __VA_ARGS__ }
 
 static inline size_t kittens_align_up(size_t x, size_t a) { return (x + a - 1) & ~(a - 1); }
 

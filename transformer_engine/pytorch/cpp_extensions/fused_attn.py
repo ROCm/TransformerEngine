@@ -641,11 +641,6 @@ def fused_attn_bwd(
                 "dp_quantizer is required for FP8 fused attention backward"
                 f" (backend={fused_attention_backend}, qkv_layout={qkv_layout!r})."
             )
-        if dqkv_dtype is None:
-            raise ValueError(
-                "dqkv_dtype is required for FP8 fused attention backward"
-                f" (backend={fused_attention_backend}, qkv_layout={qkv_layout!r})."
-            )
         if len(aux_ctx_tensors) != 3:
             raise ValueError(
                 "aux_ctx_tensors must be [M, ZInv, rng_state] for FP8 fused attention,"

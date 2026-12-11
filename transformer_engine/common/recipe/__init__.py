@@ -35,11 +35,13 @@ class _FormatHelperFP8(NamedTuple):
     bwd: tuple
 
     @property
-    def max_fwd(self) -> float: 
+    def max_fwd(self) -> float:
+        """Maximum forward-pass FP8 value for the current device's format."""
         return self.fwd[is_fp8_fnuz()]
 
     @property
     def max_bwd(self) -> float:
+        """Maximum backward-pass FP8 value for the current device's format."""
         return self.bwd[is_fp8_fnuz()]
 
 class _FormatMaxVals(Enum):

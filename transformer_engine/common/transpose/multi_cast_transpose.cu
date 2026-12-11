@@ -242,7 +242,7 @@ void multi_cast_transpose(const std::vector<Tensor*> input_list, std::vector<Ten
                  "Output rows ", output.data.shape[0], " < input rows ", input.data.shape[0]);
       NVTE_CHECK(output.data.shape[1] == input.data.shape[1],
                  "Output cols ", output.data.shape[1], " != input cols ", input.data.shape[1]);
-    } else
+    } else  // NOLINT(readability/braces)
 #endif
     {
       NVTE_CHECK(output.data.shape == input.data.shape, "C output tensor shape ", output.data.shape,

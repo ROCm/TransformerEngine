@@ -8,6 +8,7 @@
 
 
 import dataclasses
+import os
 import queue
 from typing import Any, Callable, List, Optional, Tuple, Union
 
@@ -29,7 +30,6 @@ if IS_HIP_EXTENSION:
         te_rmsnorm_fwd_triton,
         te_rmsnorm_bwd_triton
     )
-    import os
 
 def sum_bias_grad(tensor: torch.Tensor) -> torch.Tensor:
     """Reduce all token dimensions, preserving the final feature dimension."""
@@ -92,12 +92,12 @@ def _get_normalization_func(normalization: str, forward: bool):
     use_rmsnorm_triton = bool( int(os.environ.get('NVTE_USE_RMSNORM_TRITON', '0')) ) and IS_HIP_EXTENSION
     use_layernorm_triton = bool( int(os.environ.get('NVTE_USE_LAYERNORM_TRITON', '0')) ) and IS_HIP_EXTENSION
     fwd_normalization_funcs = {
-        "LayerNorm":  te_layernorm_fwd_triton if use_layernorm_triton else tex.layernorm_fwd,
-        "RMSNorm": te_rmsnorm_fwd_triton if use_rmsnorm_triton else tex.rmsnorm_fwd,
+        "LayerNorm":  te_layernorm_fwd_triton if use_layernorm_triton else tex.layernorm_fwd,  # pylint: disable=possibly-used-before-assignment
+        "RMSNorm": te_rmsnorm_fwd_triton if use_rmsnorm_triton else tex.rmsnorm_fwd,  # pylint: disable=possibly-used-before-assignment
     }
     bwd_normalization_funcs = {
-        "LayerNorm": te_layernorm_bwd_triton if use_layernorm_triton else tex.layernorm_bwd,
-        "RMSNorm": te_rmsnorm_bwd_triton if use_rmsnorm_triton else tex.rmsnorm_bwd,
+        "LayerNorm": te_layernorm_bwd_triton if use_layernorm_triton else tex.layernorm_bwd,  # pylint: disable=possibly-used-before-assignment
+        "RMSNorm": te_rmsnorm_bwd_triton if use_rmsnorm_triton else tex.rmsnorm_bwd,  # pylint: disable=possibly-used-before-assignment
     }
 
     if forward:

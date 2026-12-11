@@ -105,7 +105,7 @@ void rmsnorm_fwd(const Tensor &x, const Tensor &gamma, const float epsilon, Tens
     // TODO: add check for GPU ARCH
     norm_backend = NVTE_Norm_Backend::Cudnn;
     gamma_in_weight_dtype = use_zero_centered_gamma_in_weight_dtype();
-  } else
+  } else  // NOLINT(readability/braces)
 #endif
   {
     norm_backend = NVTE_Norm_Backend::Te;
@@ -199,7 +199,7 @@ void rmsnorm_bwd(const Tensor &dz, const Tensor &x, const Tensor &rsigma, const 
     // TODO: add check for GPU ARCH
     norm_backend = NVTE_Norm_Backend::Cudnn;
     gamma_in_weight_dtype = use_zero_centered_gamma_in_weight_dtype();
-  } else
+  } else  // NOLINT(readability/braces)
 #endif
   {
     norm_backend = NVTE_Norm_Backend::Te;

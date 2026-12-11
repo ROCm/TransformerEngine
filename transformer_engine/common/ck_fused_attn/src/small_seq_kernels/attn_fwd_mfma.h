@@ -121,18 +121,18 @@ __global__ void fmha_fwd_mfma_kernel(
 
         if(qr < actual_q && head_base + load_head < head_num)
         {
-            const T* q_src = Q + ((size_t)(q_offset + qr) * head_num + head_base) * head_dim;
-            *(bf16x8*)(&Q_lds[q_lds_offset + load_lds_off]) = load_cvt_bf16x8(q_src + load_idx);
+            const T* q_src = Q + (static_cast<size_t>(q_offset + qr) * head_num + head_base) * head_dim;
+            *reinterpret_cast<bf16x8*>(&Q_lds[q_lds_offset + load_lds_off]) = load_cvt_bf16x8(q_src + load_idx);
         }
         else
         {
-            *(bf16x8*)(&Q_lds[q_lds_offset + load_lds_off]) = bf16x8{0, 0, 0, 0, 0, 0, 0, 0};
+            *reinterpret_cast<bf16x8*>(&Q_lds[q_lds_offset + load_lds_off]) = bf16x8{0, 0, 0, 0, 0, 0, 0, 0};
         }
     }
 
     // Online attention: fused QK^T → softmax → Attn×V per KV group of 4
-    float running_max[max_seq_q];
-    float running_sum[max_seq_q];
+    float running_max[max_seq_q];  // NOLINT(runtime/arrays)
+    float running_sum[max_seq_q];  // NOLINT(runtime/arrays)
     float v_acc[max_seq_q][num_dim_groups];
 
     #pragma unroll
@@ -157,16 +157,16 @@ __global__ void fmha_fwd_mfma_kernel(
         {
             const int kv_pos        = kv_base + kv;
             const int clamped_kv    = min(kv_pos, max(seq_kv - 1, 0));
-            const T* k_src          = K + ((size_t)(kv_offset + clamped_kv) * head_num + head_base) * head_dim;
+            const T* k_src          = K + (static_cast<size_t>(kv_offset + clamped_kv) * head_num + head_base) * head_dim;
             const int kv_lds_offset = kv * 16 * hd_pad;
 
             if(head_base + load_head < head_num)
             {
-                *(bf16x8*)(&KV_lds[kv_lds_offset + load_lds_off]) = load_cvt_bf16x8(k_src + load_idx);
+                *reinterpret_cast<bf16x8*>(&KV_lds[kv_lds_offset + load_lds_off]) = load_cvt_bf16x8(k_src + load_idx);
             }
             else
             {
-                *(bf16x8*)(&KV_lds[kv_lds_offset + load_lds_off]) = bf16x8{0, 0, 0, 0, 0, 0, 0, 0};
+                *reinterpret_cast<bf16x8*>(&KV_lds[kv_lds_offset + load_lds_off]) = bf16x8{0, 0, 0, 0, 0, 0, 0, 0};
             }
         }
 
@@ -287,12 +287,12 @@ __global__ void fmha_fwd_mfma_kernel(
 
             if(kv_pos < seq_kv && head_base + load_head < head_num)
             {
-                const T* v_src = V + ((size_t)(kv_offset + kv_pos) * head_num + head_base) * head_dim;
-                *(bf16x8*)(&KV_lds[kv_lds_offset + load_lds_off]) = load_cvt_bf16x8(v_src + load_idx);
+                const T* v_src = V + (static_cast<size_t>(kv_offset + kv_pos) * head_num + head_base) * head_dim;
+                *reinterpret_cast<bf16x8*>(&KV_lds[kv_lds_offset + load_lds_off]) = load_cvt_bf16x8(v_src + load_idx);
             }
             else
             {
-                *(bf16x8*)(&KV_lds[kv_lds_offset + load_lds_off]) = bf16x8{0, 0, 0, 0, 0, 0, 0, 0};
+                *reinterpret_cast<bf16x8*>(&KV_lds[kv_lds_offset + load_lds_off]) = bf16x8{0, 0, 0, 0, 0, 0, 0, 0};
             }
         }
 
@@ -352,7 +352,7 @@ __global__ void fmha_fwd_mfma_kernel(
                 for(int dg = 0; dg < num_dim_groups; dg++)
                 {
                     const int out_d = warp_dim_start + dg * 4 + mfma_tid;
-                    O[((size_t)(q_offset + m) * head_num + head_idx) * head_dim + out_d] =
+                    O[(static_cast<size_t>(q_offset + m) * head_num + head_idx) * head_dim + out_d] =
                         static_cast<T>(v_acc[m][dg]);
                 }
             }
@@ -371,7 +371,7 @@ struct AttnForwardMfmaKernelLauncher
 
     static size_t calc_workspace_size(int total_padded_q)
     {
-        return (size_t)total_padded_q * Config::head_num * Config::max_seq_kv * sizeof(T);
+        return static_cast<size_t>(total_padded_q) * Config::head_num * Config::max_seq_kv * sizeof(T);
     }
 
     static void run_attn_fwd_kernel(const T* Q,

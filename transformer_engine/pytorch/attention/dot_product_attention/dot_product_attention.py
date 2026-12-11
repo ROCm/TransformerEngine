@@ -14,6 +14,7 @@ import logging
 
 import torch
 import torch.nn.functional as F
+from torch.utils.cpp_extension import IS_HIP_EXTENSION
 from torch.fx.experimental.symbolic_shapes import guard_scalar
 from torch.nn.parameter import Parameter
 
@@ -68,8 +69,6 @@ from transformer_engine.pytorch.attention.dot_product_attention.backends import 
     FusedAttention,
     FlashAttention,
 )
-
-from torch.utils.cpp_extension import IS_HIP_EXTENSION
 
 
 # Setup Attention Logging

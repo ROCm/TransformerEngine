@@ -13,6 +13,7 @@ to the core directly; NN/NT layout normalization is handled by the wrapper.
 This module imports ``flydsl`` at import time and must therefore be imported
 lazily only after FlyDSL availability has been confirmed.
 """
+# pylint: disable=redefined-outer-name
 
 import functools
 
@@ -28,7 +29,7 @@ from flydsl.expr.typing import Vector as Vec
 # Transformer Engine-local FlyDSL utilities.
 from .exceptions import FlyDSLUnsupportedError
 from .gemm_common_utils import require_block_tiling, require_launch_size
-from .fp16_gemm_utils import (
+from .fp16_gemm_utils import (  # pylint: disable=redefined-builtin
     G2SLoader,
     S2RLoader,
     compute_global_swizzle,
@@ -149,7 +150,7 @@ def _compile_kernel(K: int, use_xcd_remap: bool = True, epilogue: str = "DEFAULT
     assert LOAD_PASSES_HALF == LOAD_PASSES_A_SUBTILE == LOAD_PASSES_B_SUBTILE
 
     @fx.struct
-    class SharedStorage:
+    class SharedStorage:  # pylint: disable=missing-class-docstring
         # Each logical 256x64 FP32 page is two independent 128x64 half-pages.
         # Store LDS as bytes so BufferCopyLDS128b sees i8 on both source and
         # destination. Each half-page remains exactly 16 KiB.
@@ -322,7 +323,7 @@ def _compile_kernel(K: int, use_xcd_remap: bool = True, epilogue: str = "DEFAULT
             # Accept the result attribute names exposed by the supported MLIR Python bindings.
             return getattr(op, "result", getattr(op, "res", op.results[0]))
 
-        def read_pinned_accumulator(acc_idx):
+        def read_pinned_accumulator(acc_idx):  # pylint: disable=unused-variable
             acc_pin = PIN_ACC_BASE + acc_idx * 4
             r0 = _inline_asm_i32(f"v_accvgpr_read_b32 $0, a[{acc_pin + 0}]", "=v")
             r1 = _inline_asm_i32(f"v_accvgpr_read_b32 $0, a[{acc_pin + 1}]", "=v")
@@ -451,7 +452,7 @@ def _compile_kernel(K: int, use_xcd_remap: bool = True, epilogue: str = "DEFAULT
             pinned_mfma(acc_base + 2, a_frag, b2)
             pinned_mfma(acc_base + 3, a_frag, b3)
 
-        def mfma_2n(acc_base, a_frag, b0, b1):
+        def mfma_2n(acc_base, a_frag, b0, b1):  # pylint: disable=unused-variable
             pinned_mfma(acc_base + 0, a_frag, b0)
             pinned_mfma(acc_base + 1, a_frag, b1)
 

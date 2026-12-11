@@ -43,8 +43,8 @@ rocm_cast_only_kernel(const IType *__restrict__ input,
     const float scale = (scale_ptr != nullptr) ? *scale_ptr : 1.0f;
     float amax = 0.0f;
 
-    const size_t stride = (size_t)gridDim.x * ROCM_CAST_BLOCK * ROCM_CAST_ELEMS;
-    size_t base = ((size_t)blockIdx.x * ROCM_CAST_BLOCK + threadIdx.x) * ROCM_CAST_ELEMS;
+    const size_t stride = static_cast<size_t>(gridDim.x) * ROCM_CAST_BLOCK * ROCM_CAST_ELEMS;
+    size_t base = (static_cast<size_t>(blockIdx.x) * ROCM_CAST_BLOCK + threadIdx.x) * ROCM_CAST_ELEMS;
 
     for (; base+ROCM_CAST_ELEMS <= total_elems; base += stride) {
         IVec in[LOADS];
@@ -76,7 +76,7 @@ rocm_cast_only_kernel(const IType *__restrict__ input,
                     static_cast<float>(in[l3].val[j3]) * scale);
                 memcpy(&out[e / NVEC_OUT].val[e % NVEC_OUT], &packed, 4);
             }
-        } else
+        } else  // NOLINT(readability/braces)
 #endif  // #ifdef HAS_PACK_4xFLOAT8
         {
 #pragma unroll
@@ -150,7 +150,7 @@ inline void rocm_cast_only(const Tensor &input, const Tensor &noop,
               constexpr size_t ELEMS_PER_BLK = ROCM_CAST_BLOCK * ROCM_CAST_ELEMS;
               const bool oversubscribe = sizeof(InputType) <= 2 && total >= (1u << 27);
               const size_t max_blks = oversubscribe ? cu_count * 2 : cu_count;
-              const int nblk = (int)(std::min((total + ELEMS_PER_BLK - 1) / ELEMS_PER_BLK, max_blks));
+              const int nblk = static_cast<int>(std::min((total + ELEMS_PER_BLK - 1) / ELEMS_PER_BLK, max_blks));
 
               hipLaunchKernelGGL(
                   (rocm_cast_only_kernel<InputType, OutputType>),

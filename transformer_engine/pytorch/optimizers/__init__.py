@@ -25,11 +25,9 @@ from .multi_tensor_apply import MultiTensorApply, multi_tensor_applier
 
 if IS_HIP_EXTENSION:
     import torch
-    from transformer_engine_torch import (
-        multi_tensor_scale as _multi_tensor_scale,
-        multi_tensor_l2norm as _multi_tensor_l2norm,
-        multi_tensor_unscale_l2norm as _multi_tensor_unscale_l2norm,
-    )
+    _multi_tensor_scale = multi_tensor_scale
+    _multi_tensor_l2norm = multi_tensor_l2norm
+    _multi_tensor_unscale_l2norm = multi_tensor_unscale_l2norm
 
     def _is_single_tensor_list(tensor_lists: list[list[torch.Tensor]], expected_lists: int) -> bool:
         return len(tensor_lists) == expected_lists and all(len(tensor_list) == 1 for tensor_list in tensor_lists)
@@ -41,7 +39,8 @@ if IS_HIP_EXTENSION:
         noop_flag_buffer.add_(condition.to(dtype=noop_flag_buffer.dtype, device=noop_flag_buffer.device))
 
 
-    def multi_tensor_scale(chunk_size, noop_flag_buffer, tensor_lists, scale):
+    def multi_tensor_scale(chunk_size, noop_flag_buffer, tensor_lists, scale):  # pylint: disable=function-redefined
+        """Scale tensors; uses torch ops for a single tensor pair, else the TE kernel."""
         if _is_single_tensor_list(tensor_lists, 2) and (
             noop_flag_buffer is None or noop_flag_buffer.numel() == 0
         ):
@@ -52,7 +51,8 @@ if IS_HIP_EXTENSION:
         return _multi_tensor_scale(chunk_size, noop_flag_buffer, tensor_lists, scale)
 
 
-    def multi_tensor_l2norm(chunk_size, noop_flag_buffer, tensor_lists, per_tensor):
+    def multi_tensor_l2norm(chunk_size, noop_flag_buffer, tensor_lists, per_tensor):  # pylint: disable=function-redefined
+        """L2 norm; uses torch ops for a single tensor, else the TE kernel."""
         if _is_single_tensor_list(tensor_lists, 1):
             input_tensor = tensor_lists[0][0]
             norm = torch.empty((), device=input_tensor.device, dtype=torch.float32)
@@ -64,7 +64,8 @@ if IS_HIP_EXTENSION:
         return _multi_tensor_l2norm(chunk_size, noop_flag_buffer, tensor_lists, per_tensor)
 
 
-    def multi_tensor_unscale_l2norm(chunk_size, noop_flag_buffer, tensor_lists, inv_scale, per_tensor):
+    def multi_tensor_unscale_l2norm(chunk_size, noop_flag_buffer, tensor_lists, inv_scale, per_tensor):  # pylint: disable=function-redefined
+        """Unscaled L2 norm; uses torch ops for a single tensor, else the TE kernel."""
         if _is_single_tensor_list(tensor_lists, 1):
             input_tensor = tensor_lists[0][0]
             scaled_norm = torch.empty((), device=input_tensor.device, dtype=torch.float32)

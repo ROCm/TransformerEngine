@@ -18,8 +18,7 @@
     do                                                                                     \
     {                                                                                      \
         hipError_t err = call;                                                             \
-        if(err != hipSuccess)                                                              \
-        {                                                                                  \
+        if(err != hipSuccess) {                                                            \
             printf("HIP error %s:%d: '%s'\n", __FILE__, __LINE__, hipGetErrorString(err)); \
             exit(1);                                                                       \
         }                                                                                  \

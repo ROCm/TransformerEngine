@@ -459,8 +459,10 @@ __device__ __forceinline__ __nv_fp4x4_e2m1 cvt_fp32_to_fp4_4x_with_stochastic_ro
 #pragma unroll
     for (int i = 0; i < 4; ++i) {
       const float av = fminf(fabsf(vals[i]), 6.0f);
-      const int fi = int(av >= 0.5f) + int(av >= 1.0f) + int(av >= 1.5f) +
-                     int(av >= 2.0f) + int(av >= 3.0f) + int(av >= 4.0f) + int(av >= 6.0f);
+      const int fi = static_cast<int>(av >= 0.5f) + static_cast<int>(av >= 1.0f) +
+                     static_cast<int>(av >= 1.5f) + static_cast<int>(av >= 2.0f) +
+                     static_cast<int>(av >= 3.0f) + static_cast<int>(av >= 4.0f) +
+                     static_cast<int>(av >= 6.0f);
       const int ci = min(fi + 1, 7);
       const float gap = kV[ci] - kV[fi];
       const float frac = (gap > 0.0f) ? (av - kV[fi]) / gap : 0.0f;

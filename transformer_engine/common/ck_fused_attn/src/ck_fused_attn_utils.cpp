@@ -95,8 +95,7 @@ std::ostream* get_ck_log_stream() {
       if (!log_dir_str.empty() && log_dir_str != "0") {
         if (log_dir_str == "1") {
           log_stream = &std::cout;
-        }
-        else if (open_ck_fused_attn_log_file(log_file, "ck_fused_attn", log_dir_str)) {
+        } else if (open_ck_fused_attn_log_file(log_file, "ck_fused_attn", log_dir_str)) {
           log_stream = &log_file;
         }
       }

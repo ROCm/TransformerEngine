@@ -13,10 +13,10 @@ and collective operations.
 """
 from contextlib import contextmanager
 from dataclasses import dataclass
-from packaging import version
 from typing import Callable, Optional
 import warnings
 
+from packaging import version
 import jax
 import jax.numpy as jnp
 from jax.interpreters import pxla

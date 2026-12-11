@@ -12,6 +12,7 @@ import warnings
 from typing import Any, Dict, Optional, Tuple, Union
 
 import torch
+from torch.utils.cpp_extension import IS_HIP_EXTENSION
 import transformer_engine_torch as tex
 from transformer_engine.common.recipe import Float8BlockScaling, Recipe
 from .storage.float8_blockwise_tensor_storage import (
@@ -23,8 +24,6 @@ from ..dynamo import register_value_opaque_quantizer
 from ._quantization_helpers import _IdentityFunc, safe_quantized_repr
 from ..constants import DType
 from ..utils import devices_match, round_up_to_nearest_multiple
-
-from torch.utils.cpp_extension import IS_HIP_EXTENSION
 
 aten = torch.ops.aten
 

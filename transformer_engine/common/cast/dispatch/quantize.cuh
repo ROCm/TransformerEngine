@@ -117,7 +117,7 @@ void quantize_fwd_helper(const NVTETensor input, NVTETensor output,
 #ifdef __HIP_PLATFORM_AMD__
         if constexpr (!IS_ACT) {
           fp8::rocm_cast_only(*input_tensor, *noop_tensor, output_tensor, stream);
-        } else
+        } else  // NOLINT(readability/braces)
 #endif
         {
           fp8::quantize</*IS_DBIAS=*/false, /*IS_DACT=*/false, IS_ACT, ParamOP, OP>(

@@ -68,7 +68,7 @@ def _num_xcds():
 def _chiplet_transform_chunked(
     pid,
     NUM_SMS: tl.constexpr,
-    NUM_XCDS: tl.constexpr,
+    NUM_XCDS: tl.constexpr,  # pylint: disable=redefined-outer-name
     CHUNK_SIZE: tl.constexpr,
 ):
     if pid > (NUM_SMS // (NUM_XCDS * CHUNK_SIZE)) * (NUM_XCDS * CHUNK_SIZE):
@@ -178,7 +178,7 @@ def _prune_fwd_by_k(configs, named_args, **kwargs):
     return [c for c in configs if K % c.kwargs["BLOCK_SIZE_K"] == 0]
 
 
-def _prune_vark_by_pad(configs, named_args, **kwargs):
+def _prune_vark_by_pad(configs, named_args, **kwargs):  # pylint: disable=unused-argument
     """Keep the current arch's configs; drop BLOCK_K=256 unless every padded group
     length is 256-divisible (can256)."""
     is_gfx1250 = get_device_compute_capability() == (12, 5)
@@ -237,7 +237,7 @@ def _grouped_mxfp4_persistent_gemm_kernel(
     BLOCK_SIZE_K: tl.constexpr,  # logical K per iter
     GROUP_SIZE_M: tl.constexpr,
     NUM_SMS: tl.constexpr,
-    NUM_XCDS: tl.constexpr,
+    NUM_XCDS: tl.constexpr,  # pylint: disable=redefined-outer-name
     CHUNK_SIZE: tl.constexpr,
     CACHE_MODIFIER: tl.constexpr,
     VEC: tl.constexpr,
@@ -325,7 +325,7 @@ def _grouped_mxfp4_persistent_gemm_kernel(
 
         acc = tl.zeros((BLOCK_SIZE_M, BLOCK_SIZE_N), dtype=tl.float32)
         loop_k = K // BLOCK_SIZE_K
-        for ki in range(0, loop_k):
+        for ki in range(0, loop_k):  # pylint: disable=unused-variable
             a = tl.load(tl.multiple_of(A_BASE, (1, 16)), cache_modifier=CACHE_MODIFIER)  # (BM, BK_A)
             b = tl.load(tl.multiple_of(B_BASE, (16, 1)), cache_modifier=CACHE_MODIFIER)  # (BK_B, BN)
             if SCALE_TRANSPOSED:
@@ -554,7 +554,7 @@ def _grouped_mxfp4_variable_k_gemm_kernel(
     G,
     OUT_M,
     OUT_N,
-    can256,  # 1 if every padded group length is 256-divisible (autotune key only)
+    can256,  # 1 if every padded group length is 256-divisible (autotune key only)  # pylint: disable=unused-argument
     stride_lm,
     stride_lk,  # along packed M bytes
     stride_rm,
@@ -571,7 +571,7 @@ def _grouped_mxfp4_variable_k_gemm_kernel(
     BLOCK_SIZE_K: tl.constexpr,  # logical reduction over M_g
     GROUP_SIZE_M: tl.constexpr,
     NUM_SMS: tl.constexpr,
-    NUM_XCDS: tl.constexpr,
+    NUM_XCDS: tl.constexpr,  # pylint: disable=redefined-outer-name
     CHUNK_SIZE: tl.constexpr,
     CACHE_MODIFIER: tl.constexpr,
     VEC: tl.constexpr,

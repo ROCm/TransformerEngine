@@ -185,7 +185,7 @@ void CheckScaleTensorShape(const Tensor &t, std::string_view name) {
       }
     }
 #ifdef __HIP_PLATFORM_AMD__
-    else if (t.scaling_mode == NVTE_MXFP4_1D_SCALING) {
+    else if (t.scaling_mode == NVTE_MXFP4_1D_SCALING) {  // NOLINT(readability/braces)
       const size_t row_alignment = 256;
       const size_t col_alignment = 8;
 

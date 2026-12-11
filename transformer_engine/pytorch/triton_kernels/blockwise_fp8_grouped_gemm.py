@@ -5,6 +5,9 @@
 # Blockwise FP8 grouped GEMM Triton kernels (MoE), adapted from AMD Primus-Turbo
 # (primus_turbo/triton/grouped_gemm/grouped_gemm_fp8_kernel.py).
 
+"""Triton persistent grouped GEMM for blockwise-scaled FP8 operands."""
+# pylint: disable=missing-function-docstring
+
 import torch
 import triton
 import triton.language as tl
@@ -261,7 +264,7 @@ def _grouped_blockwise_fp8_persistent_gemm_kernel(
     BLOCK_SIZE_K: tl.constexpr,
     GROUP_SIZE_M: tl.constexpr,
     NUM_SMS: tl.constexpr,
-    NUM_XCDS: tl.constexpr,
+    NUM_XCDS: tl.constexpr,  # pylint: disable=redefined-outer-name
     CHUNK_SIZE: tl.constexpr,
     EVEN_K: tl.constexpr,
     CACHE_MODIFIER: tl.constexpr,
@@ -621,7 +624,7 @@ def _grouped_blockwise_fp8_variable_k_gemm_kernel(
     BLOCK_SIZE_K: tl.constexpr,
     GROUP_SIZE_M: tl.constexpr,
     NUM_SMS: tl.constexpr,
-    NUM_XCDS: tl.constexpr,
+    NUM_XCDS: tl.constexpr,  # pylint: disable=redefined-outer-name
     CHUNK_SIZE: tl.constexpr,
     CACHE_MODIFIER: tl.constexpr,
     ACCUMULATE: tl.constexpr,

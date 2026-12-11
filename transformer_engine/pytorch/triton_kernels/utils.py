@@ -1,6 +1,9 @@
 # Copyright (c) 2025-2026, Advanced Micro Devices, Inc. All rights reserved.
 # License for AMD contributions = MIT. See LICENSE for more information
 
+"""Utility helpers for the Triton kernels (SM margins, grid sizing, autotune settings)."""
+# pylint: disable=missing-function-docstring
+
 import os
 from functools import cache
 import torch
@@ -63,8 +66,8 @@ def num_programs(x, sm_margin=None):
 
 def block_size(x, norm="layer"):
     max_fused_size = (65536 if norm=="rms" else 16384) // x.element_size()
-    block_size = min(max_fused_size, triton.next_power_of_2(x.shape[1]))
-    return block_size
+    _block_size = min(max_fused_size, triton.next_power_of_2(x.shape[1]))
+    return _block_size
 
 
 def use_blocked(x):
@@ -79,7 +82,7 @@ def make_ln_out(ln_out, quantizer=None, input_shape=None, out_dtype=torch.float3
             return torch.empty(input_shape, dtype=out_dtype, device='cuda')
         return quantizer.make_empty(input_shape, dtype=out_dtype)
 
-    # TODO: revisit the logic here, whether we should create dequantized/higher precision based on quantizer or quantized tensor type
+    # TODO: revisit the logic here, whether we should create dequantized/higher precision based on quantizer or quantized tensor type  # pylint: disable=fixme
 
     # TODO(micky774): Remove when kernels properly support MXFP8 as a fused operation
     if isinstance(ln_out, MXFP8Tensor):
@@ -88,7 +91,7 @@ def make_ln_out(ln_out, quantizer=None, input_shape=None, out_dtype=torch.float3
     if isinstance(quantizer, (MXFP8Quantizer, MXFP4Quantizer)):
         return torch.empty(input_shape, dtype=out_dtype, device='cuda')
 
-    # TODO: remove when triton kernels support fp8 current scaling
+    # TODO: remove when triton kernels support fp8 current scaling  # pylint: disable=fixme
     if isinstance(quantizer, Float8CurrentScalingQuantizer):
         return torch.empty(input_shape, dtype=out_dtype, device='cuda')
 

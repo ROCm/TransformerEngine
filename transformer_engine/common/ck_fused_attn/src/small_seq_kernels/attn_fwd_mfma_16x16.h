@@ -120,12 +120,12 @@ __global__ void fmha_fwd_mfma_16x16_kernel(
         {
             if(r < actual_q)
             {
-                const T* q_src = Q + ((size_t)(q_offset + r) * head_num + head_idx) * head_dim;
-                *(bf16x8*)(&Q_lds[r * hd_pad + col]) = load_cvt_bf16x8_16(q_src + col);
+                const T* q_src = Q + (static_cast<size_t>(q_offset + r) * head_num + head_idx) * head_dim;
+                *reinterpret_cast<bf16x8*>(&Q_lds[r * hd_pad + col]) = load_cvt_bf16x8_16(q_src + col);
             }
             else
             {
-                *(bf16x8*)(&Q_lds[r * hd_pad + col]) = bf16x8{0, 0, 0, 0, 0, 0, 0, 0};
+                *reinterpret_cast<bf16x8*>(&Q_lds[r * hd_pad + col]) = bf16x8{0, 0, 0, 0, 0, 0, 0, 0};
             }
         }
     }
@@ -140,12 +140,12 @@ __global__ void fmha_fwd_mfma_16x16_kernel(
         {
             if(r < seq_kv)
             {
-                const T* k_src = K + ((size_t)(kv_offset + r) * head_num + head_idx) * head_dim;
-                *(bf16x8*)(&KV_lds[r * hd_pad + col]) = load_cvt_bf16x8_16(k_src + col);
+                const T* k_src = K + (static_cast<size_t>(kv_offset + r) * head_num + head_idx) * head_dim;
+                *reinterpret_cast<bf16x8*>(&KV_lds[r * hd_pad + col]) = load_cvt_bf16x8_16(k_src + col);
             }
             else
             {
-                *(bf16x8*)(&KV_lds[r * hd_pad + col]) = bf16x8{0, 0, 0, 0, 0, 0, 0, 0};
+                *reinterpret_cast<bf16x8*>(&KV_lds[r * hd_pad + col]) = bf16x8{0, 0, 0, 0, 0, 0, 0, 0};
             }
         }
     }
@@ -153,7 +153,7 @@ __global__ void fmha_fwd_mfma_16x16_kernel(
     __syncthreads();
 
     // QK^T via MFMA (all 4 warps redundant)
-    float attn_weight[q_tiles * kv_tiles * 4];
+    float attn_weight[q_tiles * kv_tiles * 4];  // NOLINT(runtime/arrays)
 
     #pragma unroll
     for(int qt = 0; qt < q_tiles; qt++)
@@ -243,7 +243,7 @@ __global__ void fmha_fwd_mfma_16x16_kernel(
             float lse_row = (row_sum != 0.0f) ? (row_max + logf(row_sum)) : -INFINITY;
             if(lane_col == 0 && q_row < actual_q)
             {
-                softmax_lse[((size_t)(q_offset + q_row) * head_num + head_idx)] = lse_row;
+                softmax_lse[(static_cast<size_t>(q_offset + q_row) * head_num + head_idx)] = lse_row;
             }
 
             // Normalize and apply dropout; a row without keys keeps zero weights
@@ -297,12 +297,12 @@ __global__ void fmha_fwd_mfma_16x16_kernel(
         {
             if(r < seq_kv)
             {
-                const T* v_src = V + ((size_t)(kv_offset + r) * head_num + head_idx) * head_dim;
-                *(bf16x8*)(&KV_lds[r * hd_pad + v_col]) = load_cvt_bf16x8_16(v_src + v_col);
+                const T* v_src = V + (static_cast<size_t>(kv_offset + r) * head_num + head_idx) * head_dim;
+                *reinterpret_cast<bf16x8*>(&KV_lds[r * hd_pad + v_col]) = load_cvt_bf16x8_16(v_src + v_col);
             }
             else
             {
-                *(bf16x8*)(&KV_lds[r * hd_pad + v_col]) = bf16x8{0, 0, 0, 0, 0, 0, 0, 0};
+                *reinterpret_cast<bf16x8*>(&KV_lds[r * hd_pad + v_col]) = bf16x8{0, 0, 0, 0, 0, 0, 0, 0};
             }
         }
     }
@@ -355,7 +355,7 @@ __global__ void fmha_fwd_mfma_16x16_kernel(
                     int q_row = qt * 16 + lane_row * 4 + i;
                     if(q_row < actual_q)
                     {
-                        O[((size_t)(q_offset + q_row) * head_num + head_idx) * head_dim + dim_idx + lane_col] =
+                        O[(static_cast<size_t>(q_offset + q_row) * head_num + head_idx) * head_dim + dim_idx + lane_col] =
                             static_cast<T>(acc[i]);
                     }
                 }
@@ -379,7 +379,7 @@ struct AttnForwardMfma16x16KernelLauncher
     /// Per-(padded Q row, head) softmax log-sum-exp (float), FA2-compatible aux.
     static size_t calc_workspace_size(int total_padded_q)
     {
-        return (size_t)total_padded_q * Config::head_num * sizeof(float);
+        return static_cast<size_t>(total_padded_q) * Config::head_num * sizeof(float);
     }
 
     static void run_attn_fwd_kernel(const T* Q,

@@ -280,7 +280,7 @@ def _compile_kernel(
     a_transpose_read = layout == "NT"
     b_transpose_read = layout in ("NN", "NT")
 
-    BLOCK_M, BLOCK_N, BLOCK_K = _BLOCK_M, _BLOCK_N, _BLOCK_K
+    BLOCK_M, BLOCK_N, BLOCK_K = _BLOCK_M, _BLOCK_N, _BLOCK_K  # pylint: disable=redefined-outer-name
 
     fp8_input_types = {
         torch.float8_e4m3fn: (fx.Float8E4M3FN, 0),
@@ -361,7 +361,7 @@ def _compile_kernel(
         def _a_global_base(k_base, subtile, c_m, bx_m_idx):
             return k_base * fx.Index(c_m) + bx_m_idx + fx.Index(subtile * (BLOCK_M // 2))
 
-        def _load_a_half(
+        def _load_a_half(  # pylint: disable=unused-argument
             load_transposed_frag_half,
             load_frag_half_at_byte_base,
             lds_a,
@@ -480,7 +480,7 @@ def _compile_kernel(
             return fx.Int32(0), fx.Int32(0)
 
     @fx.struct
-    class SharedStorage:
+    class SharedStorage:  # pylint: disable=missing-class-docstring
         # Each logical 256x128 page is two independent 128x128 half-pages.
         # The hot loop refills one 16-byte pass of one half-page at a time.
         a0_0: fx.Array[a_fx_dtype, LDS_ELEMS_HALF, 16]
@@ -690,7 +690,7 @@ def _compile_kernel(
             return getattr(op, "result", getattr(op, "res", op.results[0]))
 
         def _to_raw_inline_asm_operand(value):
-            # TODO: Replace arith._to_raw once FlyDSL exposes a supported public
+            # TODO: Replace arith._to_raw once FlyDSL exposes a supported public  # pylint: disable=fixme
             # API for passing wrapped values to llvm.InlineAsmOp. _to_raw is
             # deprecated, but remains heavily used internally by FlyDSL.
             return arith._to_raw(value)
@@ -983,7 +983,7 @@ def _compile_kernel(
         zero_pinned_accumulators()
 
         def load_b_subtile_ni_regs(lds_b, scale_tile, sn, ni):
-            subtile_n_idx = reg_subtile_n_idx0 + fx.Index(sn * 2)
+            subtile_n_idx = reg_subtile_n_idx0 + fx.Index(sn * 2)  # pylint: disable=unused-variable
             b_scales = scale_tile[2] if sn == 0 else scale_tile[3]
 
             b_ni = _load_b_ni(
@@ -1005,7 +1005,7 @@ def _compile_kernel(
             return b0, b1, b2, b3, bs0, bs1, bs2, bs3
 
         def load_a_subtile_mi_half(lds_a, sm, mi, half):
-            subtile_m_idx = reg_subtile_m_idx0 + fx.Index(sm * 2)
+            subtile_m_idx = reg_subtile_m_idx0 + fx.Index(sm * 2)  # pylint: disable=unused-variable
 
             return _load_a_half(
                 load_transposed_frag_half,

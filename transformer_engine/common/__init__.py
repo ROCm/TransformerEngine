@@ -341,7 +341,7 @@ def _get_sys_extension() -> str:
 def _cuda_runtime_major(cuda_runtime: ctypes.CDLL) -> Optional[int]:
     """Return the major version of the CUDA runtime loaded with Transformer Engine."""
 
-    runtime_version = ctypes.c_int()
+    runtime_version = ctypes.c_int(0)
     get_runtime_version = cuda_runtime.cudaRuntimeGetVersion
     get_runtime_version.argtypes = [ctypes.POINTER(ctypes.c_int)]
     get_runtime_version.restype = ctypes.c_int
@@ -485,6 +485,7 @@ te_rocm_build = None
 
 @functools.cache
 def is_fp8_fnuz():
+    """Return whether the TE core library uses the FNUZ FP8 formats (ROCm only)."""
     if te_rocm_build:
         _TE_LIB_CTYPES.nvte_uses_fp8_fnuz.restype = ctypes.c_bool
         return _TE_LIB_CTYPES.nvte_uses_fp8_fnuz()
@@ -588,12 +589,12 @@ if "NVTE_PROJECT_BUILDING" not in os.environ or bool(int(os.getenv("NVTE_RELEASE
             for rocm_path in (os.getenv("ROCM_PATH"), "/opt/rocm/core", "/opt/rocm"):
                 if rocm_path and os.path.exists(os.path.join(rocm_path, ".info/version")):
                     break
-            with open(os.path.join(rocm_path, ".info/version"), "r") as f:
-                rocm_version= f.read().strip().split('.')[:2]
+            with open(os.path.join(rocm_path, ".info/version"), "r", encoding="utf-8") as version_file:
+                rocm_version= version_file.read().strip().split('.')[:2]
 
             # Get ROCm version from the build info file
-            with open(Path(transformer_engine.__path__[0]).parent / "transformer_engine" / "build_info.txt", 'r') as f:
-                build_info = f.read().split('\n')
+            with open(Path(transformer_engine.__path__[0]).parent / "transformer_engine" / "build_info.txt", 'r', encoding="utf-8") as info_file:
+                build_info = info_file.read().split('\n')
             build_rocm_version = list(filter(lambda f: f.startswith("ROCM_VERSION:"), build_info))
             if build_rocm_version:
                 build_rocm_version = build_rocm_version[0].split(":")[1].strip().split('.')[:2]
