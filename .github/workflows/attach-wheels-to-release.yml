@@ -63,7 +63,7 @@ jobs:
       ngc-images: ${{ steps.check_for_ngc_images.outputs.IMAGES }}
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Build release matrix
         id: matrix
@@ -96,7 +96,7 @@ jobs:
 
       - name: Get Release with tag
         id: get_current_release
-        uses: joutvhu/get-release@9a8271732adc3299a22f8ad09b0a67eb3aa836ac
+        uses: joutvhu/get-release@8c3531bba0d249f5e7c3d7e1954d34db9edf2a90
         if: ${{ github.event_name == 'workflow_dispatch' }}
         with:
           tag_name: ${{ inputs.release-version }}
@@ -138,7 +138,7 @@ jobs:
       matrix: ${{ fromJson(needs.pre-flight.outputs.build-wheel-matrix) }}
     steps:
       - name: 'Checkout'
-        uses: actions/checkout@v3
+        uses: actions/checkout@v7
 
       - name: 'Build PyTorch Wheel'
         uses: ./.github/actions/build-pytorch-wheel
@@ -178,7 +178,7 @@ jobs:
         container-image: ${{ fromJson(needs.pre-flight.outputs.ngc-images) }}
     steps:
       - name: 'Checkout'
-        uses: actions/checkout@v3
+        uses: actions/checkout@v7
 
       - name: 'Build PyTorch Wheel'
         uses: ./.github/actions/build-pytorch-wheel

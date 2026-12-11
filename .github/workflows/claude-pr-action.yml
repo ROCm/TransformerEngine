@@ -241,7 +241,7 @@ jobs:
       # needed. Caveat: the merge ref only exists when the PR is mergeable;
       # if it's missing/stale, the workflow will fail fast on checkout, which
       # is the right behavior for an unreviewable PR.
-      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd  # v6.0.2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           ref: refs/pull/${{ env.PR_NUMBER }}/merge
 
@@ -318,7 +318,7 @@ jobs:
         id: review
         if: env.ACTION == 'review'
         timeout-minutes: 30
-        uses: anthropics/claude-code-action@dde2242db6af13460b916652159b6ba19a598f30  # v1.0.120
+        uses: anthropics/claude-code-action@8691f69327002595490e21392d8cf8d0308763df  # v1.0.294
         env:
           # Same token is exposed to the model's `gh` subprocess so it can
           # comment on the PR. Mirrors the `github_token:` input below.
@@ -428,7 +428,7 @@ jobs:
         id: summary
         if: env.ACTION == 'summary'
         timeout-minutes: 20
-        uses: anthropics/claude-code-action@dde2242db6af13460b916652159b6ba19a598f30  # v1.0.120
+        uses: anthropics/claude-code-action@8691f69327002595490e21392d8cf8d0308763df  # v1.0.294
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
@@ -517,7 +517,7 @@ jobs:
 
       - name: Upload Claude execution log
         if: always() && (steps.review.outputs.execution_file != '' || steps.summary.outputs.execution_file != '')
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         with:
           name: claude-${{ env.ACTION }}-pr${{ env.PR_NUMBER }}-log
           path: ${{ steps.review.outputs.execution_file || steps.summary.outputs.execution_file }}
