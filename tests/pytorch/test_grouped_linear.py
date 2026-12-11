@@ -355,7 +355,6 @@ def test_grouped_linear_accuracy(
             )
 
     if IS_HIP_EXTENSION and fp8 and recipe.mxfp8() and bias:
-        # Dense HipKittens handles MXFP8 bias (on gfx950, only for 256-aligned token counts).
         hipkittens_takes_all = (
             os.environ.get("NVTE_ROCM_USE_HIPBLASLT", "0") != "1"
             and os.environ.get("NVTE_ROCM_USE_HIPBLASLT_MXFP8", "0") != "1"

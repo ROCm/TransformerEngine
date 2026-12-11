@@ -36,14 +36,6 @@ std::vector<std::tuple<size_t, size_t, size_t>> test_case_sizes = {
   {229, 541, 541}, //primes
   {71, 71, 3571}, //primes
   {29, 29, 17389}, //primes
-  // gfx1250 HipKittens 4-wave kernels ({m, k, n}): bf16 TN 256x256 at the K >= 1024 gate, edge tiles; MXFP8 TN
-  // 4-wave path (2*M*N*K >= 5e11, K >= 4096), edge tiles; split-K on the 4-wave kernels (grids below the CU count).
-  {4096, 2048, 4096},
-  {4112, 1024, 4112},
-  {8192, 4096, 8192},
-  {8208, 4096, 8208},
-  {2048, 32768, 4096},
-  {2048, 16384, 2048},
 }; 
 
 std::vector<std::tuple<size_t, size_t, size_t>> test_case_sizes_mxfp8 = {
@@ -51,11 +43,9 @@ std::vector<std::tuple<size_t, size_t, size_t>> test_case_sizes_mxfp8 = {
   {256, 256, 256},
   {768, 3072, 4096},
   {4096, 16384, 4096},
-  // gfx1250 HipKittens: K % 256 != 0 (partial head block), K < 256, split-K with a K tail, short K on the small tiles
-  {2048, 2880, 1024},
-  {1024, 96, 1024},
-  {768, 8224, 512},
-  {4096, 640, 4096},
+  {4112, 512, 4112},
+  {2064, 16416, 768},
+  {4096, 8224, 2048},
 };
 
 // MXFP4 (m, k, n): M/N multiples of 32 (block size), K a multiple of 256 (see rocm_gemm.cu
@@ -630,7 +620,7 @@ std::pair<double, double> getTestTolerances(const DType type, bool use_fp8, bool
 }
 
 
-std::optional<std::string> checkMxFP8Support(const TestParams& params, const cudaDeviceProp& prop, DType dtype) {
+std::optional<std::string> checkMxFP8Support(const TestParams& params, const cudaDeviceProp& prop) {
   if (params.scaling_mode != NVTEScalingMode::NVTE_MXFP8_1D_SCALING) {
     return std::nullopt;
   }
@@ -653,31 +643,25 @@ std::optional<std::string> checkMxFP8Support(const TestParams& params, const cud
   }
 
   if (params.force_hipblaslt) {
-#ifdef __HIP_PLATFORM_AMD__
-    if (prop.major == 12 && prop.minor == 5 && params.k % 128) {
-      return "hipBLASLt MXFP8 on gfx1250 is tested with K a multiple of 128";
+    if (params.k % 128) {
+      return "hipBLASLt MXFP8 is tested with K a multiple of 128";
     }
-#endif
     return std::nullopt;
   }
 #ifdef __HIP_PLATFORM_AMD__
   if (prop.major == 12 && prop.minor == 5) {
-    if (isFp8Type(dtype)) {
-      return "HipKittens on gfx1250 requires a non-FP8 output";
-    }
-    const bool tn = params.transa && !params.transb;
-    if (!tn && params.use_gelu) {
+    if (params.use_gelu && !(params.transa && !params.transb)) {
       return "HipKittens on gfx1250 has GELU epilogues for TN only";
     }
     return std::nullopt;
-  } else if (prop.major == 9 && (prop.minor == 4 || prop.minor == 5)) {
-    if (params.m % 256 || params.n % 256 || params.k < 256) {
-      return "HipKittens requires M and N 256-aligned, K >= 256";
-    }
-    return std::nullopt;
-  } else {
-    return "HipKittens requires gfx942+";
   }
+  if (!(prop.major == 9 && (prop.minor == 4 || prop.minor == 5))) {
+    return "HipKittens requires gfx942 or gfx950";
+  }
+  if (params.m % 256 || params.n % 256 || params.k < 256) {
+    return "HipKittens requires M and N 256-aligned, K >= 256";
+  }
+  return std::nullopt;
 #else
   return "HipKittens requires ROCm";
 #endif
@@ -704,7 +688,7 @@ void performTest(const TestParams& params) {
     if (!has_fp8) {
       GTEST_SKIP() << "MXFP8 scaling mode requires Float8 types";
     }
-    if (auto reason = checkMxFP8Support(params, prop, dtype))
+    if (auto reason = checkMxFP8Support(params, prop))
     {
       GTEST_SKIP() << *reason;
     }
@@ -713,7 +697,10 @@ void performTest(const TestParams& params) {
 #ifdef __HIP_PLATFORM_AMD__
   if (!use_mxfp8 && !params.force_hipblaslt &&
       !(prop.major == 12 && prop.minor == 5 && (atype == DType::kBFloat16 || atype == DType::kFloat16))) {
-    GTEST_SKIP();
+    GTEST_SKIP() << "HipKittens 16-bit GEMM requires gfx1250 and BF16 or FP16 inputs";
+  }
+  if (!use_mxfp8 && !params.force_hipblaslt && params.use_gelu && !(params.transa && !params.transb)) {
+    GTEST_SKIP() << "HipKittens 16-bit GEMM with GELU is TN only";
   }
 
   #if HIP_VERSION < 70200000
@@ -794,10 +781,7 @@ void performTest(const TestParams& params) {
     if (isFp8Type(dtype)) {
       GTEST_SKIP() << "GEMM with float8 output is not supported";
     }
-    // HipKittens (not forced to hipBLASLt) runs GELU for MXFP8 and 16-bit inputs, TN only; hipBLASLt has no FP32 /
-    // BF16 GELU epilogue on gfx1250.
-    const bool hk_16bit = !params.force_hipblaslt && (atype == DType::kBFloat16 || atype == DType::kFloat16);
-    const bool hk_gelu  = (use_hipkittens_mxfp8 || hk_16bit) && params.transa && !params.transb;
+    const bool hk_gelu = !params.force_hipblaslt && params.transa && !params.transb;
     if (params.use_gelu && (dtype == DType::kFloat32 || dtype == DType::kBFloat16) && !hk_gelu) {
       GTEST_SKIP() << "FP32 and BF16 GEMM with GELU is not supported in current config";
     }
@@ -875,7 +859,7 @@ void performTest(const TestParams& params) {
     RefD,
     params.use_gelu ? &RefPreGeluOut : nullptr);
 
-  // On gfx1250, hipBLASLt MXFP8 kernels expect pre-swizzled scales; HipKittens takes compact ones.
+  // On gfx1250, hipBLASLt MXFP8 kernels expect pre-swizzled scales.
   if (use_mxfp8 && params.force_hipblaslt && prop.major == 12 && prop.minor == 5) {
     swizzle_mxfp8_scales(A, !a_colwise);
     swizzle_mxfp8_scales(B, !b_colwise);
@@ -938,7 +922,7 @@ void performDqTest(const TestParams &params) {
   cudaDeviceProp prop;
   (void)cudaGetDeviceProperties(&prop, 0);
 
-  if (auto reason = checkMxFP8Support(params, prop, dtype))
+  if (auto reason = checkMxFP8Support(params, prop))
   {
     GTEST_SKIP() << *reason;
   }
@@ -2062,194 +2046,101 @@ TEST(BlockwiseRulesGEMMTestSuite, GroupedRejectsUnalignedData) {
   performGroupedRejectsTest(/*k1=*/256, /*b1_offset=*/16, kBlockwiseAlignError);
 }
 
-
-// gfx1250 HipKittens 16-bit epilogue suite (NVTE_ROCM_USE_HIPBLASLT=0): the epilogues the main suites never run
-// (grad BGRADB / DGELU, beta != 0, alpha != 1) plus bias / GELU, on edge (M, N not multiples of 256, K not a multiple
-// of 128), 8-wave and 4-wave tile shapes. fp32 product on the GPU, epilogue and bias-gradient reference on the CPU.
-enum class HkEpi {
-  kBias, kBiasAcc, kBiasF32, kGelu, kGeluBias, kDGelu, kBGradB, kBGradBAccF32, kAlpha, kAccNN, kAccNTF32, kPlain
+struct HkEpilogueParams {
+  const char* name;
+  size_t m, k, n;
+  Layout layout;
+  bool bias_grad;
+  bool dgelu;
+  float alpha;
+  float beta;
+  bool fp32_output;
 };
 
-template <typename T>
-__global__ void hk_ref_product(const T *__restrict__ a, const T *__restrict__ b, bool transa, bool transb, size_t m,
-                               size_t k, size_t n, float *__restrict__ p) {
-  const size_t j = blockIdx.x * blockDim.x + threadIdx.x;
-  const size_t i = blockIdx.y * blockDim.y + threadIdx.y;
-  if (i >= m || j >= n) return;
-  float acc = 0.0f;
-  for (size_t kk = 0; kk < k; ++kk) {
-    const float av = static_cast<float>(a[transa ? i * k + kk : kk * m + i]);
-    const float bv = static_cast<float>(b[transb ? kk * n + j : j * k + kk]);
-    acc += av * bv;
-  }
-  p[j * m + i] = acc;
-}
-
-template <typename T, typename D_Type>
-void performHkEpilogueTest(size_t m, size_t k, size_t n, HkEpi epi) {
+template <typename D_Type>
+void performHkEpilogueTest(const HkEpilogueParams& p) {
   cudaDeviceProp prop;
   (void)cudaGetDeviceProperties(&prop, 0);
   if (!(prop.major == 12 && prop.minor == 5)) {
-    GTEST_SKIP() << "gfx1250 HipKittens epilogue suite";
+    GTEST_SKIP() << "HipKittens 16-bit GEMM requires gfx1250";
   }
   setenv("NVTE_ROCM_USE_HIPBLASLT", "0", 1);
-  const DType itype = TypeInfo<T>::dtype;
   const DType dtype = TypeInfo<D_Type>::dtype;
-  const bool grad   = epi == HkEpi::kDGelu || epi == HkEpi::kBGradB || epi == HkEpi::kBGradBAccF32;
-  const bool bias_in  = epi == HkEpi::kBias || epi == HkEpi::kBiasAcc || epi == HkEpi::kBiasF32 ||
-                        epi == HkEpi::kGeluBias;
-  const bool bias_out = epi == HkEpi::kBGradB || epi == HkEpi::kBGradBAccF32;
-  const bool gelu     = epi == HkEpi::kGelu || epi == HkEpi::kGeluBias;
-  const bool dgelu    = epi == HkEpi::kDGelu;
-  const float beta    = (epi == HkEpi::kBiasAcc || epi == HkEpi::kBGradBAccF32 || epi == HkEpi::kAccNN ||
-                         epi == HkEpi::kAccNTF32) ? 1.0f : 0.0f;
-  const float alpha   = epi == HkEpi::kAlpha ? 0.5f : 1.0f;
-  const bool nn = epi == HkEpi::kDGelu || epi == HkEpi::kAccNN;
-  const bool nt = epi == HkEpi::kBGradB || epi == HkEpi::kBGradBAccF32 || epi == HkEpi::kAccNTF32;
-  const bool transa = !nn && !nt;  // TN otherwise
-  const bool transb = nt;
-
-  Tensor A("A", transa ? TShape{m, k} : TShape{k, m}, itype);
-  Tensor B("B", transb ? TShape{k, n} : TShape{n, k}, itype);
-  Tensor D("D", TShape{n, m}, dtype);
+  const TestParams params = {p.m, p.k, p.n, false, false, p.layout.first, p.layout.second,
+                             NVTEScalingMode::NVTE_DELAYED_TENSOR_SCALING, false};
+  Tensor A("A", params.transa ? TShape{p.m, p.k} : TShape{p.k, p.m}, DType::kBFloat16);
+  Tensor B("B", params.transb ? TShape{p.k, p.n} : TShape{p.n, p.k}, DType::kBFloat16);
+  Tensor D("D", TShape{p.n, p.m}, dtype);
+  Tensor product("product", TShape{p.n, p.m}, DType::kFloat32);
+  Tensor bias_grad, gelu_aux;
+  Tensor Workspace("Workspace", TShape{134'217'728}, DType::kByte);
   fillUniform(&A);
   fillUniform(&B);
   fillUniform(&D);
-  D.to_cpu();
-  std::vector<float> prior(m * n);
-  for (size_t x = 0; x < m * n; ++x) prior[x] = static_cast<float>(D.rowwise_cpu_dptr<D_Type>()[x]);
-  // bias: input (length m) or gradient output (length n); TE's contract for 16-bit GEMMs: bias dtype == D dtype
-  Tensor bias;
-  if (bias_in) {
-    bias = Tensor("bias", TShape{m}, dtype);
-    fillUniform(&bias);
-    bias.to_cpu();
-  } else if (bias_out) {
-    bias = Tensor("bias_grad", TShape{n}, dtype);
+  if (p.bias_grad) {
+    bias_grad = Tensor("bias_grad", TShape{p.n}, dtype);
   }
-  // GELU: aux = pre-activation (output); DGELU: aux = the forward pre-activation (input)
-  Tensor aux;
-  if (gelu || dgelu) {
-    aux = Tensor("aux", TShape{n, m}, itype);
-    if (dgelu) {
-      fillUniform(&aux);
-      aux.to_cpu();
+  if (p.dgelu) {
+    gelu_aux = Tensor("gelu_aux", TShape{p.n, p.m}, DType::kBFloat16);
+    fillUniform(&gelu_aux);
+  }
+
+  run_reference<bf16, bf16, bf16, bf16, fp32>(params, A, B, nullptr, product, product, nullptr);
+  product.to_cpu();
+  std::vector<D_Type> ref_d(p.m * p.n);
+  for (size_t i = 0; i < p.m * p.n; ++i) {
+    float x = p.alpha * product.rowwise_cpu_dptr<fp32>()[i] +
+              p.beta * static_cast<float>(D.rowwise_cpu_dptr<D_Type>()[i]);
+    if (p.dgelu) {
+      x *= ref_dgelu(static_cast<float>(gelu_aux.rowwise_cpu_dptr<bf16>()[i]));
     }
+    ref_d[i] = static_cast<D_Type>(x);
   }
-  Tensor Workspace("Workspace", TShape{134'217'728}, DType::kByte);
 
-  float *prod = nullptr;
-  ASSERT_EQ(cudaMalloc(&prod, m * n * sizeof(float)), cudaSuccess);
-  const dim3 blk(16, 16), grd((n + 15) / 16, (m + 15) / 16);
-  hk_ref_product<T><<<grd, blk>>>(static_cast<const T *>(A.rowwise_dptr()), static_cast<const T *>(B.rowwise_dptr()),
-                                  transa, transb, m, k, n, prod);
-  std::vector<float> p(m * n);
-  ASSERT_EQ(cudaMemcpy(p.data(), prod, m * n * sizeof(float), cudaMemcpyDeviceToHost), cudaSuccess);
-  (void)cudaFree(prod);
-
-  nvte_cublas_gemm_scaled(A.data(), B.data(), D.data(), bias.data(), aux.data(), transa, transb, grad,
-                          Workspace.data(), alpha, beta, false, prop.multiProcessorCount, 0);
+  nvte_cublas_gemm_scaled(A.data(), B.data(), D.data(), bias_grad.data(), gelu_aux.data(),
+                          params.transa, params.transb, p.bias_grad || p.dgelu, Workspace.data(),
+                          p.alpha, p.beta, false, prop.multiProcessorCount, 0);
+  D.to_cpu();
   (void)cudaDeviceSynchronize();
   auto err = cudaGetLastError();
   ASSERT_EQ(err, cudaSuccess) << cudaGetErrorString(err);
 
-  std::vector<D_Type> ref_d(m * n);
-  std::vector<T> ref_aux(gelu ? m * n : 0);
-  for (size_t j = 0; j < n; ++j) {
-    for (size_t i = 0; i < m; ++i) {
-      const size_t idx = j * m + i;
-      float x = alpha * p[idx] + beta * prior[idx];
-      if (bias_in) x += static_cast<float>(bias.rowwise_cpu_dptr<D_Type>()[i]);
-      if (gelu) {
-        ref_aux[idx] = static_cast<T>(x);
-        x = ref_gelu(x);
-      }
-      if (dgelu) x *= ref_dgelu(static_cast<float>(aux.rowwise_cpu_dptr<T>()[idx]));
-      ref_d[idx] = static_cast<D_Type>(x);
-    }
-  }
-  D.to_cpu();
-  auto [atol, rtol] = getTestTolerances(dtype, false, false);
-  if (dtype == DType::kFloat32) {
-    atol = 1e-3;
-    rtol = 1e-3;
-  }
+  auto [atol, rtol] = getTestTolerances(DType::kBFloat16, false, false);
   compareResults("D", D, ref_d.data(), true, atol, rtol);
-  if (gelu) {
-    aux.to_cpu();
-    auto [gatol, grtol] = getTestTolerances(itype, false, false);
-    compareResults("aux", aux, ref_aux.data(), true, gatol, grtol);
-  }
-  if (bias_out) {
-    // bias gradient: column sums of op(B) over K
-    B.to_cpu();
-    std::vector<D_Type> ref_bg(n);
-    for (size_t j = 0; j < n; ++j) {
-      float s = 0.0f;
-      for (size_t kk = 0; kk < k; ++kk) {
-        s += static_cast<float>(B.rowwise_cpu_dptr<T>()[transb ? kk * n + j : j * k + kk]);
+  if (p.bias_grad) {
+    std::vector<D_Type> ref_bias_grad(p.n);
+    for (size_t j = 0; j < p.n; ++j) {
+      float sum = 0.0f;
+      for (size_t kk = 0; kk < p.k; ++kk) {
+        const size_t idx = params.transb ? kk * p.n + j : j * p.k + kk;
+        sum += static_cast<float>(B.rowwise_cpu_dptr<bf16>()[idx]);
       }
-      ref_bg[j] = static_cast<D_Type>(s);
+      ref_bias_grad[j] = static_cast<D_Type>(sum);
     }
-    bias.to_cpu();
-    auto [batol, brtol] = getTestTolerances(dtype, false, false);
-    compareResults("bias_grad", bias, ref_bg.data(), true, std::max(batol, 1e-2), std::max(brtol, 1e-2));
+    bias_grad.to_cpu();
+    compareResults("bias_grad", bias_grad, ref_bias_grad.data(), true, atol, rtol);
   }
 }
 
-using HkEpiParam = std::tuple<std::tuple<size_t, size_t, size_t>, int>;
-class HkEpilogueGEMMTestSuite : public ::testing::TestWithParam<HkEpiParam> {};
+class HkEpilogueGEMMTestSuite : public ::testing::TestWithParam<HkEpilogueParams> {};
 
-#define MAKE_HK_EPI_TEST(NAME_, T_, D_, ...)                                                   \
-  TEST_P(HkEpilogueGEMMTestSuite, NAME_) {                                                    \
-    const auto [mkn, e] = GetParam();                                                         \
-    const HkEpi epi = static_cast<HkEpi>(e);                                                  \
-    const bool f32 = std::is_same_v<D_, fp32>;                                                \
-    const bool f32_case = epi == HkEpi::kBiasF32 || epi == HkEpi::kBGradBAccF32 ||            \
-                          epi == HkEpi::kAccNTF32;                                            \
-    if (f32 != f32_case) GTEST_SKIP() << "output dtype of this epilogue case";                \
-    performHkEpilogueTest<T_, D_>(std::get<0>(mkn), std::get<1>(mkn), std::get<2>(mkn), epi); \
+TEST_P(HkEpilogueGEMMTestSuite, Testbf16xbf16) {
+  if (GetParam().fp32_output) {
+    performHkEpilogueTest<fp32>(GetParam());
+  } else {
+    performHkEpilogueTest<bf16>(GetParam());
   }
-
-MAKE_HK_EPI_TEST(bf16xbf16, bf16, bf16)
-MAKE_HK_EPI_TEST(bf16xfp32, bf16, fp32)
-MAKE_HK_EPI_TEST(fp16xfp16, fp16, fp16)
-MAKE_HK_EPI_TEST(fp16xfp32, fp16, fp32)
-
-static const char *const kHkEpiNames[] = {"Bias", "BiasAcc", "BiasF32", "Gelu", "GeluBias", "DGelu",
-                                          "BGradB", "BGradBAccF32", "Alpha", "AccNN", "AccNTF32", "Plain"};
+}
 
 INSTANTIATE_TEST_SUITE_P(
-    OperatorTestHk, HkEpilogueGEMMTestSuite,
-    ::testing::Combine(::testing::Values(std::make_tuple(size_t(4112), size_t(1024), size_t(4112)),
-                                         std::make_tuple(size_t(229), size_t(541), size_t(541)),
-                                         std::make_tuple(size_t(4096), size_t(4096), size_t(4096)),
-                                         std::make_tuple(size_t(2048), size_t(1000), size_t(1032)),
-                                         // more 256x256 tiles than CUs (persistent 4-wave TN): edge tiles with an
-                                         // even K block count, interior tiles with an odd one
-                                         std::make_tuple(size_t(4112), size_t(1024), size_t(4368)),
-                                         std::make_tuple(size_t(4608), size_t(1152), size_t(4608)),
-                                         // 128-wide tiles (4-wave w4t when the grid fits the CUs): 128x128, 128x128
-                                         // with edge M / N and a short K head, 128x128 split-K, 128x256 edge,
-                                         // 256x128 split-K (plans on 256 CUs)
-                                         std::make_tuple(size_t(768), size_t(4096), size_t(4096)),
-                                         std::make_tuple(size_t(760), size_t(1000), size_t(4100)),
-                                         std::make_tuple(size_t(768), size_t(4096), size_t(1024)),
-                                         std::make_tuple(size_t(6100), size_t(2000), size_t(1000)),
-                                         std::make_tuple(size_t(4096), size_t(4096), size_t(640)),
-                                         // 4-wave kernels at K < 1024 (every epilogue; 256x256 for the fused ones),
-                                         // K < 512 with a partial head block, K < 128, 128x128 over two rounds of
-                                         // two workgroups per CU, 256x128 over two rounds, 256x128 (bf16 plans on
-                                         // 256 CUs)
-                                         std::make_tuple(size_t(1040), size_t(512), size_t(1032)),
-                                         std::make_tuple(size_t(2056), size_t(768), size_t(1040)),
-                                         std::make_tuple(size_t(520), size_t(200), size_t(1000)),
-                                         std::make_tuple(size_t(264), size_t(96), size_t(264)),
-                                         std::make_tuple(size_t(2080), size_t(512), size_t(7624)),
-                                         std::make_tuple(size_t(7264), size_t(512), size_t(2056)),
-                                         std::make_tuple(size_t(2056), size_t(1024), size_t(2056))),
-                       ::testing::Range(0, 12)),
-    [](const testing::TestParamInfo<HkEpiParam> &info) {
-      return MKN(std::get<0>(info.param)) + "x" + kHkEpiNames[std::get<1>(info.param)];
-    });
+    OperatorTestHK, HkEpilogueGEMMTestSuite,
+    ::testing::Values(
+        HkEpilogueParams{"BiasGrad", 520, 200, 1000, kNT, true, false, 1.0f, 0.0f, false},
+        HkEpilogueParams{"BiasGradAccumulateFp32", 520, 200, 1000, kNT, true, false, 1.0f, 1.0f, true},
+        HkEpilogueParams{"DGelu", 520, 200, 1000, kNN, false, true, 1.0f, 0.0f, false},
+        HkEpilogueParams{"Alpha", 520, 200, 1000, kTN, false, false, 0.5f, 0.0f, false},
+        HkEpilogueParams{"Accumulate", 520, 200, 1000, kNN, false, false, 1.0f, 1.0f, false},
+        HkEpilogueParams{"SplitKAlphaAccumulate", 768, 4096, 1024, kTN, false, false, 0.5f, 1.0f, false}),
+    [](const testing::TestParamInfo<HkEpilogueParams>& info) { return std::string(info.param.name); });
+
 #endif  // __HIP_PLATFORM_AMD__

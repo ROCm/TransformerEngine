@@ -88,7 +88,6 @@ std::tuple<TensorWrapper, std::vector<size_t>> xla_buffer_to_nvte_gemm_operand(
         input.set_columnwise_scale_inv(scale_inv.untyped_data(), scale_dtype, scale_shape);
       }
 #ifdef USE_ROCM
-      // gfx1250 GEMMs take compact scales; rocm_gemm.cu swizzles them for hipBLASLt.
       input.set_with_gemm_swizzled_scales(transformer_engine::cuda::sm_arch() != 125);
 #else
       input.set_with_gemm_swizzled_scales(true);

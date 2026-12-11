@@ -362,7 +362,7 @@ To select the backend, use NVTE_ROCM_USE_HIPBLASLT environment variable which ca
 * 0 - use HipKittens where supported;
 * 1 - use hipBLASLt. hipBLASLt does not support MXFP8 GEMMs with bias, and on gfx1250 also not MXFP8 GEMMs that accumulate into their output in NN or NT layout, such as wgrad with fused accumulation into main_grad.
 
-The default is 0 on gfx950. On gfx1250, the default is 1, except for these MXFP8 GEMMs, which use HipKittens.
+The default is 0 for MXFP8 GEMMs and 1 for BF16 and FP16 GEMMs. On gfx1250, GEMMs that hipBLASLt does not support use HipKittens even with 1.
 NVTE_ROCM_USE_HIPBLASLT_MXFP8 is deprecated; NVTE_ROCM_USE_HIPBLASLT_MXFP8=1 is equivalent to NVTE_ROCM_USE_HIPBLASLT=1.
 hipBLASLt algorithm selection (TE_HIPBLASLT_ALGO_LOAD and TE_HIPBLASLT_ALGO_SAVE) only applies to GEMMs that run on hipBLASLt.
 

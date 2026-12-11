@@ -339,7 +339,6 @@ Tensor make_mxfp8_rowwise_from_columnwise(const Tensor& input, std::vector<void*
   return output;
 }
 
-// Copy of a row-wise MXFP8 operand with its compact scales swizzled into the gfx1250 hipBLASLt layout.
 Tensor make_mxfp8_swizzled_rowwise(const Tensor& input, std::vector<void*>& buffers,
                                    hipStream_t stream) {
   Tensor compact;
@@ -2414,8 +2413,6 @@ void warn_legacy_hipblaslt_env() {
             "release. Please migrate to NVTE_ROCM_USE_HIPBLASLT, which applies to all GEMMs.");
 }
 
-// NVTE_ROCM_USE_HIPBLASLT=1 routes dense non-blockwise GEMMs to hipBLASLt, =0 to HipKittens; unset gives
-// `hipblaslt_default`. Grouped GEMMs follow the NVTE_USE_*_GROUPED_GEMM variables. Read per call.
 bool use_hipblaslt(bool hipblaslt_default) {
   const char *legacy = std::getenv("NVTE_ROCM_USE_HIPBLASLT_MXFP8");
   if (legacy != nullptr) {
@@ -2426,7 +2423,6 @@ bool use_hipblaslt(bool hipblaslt_default) {
          (legacy != nullptr && strcmp(legacy, "1") == 0);
 }
 
-// HipKittens runs MXFP8 GEMMs, and bf16/fp16 GEMMs on gfx1250. False means nothing was launched.
 bool try_kittens_gemm(const Tensor *inputA, cublasOperation_t transa, const Tensor *inputB,
                       cublasOperation_t transb, Tensor *outputD, const Tensor *inputBias,
                       Tensor *outputPreGelu, int m, int n, int k, bool grad, float alpha,
@@ -2442,20 +2438,15 @@ bool try_kittens_gemm(const Tensor *inputA, cublasOperation_t transa, const Tens
                         inputB->data.dtype == a_dtype;
   const bool is_mxfp8  = a_mxfp8 || b_mxfp8;
   const bool supported = is_16bit ? kittens_bf16_supported() : is_mxfp8 && kittens_mxfp8_supported();
-  // On gfx1250, HipKittens is opt-in (NVTE_ROCM_USE_HIPBLASLT=0), except for the GEMMs hipBLASLt cannot run there
-  // (it would throw or has no kernel): MXFP8 with bias or accumulating outside TN; 16-bit GELU epilogues (TN
-  // GELU_AUX(_BIAS), NN DGELU).
   const bool tn_layout = transa == CUBLAS_OP_T && transb != CUBLAS_OP_T;
   const bool nn_layout = transa != CUBLAS_OP_T && transb != CUBLAS_OP_T;
   const bool hipblaslt_unsupported =
       gfx1250 &&
       ((is_mxfp8 && (inputBias->data.dptr != nullptr || (beta != 0.0f && !tn_layout))) ||
        (is_16bit && outputPreGelu->data.dptr != nullptr && ((!grad && tn_layout) || (grad && nn_layout))));
-  if (!supported || (!hipblaslt_unsupported && use_hipblaslt(gfx1250))) {
+  if (!supported || (!hipblaslt_unsupported && use_hipblaslt(is_16bit))) {
     return false;
   }
-  // MXFP8: compact scales only (TE's gfx1250 quantizers never emit GEMM-swizzled ones; hipBLASLt takes those), and on
-  // gfx1250 both operands MXFP8
   if (is_mxfp8 && (inputA->with_gemm_swizzled_scales || inputB->with_gemm_swizzled_scales ||
                    (gfx1250 && !(a_mxfp8 && b_mxfp8)))) {
     return false;
@@ -2683,7 +2674,6 @@ void cublas_gemm(const Tensor *inputA, const Tensor *inputB, Tensor *outputD,
                || inputB->scaling_mode == NVTE_MXFP8_1D_SCALING;
 
 #ifdef USE_HIPKITTENS_GEMM
-  // HK runs on gemm_stream, so the math_sm_count CU mask applies to it.
   const int cu_count = use_service_stream ? math_sm_count : cuda::sm_count();
   if (!try_kittens_gemm(inputA, transa, inputB, transb, outputD, inputBias, outputPreGelu, m, n, k,
                         grad, alpha, beta, workspace, workspaceSize, cu_count, gemm_stream)) {
@@ -2692,8 +2682,6 @@ void cublas_gemm(const Tensor *inputA, const Tensor *inputB, Tensor *outputD,
                  "hipBLASLt MXFP8 GEMM does not support bias");
     }
 #endif
-    // gfx1250 hipBLASLt runs MXFP8 only as TN on swizzled scales: row-wise operands are swizzled
-    // here, NN/NT go through the transpose-to-TN workaround below.
     std::vector<void*> swizzle_buffers;
     std::optional<Tensor> A_swizzled, B_swizzled;
     try {
@@ -2745,7 +2733,6 @@ static bool kittens_env_set(const char *name) {
 
 static bool kittens_grouped_mxfp8_enabled() {
     static bool enabled = [] {
-        // No gfx1250 grouped kernels: its grouped GEMMs take CK or the per-expert path.
         if (!kittens_mxfp8_supported() || cuda::sm_arch() != 95) {
             return false;
         }

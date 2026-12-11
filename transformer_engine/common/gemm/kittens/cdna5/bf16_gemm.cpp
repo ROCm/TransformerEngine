@@ -3,8 +3,6 @@
  * License for AMD contributions = MIT. See LICENSE for more information
 *************************************************************************/
 
-// BF16 / FP16 GEMM for gfx1250: 4-wave kernels (one wave per SIMD), TDM-filled LDS double buffer, 16x16x32 WMMA.
-
 #include "hip/hip_runtime.h"
 #include <algorithm>
 #include <cstdint>
@@ -21,9 +19,6 @@ constexpr int K_STEP  = 32;
 
 constexpr int lds_bytes(int bm, int bn) { return 2 * BLOCK_K * (bm + 16 + bn + 16) * 2; }
 
-// Tiles (one 4-wave kernel): 256x256 (every epilogue; persistent for plain TN), 256x128 and 128x128 (DEFAULT /
-// split-K partials; 128x128 two workgroups per CU). plan_tile picks the tile and split of DEFAULT GEMMs
-// (TileModel; splits 1-6, 8; a split grid beyond one occupancy round only with >= 64 K blocks per split).
 constexpr TileModel BF_TILES[] = {{256, 256, 1, 8, 1.532, 1.816, 5.80},
                                   {256, 128, 1, 8, 0.858, 1.215, 6.50},
                                   {128, 128, 2, 8, 0.766, 0.722, 4.50}};
@@ -33,13 +28,10 @@ constexpr int BF_SPLITS[]      = {1, 2, 3, 4, 5, 6, 8};
 template <typename T>
 using in_t = std::conditional_t<std::is_same_v<T, kittens::half>, _Float16, __bf16>;
 
-// An MN-major 128-wide operand pads 32 B per 256 B row: 16 B leaves ds_load_tr16_b128 2-way bank-conflicted.
 template <bool MN, int WIDTH>
 using op_shape = std::conditional_t<MN && WIDTH == 128, kittens::ducks::st_shape::st_16x32_padded<128, 16>,
                                     kittens::ducks::st_shape::st_16x32_padded<>>;
 
-// TDM load of row band `part` of PARTS of dst. A band wholly beyond tensor_rows is the NULL descriptor and keeps
-// stale LDS rows, so split only along M / N (rows outside the output), never along K.
 template <int PARTS, typename T, int ROWS, int COLS, typename Shape, typename GL>
 __device__ inline void tdm_load_part(kittens::st<T, ROWS, COLS, Shape> &dst, const GL &src, const kittens::coord<> &idx,
                                      int tensor_rows, int tensor_cols, int row_stride, int part, uint32_t count) {
@@ -61,7 +53,6 @@ __device__ inline void tdm_load_part(kittens::st<T, ROWS, COLS, Shape> &dst, con
 }
 
 
-// One 16x32 K-major fragment (2 x ds_load_b128) at a lane address.
 template <typename FRAG>
 __device__ __forceinline__ void load_frag16(FRAG &dst, uint32_t addr) {
     kittens::u32x4 *d = reinterpret_cast<kittens::u32x4 *>(dst.tiles[0][0].data);
@@ -69,28 +60,37 @@ __device__ __forceinline__ void load_frag16(FRAG &dst, uint32_t addr) {
     d[1] = *lds_ptr<kittens::u32x4>(addr + 16);
 }
 
-// One 16x32 MN-major fragment f (16 M / N columns) of K step ks: 2 x ds_load_tr16_b128 at this lane's base (as
-// load_k_step<true>).
 template <typename ST, typename FRAG>
 __device__ __forceinline__ void load_k_step_tr16(FRAG &dst, uint32_t base, int f, int ks) {
 #pragma unroll
     for (int x = 0; x < 2; x++) {
-        kittens::load_lds_tr16(&dst.tiles[0][0].data[4 * x], base + 2 * ST::idx(ks * K_STEP + 8 * x, 16 * f));
+        *reinterpret_cast<vec8<short> *>(&dst.tiles[0][0].data[4 * x]) = __builtin_amdgcn_ds_load_tr16_b128_v8i16(
+            lds_ptr<vec8<short>>(base + 2 * ST::idx(ks * K_STEP + 8 * x, 16 * f)));
     }
 }
 
-// Empty register use: keeps a fragment's VGPRs live so the next load cannot take them (and wait on a recent WMMA).
 template <typename FRAG>
 __device__ __forceinline__ void keep_live16(const FRAG &t) {
-    kittens::sched::keep_live(t.tiles[0][0]);
+    keep_live(t.tiles[0][0]);
+}
+
+template <typename FRAG>
+__device__ __forceinline__ void row_sum_partial(float &acc, const FRAG &t) {
+    const uint32_t *w = reinterpret_cast<const uint32_t *>(t.tiles[0][0].data);
+    float s = 0.f;
+#pragma unroll
+    for (int r = 0; r < 8; r++) {
+        if constexpr (std::is_same_v<typename FRAG::T, kittens::bf16>) {
+            s += __uint_as_float(w[r] << 16) + __uint_as_float(w[r] & 0xffff0000u);
+        } else {
+            const auto h = __builtin_bit_cast(_Float16 __attribute__((ext_vector_type(2))), w[r]);
+            s += static_cast<float>(h[0]) + static_cast<float>(h[1]);
+        }
+    }
+    acc += s;
 }
 
 
-// Load schedules (LoadSched): no load in the first 14 WMMAs of a block, RAW distance 16, WAR guard 9. 256x256 (8 x 8
-// fragments per wave, ring of 2 K steps) is hand-tuned: after WMMA p (ks = p / 64, b = p % 64 / 8, a = p % 8), the
-// current stage's B fragments 4-7 of step 0 (p 14-20), steps 1-3 (A then B) during the step before; next stage (after
-// P2): A of step 0, B 0-3. P1 = 168 is 16 WMMAs after the last current-stage load (152: drained them). The smaller
-// tiles' schedules are generated (build_fixed).
 constexpr int FIRST = 14;
 constexpr int RAW_D = 16;
 constexpr int GUARD = 9;
@@ -116,10 +116,8 @@ constexpr typename S::Table table_256() {
     return t;
 }
 
-// Workgroups per CU: 128x128 runs two (<= 512 VGPRs, 2 x its LDS <= 320 KB), the other tiles one.
 constexpr int occ(int fm, int fn) { return fm == 4 && fn == 4 ? 2 : 1; }
 
-// Tile (32 FM) x (32 FN): 2 x 2 waves of (16 FM) x (16 FN), a fragment ring of R K steps per operand.
 template <bool TRANSA, bool TRANSB, typename T, GemmEpilogue EPILOGUE, bool ACCUMULATE, typename OutT, int FM, int FN,
           int R>
 struct TileCfg {
@@ -134,20 +132,12 @@ struct TileCfg {
     static constexpr int OPS = 2 * int(sizeof(ST_A)) + 2 * int(sizeof(ST_B));
     static constexpr int EPI = BC * (BR * int(sizeof(StT)) + 16);
     static constexpr int LDS = FM == 8 && FN == 8 ? lds_bytes(256, 256) : OPS > EPI ? OPS : EPI;
-    static_assert(OPS <= LDS && EPI <= LDS && LDS <= 320 * 1024);
+    static_assert(OPS <= LDS && EPI <= LDS && occ(FM, FN) * LDS <= CU_LDS_BYTES);
     using S = LoadSched<FM, FN, BLOCK_K / K_STEP, R * FM, R * FN, FIRST, RAW_D, GUARD>;
     static constexpr typename S::Table TB = FM == 8 && FN == 8 ? table_256<S>() : S::build_fixed();
     static_assert(S::check(TB), "load schedule violates its WAR / RAW / stage invariants");
 };
 
-// TN, NN (A MN-major) or NT (A and B MN-major): MN-major fragments by ds_load_tr16_b128 (as many loads as the K-major
-// 2 x ds_load_b128, so the load schedule is the same for every layout). 2 LDS stages, one TDM per wave per block (row
-// band w >> 1 of operand w & 1), the pipelined_k_loop barriers (wait_tdm<1> at P2: only block j + 2 in flight, never
-// drains), StaggerU key n_tile. 256x256 runs every epilogue, the smaller tiles DEFAULT / SPLIT_K.
-// PERSIST (256x256 plain 16-bit TN, alpha 1, no split): one workgroup per CU (1-D grid) loops over the tiles (tile_of
-// of the tile id); for even k_iters and K % 128 == 0, the second-to-last P1 barrier of a tile issues the next tile's
-// K block 0 into stage 0 and phase 3 of the last iteration loads its step-0 fragments; the epilogue stages C through
-// the free stage 1 (coalesced copy-out), then the next tile issues its block 1 and starts.
 template <bool TRANSA, bool TRANSB, typename T, GemmEpilogue EPILOGUE, bool ACCUMULATE, typename OutT, typename AuxT,
           int FM, int FN, int R, bool PERSIST = false>
 __global__ __launch_bounds__(THREADS, (occ(FM, FN))) __attribute__((amdgpu_waves_per_eu((occ(FM, FN)), (occ(FM, FN)))))
@@ -165,7 +155,6 @@ void gemm_kernel(const kittens::gl<T, -1, -1, -1, -1> ga, const kittens::gl<T, -
     using ST_B = typename CFG::ST_B;
     using StT  = typename CFG::StT;
     using FRAG = kittens::rt<T, 16, K_STEP, kittens::ducks::rt_layout::row, kittens::ducks::rt_shape::rt_16x32>;
-    // K-major: bytes between consecutive 16-row fragments
     constexpr uint32_t TILE16_A = A_MN ? 0 : 2 * ST_A::idx(16, 0);
     constexpr uint32_t TILE16_B = B_MN ? 0 : 2 * ST_B::idx(16, 0);
     static_assert(!(TRANSA && TRANSB), "TN / NN / NT only");
@@ -186,14 +175,12 @@ void gemm_kernel(const kittens::gl<T, -1, -1, -1, -1> ga, const kittens::gl<T, -
 
     kittens::sched::lock_simd();
 
-    // Accumulators and fragment rings live across the persistent tile loop.
     kittens::rt_fl<FM * 16, FN * 16, kittens::col_l, kittens::rt_16x16_s> c;
-    kittens::rt_ring<FRAG, R * FM> fa;
-    kittens::rt_ring<FRAG, R * FN> fb;
+    rt_ring<FRAG, R * FM> fa;
+    rt_ring<FRAG, R * FN> fb;
     const int n_tiles = kittens::ceil_div(M, BR) * kittens::ceil_div(N, BC);
     int t_id          = blockIdx.x;
     bool prefetched   = false;
-    // Persistent: the operand this wave moves (wave w & 1: A / B), selected once outside the tile loop.
     const auto g_pw = (warpid_uniform() & 1) != 0 ? gb : ga;
     for (;;) {
     const TileCoord tc = PERSIST ? tile_of(t_id, kittens::ceil_div(M, BR), kittens::ceil_div(N, BC), 1)
@@ -221,7 +208,6 @@ void gemm_kernel(const kittens::gl<T, -1, -1, -1, -1> ga, const kittens::gl<T, -
     uint32_t b_base[2];
 #pragma unroll
     for (int st = 0; st < 2; st++) {
-        // K-major: row lane % 16, 16 columns at 16 * (lane / 16); MN-major (tr16): K row lane % 8 + 16 * (g / 2)
         const int g = lane / 8;
         a_base[st] = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(As[st]->data)) +
                      2 * (A_MN ? ST_A::idx(lane % 8 + 16 * (g / 2), warp_m * 16 * FM + 8 * (g % 2))
@@ -229,8 +215,8 @@ void gemm_kernel(const kittens::gl<T, -1, -1, -1, -1> ga, const kittens::gl<T, -
         b_base[st] = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(Bs[st]->data)) +
                      2 * (B_MN ? ST_B::idx(lane % 8 + 16 * (g / 2), warp_n * 16 * FN + 8 * (g % 2))
                                : ST_B::idx(warp_n * 16 * FN + lane % 16, 16 * (lane / 16)));
-        kittens::sched::own_vgpr(a_base[st]);
-        kittens::sched::own_vgpr(b_base[st]);
+        own_vgpr(a_base[st]);
+        own_vgpr(b_base[st]);
     }
 
     const int m_rem  = M - m_tile * BR;
@@ -242,18 +228,13 @@ void gemm_kernel(const kittens::gl<T, -1, -1, -1, -1> ga, const kittens::gl<T, -
     ga_k.raw_ptr -= size_t(back) * (A_MN ? M : 1);
     gb_k.raw_ptr -= size_t(back) * (B_MN ? N : 1);
     const int kx0 = kb0 == 0 && k_head ? k_head : K;
-    // Full K blocks: wave w moves row band w >> 1 (of 2) of operand w & 1, one transfer per wave per block,
-    // wave-uniform. Head block: whole tiles on waves 0 / 1 (zero-filled short K).
     const bool is_b = (wid & 1) != 0;
     const int half  = wid >> 1;
-    // Persistent TN: each wave keeps only the operand it moves (one tensor, one LDS stage pair) live across the tile
-    // loop, so the A / B descriptors are not both held in scalar registers.
     constexpr bool PW = PERSIST && std::is_same_v<ST_A, ST_B> && !A_MN && !B_MN;
     auto g_op         = g_pw;
-    g_op.raw_ptr -= size_t(back);  // used by the K-major persistent path only
+    g_op.raw_ptr -= size_t(back);
     const int op_tile = is_b ? n_tile : m_tile;
     const int op_rem  = is_b ? n_rem : m_rem;
-    // Parts split the tile's rows: M / N rows of a K-major tile, K rows of an MN-major one (wave-uniform branch).
     auto fill = [&](int st, int i) {
         const int kblk     = kb0 + (i < k_iters ? stagger_k(i, su, k_iters) : 0);
         const uint32_t cnt = uint32_t(i < k_iters);
@@ -268,15 +249,12 @@ void gemm_kernel(const kittens::gl<T, -1, -1, -1, -1> ga, const kittens::gl<T, -
                              A_MN ? m_rem : K, A_MN ? M : K, half, cnt);
         }
     };
-    // Persistent: the next tile of this workgroup, its block 0 prefetched into stage 0 when the block parity matches
-    // (even k_iters) and the head block is a full block (K % BLOCK_K == 0).
     const int t_next = t_id + int(gridDim.x);
     const bool pf    = PERSIST && t_next < n_tiles && k_iters % 2 == 0 && k_head == 0;
-    // The next tile's coordinates, computed here (scalar; off the P1 register peak).
     const TileCoord tn = pf ? tile_of(t_next, kittens::ceil_div(M, BR), kittens::ceil_div(N, BC), 1) : tc;
-    const int t_op_n   = is_b ? tn.n : tn.m;  // this wave's operand tile of the next tile (per-wave path)
+    const int t_op_n   = is_b ? tn.n : tn.m;
     auto fill_next = [&](int st) {
-        constexpr int kblk = 0;  // block 0 is never staggered
+        constexpr int kblk = 0;
         if constexpr (PW) {
             tdm_load_part<2>(*(is_b ? reinterpret_cast<ST_A *>(Bs[st]) : As[st]), g_op, {0, 0, t_op_n, kblk},
                              (is_b ? N : M) - t_op_n * BR, K, K, half, 1u);
@@ -308,13 +286,12 @@ void gemm_kernel(const kittens::gl<T, -1, -1, -1, -1> ga, const kittens::gl<T, -
         kittens::sync::sync();
         kittens::sched::compiler_fence();
     }
-    fill(1, 1);  // prefetched persistent tile: stage 1 is free again (the previous tile's copy-out has finished)
+    fill(1, 1);
     kittens::sched::compiler_fence();
 
     kittens::zero(c);
-    const bool bg_on = BG && m_tile == 0;  // the m_tile 0 row of workgroups sums each N column of B once
+    const bool bg_on = BG && m_tile == 0;
     float bsum[BG ? FN : 1] = {};
-    // Fragment f (16 M / N rows) of K step ks: K-major 2 x ds_load_b128, MN-major 2 x ds_load_tr16_b128.
     auto load_a = [&](FRAG &dst, int st, int f, int ks) {
         if constexpr (A_MN) {
             load_k_step_tr16<ST_A>(dst, a_base[st], f, ks);
@@ -329,7 +306,6 @@ void gemm_kernel(const kittens::gl<T, -1, -1, -1, -1> ga, const kittens::gl<T, -
             load_frag16(dst, b_base[st] + f * TILE16_B + 2 * ks * K_STEP);
         }
     };
-    // Load TB.at[p] into its ring slot (current stage par, next stage par ^ 1).
     auto load = [&](auto P, auto PAR) {
         constexpr LoadEv ev = CFG::TB.at[decltype(P)::value];
         constexpr int st    = ev.kind == A_NXT || ev.kind == B_NXT ? decltype(PAR)::value ^ 1 : decltype(PAR)::value;
@@ -339,8 +315,6 @@ void gemm_kernel(const kittens::gl<T, -1, -1, -1, -1> ga, const kittens::gl<T, -
             load_b(fb.template slot<S::dst_slot(ev) - S::NA>(), st, ev.idx, ev.ks);
         }
     };
-    // Prologue: the next-stage loads of block 0, in the order phase 3 issues them. A prefetched persistent tile has
-    // them already (the previous tile's last phase 3).
     if (!PERSIST || !prefetched) {
         static_for<S::MMAS>([&](auto P) {
             constexpr int kind = CFG::TB.at[decltype(P)::value].kind;
@@ -363,24 +337,21 @@ void gemm_kernel(const kittens::gl<T, -1, -1, -1, -1> ga, const kittens::gl<T, -
                                                       c.tiles[a][b]);
             kittens::sched::compiler_fence();
             if constexpr (BG && a == 0) {
-                // BGRADB: column sums of B (bias gradient), at the first use of each B fragment; the two waves
-                // sharing an N half split the K steps (warp_m 0: steps 0-1, warp_m 1: steps 2-3)
                 if (bg_on && ks / 2 == warp_m) {
-                    kittens::row_sum_partial(bsum[b], fb.template slot<S::slot_b(ks, b) - S::NA>().tiles[0][0]);
+                    row_sum_partial(bsum[b], fb.template slot<S::slot_b(ks, b) - S::NA>());
                 }
             }
         },
         load,
         [&](auto PAR, int it) {
             if (PERSIST && pf && it + 2 == k_iters) {
-                fill_next(PAR);  // the next tile's block 0 (stage 0); the last P1 issues a NULL
+                fill_next(PAR);
             } else {
                 fill(PAR, it + 2);
             }
         },
         [](auto) {},
         [&](auto Q) {
-            // A slots only at their last read of a K step
             constexpr int q  = decltype(Q)::value;
             constexpr int qk = q / S::W;
             keep_live16(fb.template slot<S::slot_b(qk, q % S::W / FM) - S::NA>());
@@ -397,32 +368,29 @@ void gemm_kernel(const kittens::gl<T, -1, -1, -1, -1> ga, const kittens::gl<T, -
     const int col0  = warp_n * 16 * FN + lane % 16;
     const bool edge = (m_tile + 1) * BR > M || (n_tile + 1) * BC > N || M % 8 != 0;
     if constexpr (PERSIST) {
-        // Staged through stage 1 (136 KB; the next tile's block 0 is in stage 0) and copied out coalesced, as the
-        // non-persistent epilogue; the global stores drain under the next tile.
         static_assert(BC * (BR * sizeof(StT) + 16) <= sizeof(ST_A) + sizeof(ST_B));
         const uint32_t lds1 = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(As[1]->data));
-        // The tile's coordinates again, from an opaque tile id: nothing of them stays live across the K loop.
         int t_cur = t_id;
-        kittens::sched::own_sgpr(t_cur);
+        asm volatile("" : "+s"(t_cur));
         const TileCoord te = tile_of(t_cur, kittens::ceil_div(M, BR), kittens::ceil_div(N, BC), 1);
         const int e_rem_m  = M - te.m * BR;
         const int e_rem_n  = N - te.n * BC;
-        kittens::sync::sync();  // every wave has finished reading stage 1 (wait_ds above)
-        stage_acc<FM, FN, BR, StT>(lds1, c, row0, col0, alpha, false);  // alpha == 1 (launcher)
+        kittens::sync::sync();
+        stage_acc<FM, FN, BR, StT>(lds1, c, row0, col0, alpha, false);
         kittens::sync::wait_ds<0>();
         kittens::sync::sync();
         if (e_rem_m < BR || e_rem_n < BC || M % 8 != 0) {
             gemm_epilogue<BR, BC, StT, EPILOGUE, ACCUMULATE, OutT, AuxT, false, true, THREADS>(
                 lds1, D, bias, aux, alpha, beta, M, N, te.m, te.n);
         } else {
-            w4_copy_out<BR * sizeof(StT) + 16>(lds1, D, M, te.m, te.n);  // M < 2^23 (launcher)
+            w4_copy_out<BR * sizeof(StT) + 16>(lds1, D, M, te.m, te.n);
         }
         if (t_cur + int(gridDim.x) >= n_tiles) {
             kittens::sync::wait_tdm<0>();
             return;
         }
         kittens::sync::wait_ds<0>();
-        kittens::sync::sync();  // the copy-out has read stage 1 before the next tile's block 1 lands there
+        kittens::sync::sync();
         t_id       = t_cur + int(gridDim.x);
         prefetched = pf;
         continue;
@@ -434,8 +402,6 @@ void gemm_kernel(const kittens::gl<T, -1, -1, -1, -1> ga, const kittens::gl<T, -
     }
     const uint32_t lds0 = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(&__shm[0]));
     if constexpr (BG) {
-        // BGRADB: combine the 4 lane-partial sums of every N column (2 K halves x 2 waves) through LDS, then store the
-        // column sums of this N tile (m_tile 0 workgroups only).
         if (bg_on) {
             kittens::sync::sync();
 #pragma unroll
@@ -457,16 +423,12 @@ void gemm_kernel(const kittens::gl<T, -1, -1, -1, -1> ga, const kittens::gl<T, -
             }
         }
     }
-    // Plain (bf16 / fp16) staging: alpha applied before the one rounding (no PLAIN_ALPHA epilogue); NN / NT always,
-    // TN only for alpha != 1 (a uniform branch: the alpha == 1 loop is the unscaled one).
     staged_epilogue<BR, BC, FM, FN, StT, EPILOGUE, ACCUMULATE, OutT, AuxT, false>(
         lds0, c, row0, col0, !TRANSA || alpha != 1.f, edge, D, bias, aux, alpha, beta, M, N, m_tile, n_tile);
     return;
-    }  // tile loop
+    }
 }
 
-// BM x BN tile: 256x256 (persistent for plain TN when the tiles outnumber the CUs), 256x128 / 128x128 (DEFAULT /
-// split-K partials; fragment ring of 2 / 4 K steps).
 template <bool TRANSA, bool TRANSB, typename T, GemmEpilogue EPILOGUE, bool ACCUMULATE, typename OutT, typename AuxT,
           int BM = 256, int BN = 256>
 static void launch_gemm(const Bf16GemmArgs &args, void *d, int splits) {
@@ -484,8 +446,6 @@ static void launch_gemm(const Bf16GemmArgs &args, void *d, int splits) {
     };
     if constexpr (BM == 256 && BN == 256 && TRANSA && !TRANSB && EPILOGUE == GemmEpilogue::DEFAULT && !ACCUMULATE &&
                   sizeof(OutT) == 2) {
-        // a multiple of NUM_XCDS (tile_of's XCD order), at most one workgroup per CU; one tile per workgroup or less:
-        // the non-persistent kernel
         const int tiles = kittens::ceil_div(args.M, 256) * kittens::ceil_div(args.N, 256);
         const int cus   = std::max(args.cu_count, NUM_XCDS) / NUM_XCDS * NUM_XCDS;
         if (splits == 1 && tiles > cus && args.M < (1 << 23) && args.alpha == 1.f) {
@@ -533,7 +493,6 @@ static bool dispatch_gemm(const Bf16GemmArgs &args, const GemmPlan &plan) {
         }
         return true;
     case GemmEpilogue::BIAS:
-        // TE's contract for 16-bit GEMMs: bias dtype == D dtype (fp32 bias with fp32 D).
         if (args.bias_dtype != (f32 ? KITTENS_FLOAT32 : in_dtype) || (accumulate && (f32 || !TRANSA))) {
             return false;
         }
@@ -547,7 +506,6 @@ static bool dispatch_gemm(const Bf16GemmArgs &args, const GemmPlan &plan) {
         return true;
     case GemmEpilogue::GELU_AUX:
     case GemmEpilogue::GELU_AUX_BIAS:
-        // TN, 16-bit D and aux (GELU_AUX_BIAS: bias dtype == aux dtype, plan_gemm)
         if constexpr (TRANSA) {
             if (args.aux_dtype != in_dtype || accumulate || f32) {
                 return false;

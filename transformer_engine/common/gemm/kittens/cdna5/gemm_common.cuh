@@ -3,8 +3,6 @@
  * License for AMD contributions = MIT. See LICENSE for more information
 *************************************************************************/
 
-// Shared workgroup mapping, load schedules, epilogue and host planning of the gfx1250 GEMM kernels.
-
 #pragma once
 
 #include "hip/hip_runtime.h"
@@ -34,7 +32,7 @@ enum struct GemmEpilogue {
     SPLIT_K,
 };
 
-constexpr int THREADS           = 128;  // the GEMM kernels: 4 waves, one per SIMD
+constexpr int THREADS           = 128;
 constexpr int REDUCE_THREADS    = 256;
 constexpr int REDUCE_MAX_BLOCKS = 65536;
 constexpr int MAX_SPLITS        = 8;
@@ -44,16 +42,14 @@ constexpr int XCD_CHUNK         = 32;
 constexpr int WGM               = 8;
 constexpr int STAGGER_U         = 64;
 constexpr int STAGGER_STEP      = 2;
+constexpr int CU_LDS_BYTES      = 320 * 1024;
 
-// MXFP8: StaggerU key n_tile instead of m_tile for K >= STAGGER_KEY_N_MIN_K (helps long K, hurts small compact GEMMs).
 constexpr int STAGGER_KEY_N_MIN_K = 8192;
 
-// K-loop rotation (StaggerU) of a tile: (key % STAGGER_U) * STAGGER_STEP blocks, modulo k_iters - 1.
 __host__ __device__ __forceinline__ int stagger_shift(int key, int k_iters) {
     return k_iters < 3 ? 0 : key % STAGGER_U * STAGGER_STEP % (k_iters - 1);
 }
 
-// Compile-time loop: f(std::integral_constant<int, I>{}) for I = 0 .. N-1, in order.
 template <int N, typename F>
 __device__ __forceinline__ void static_for(F &&f) {
     [&]<int... I>(std::integer_sequence<int, I...>) {
@@ -66,7 +62,6 @@ __device__ __forceinline__ __attribute__((address_space(3))) T *lds_ptr(uint32_t
     return reinterpret_cast<__attribute__((address_space(3))) T *>(static_cast<uintptr_t>(addr));
 }
 
-// 8 consecutive elements as floats (n < 8 valid ones unless vec).
 template <typename T>
 __device__ __forceinline__ v8f load8(const T *p, int n, bool vec) {
     if (vec) {
@@ -96,8 +91,33 @@ __device__ __forceinline__ void store8(T *p, const V &v, int n, bool vec) {
     }
 }
 
-// A function rather than inline at the call site: the kernels' codegen depends on it.
-__device__ __forceinline__ int warpid_uniform() { return kittens::warpid_uniform(); }
+__device__ __forceinline__ int warpid_uniform() { return __builtin_amdgcn_readfirstlane(threadIdx.x >> 5); }
+
+template <typename T>
+__device__ __forceinline__ void own_vgpr(T &x) {
+    asm volatile("" : "+v"(x));
+}
+
+template <kittens::ducks::rt_base::all RT>
+__device__ __forceinline__ void keep_live(const RT &t) {
+    const kittens::u32x4 *v = reinterpret_cast<const kittens::u32x4 *>(t.data);
+    if constexpr (RT::registers_per_thread == 16) {
+        asm volatile("" :: "v"(v[0]), "v"(v[1]), "v"(v[2]), "v"(v[3]));
+    } else {
+        static_assert(RT::registers_per_thread == 8);
+        asm volatile("" :: "v"(v[0]), "v"(v[1]));
+    }
+}
+
+template <typename RT, int SLOTS>
+struct rt_ring {
+    RT r[SLOTS];
+    template <int I>
+    __device__ __forceinline__ RT &slot() {
+        static_assert(I >= 0 && I < SLOTS);
+        return r[I];
+    }
+};
 
 struct TileCoord {
     int m;
@@ -105,9 +125,6 @@ struct TileCoord {
     int z;
 };
 
-// XCD remap of the dispatch id (runs of XCD_CHUNK ids per XCD share its L2), split-major, then a raster grouped by
-// WGM tile columns. A bijection of the gx x gy x gz grid. Persistent kernels pass tile id t = wg + i * (grid size, a
-// multiple of NUM_XCDS) and the tile grid: t % NUM_XCDS is still the XCD the workgroup runs on.
 __device__ __forceinline__ TileCoord tile_of(int wg, int gx, int gy, int gz) {
     constexpr int BLOCK = NUM_XCDS * XCD_CHUNK;
     const int plane = gx * gy;
@@ -134,23 +151,11 @@ __device__ __forceinline__ TileCoord workgroup_tile() {
     return tile_of(blockIdx.x + gridDim.x * (blockIdx.y + gridDim.y * blockIdx.z), gridDim.x, gridDim.y, gridDim.z);
 }
 
-// StaggerU: physical K block of logical block it >= 1 (block 0, the partial head, never moves).
 __device__ __forceinline__ int stagger_k(int it, int shift, int k_iters) {
     const int p = it + shift;
     return p < k_iters ? p : p - (k_iters - 1);
 }
 
-// =====================================================================================================================
-// Fragment load schedules of the 4-wave kernels (2 LDS stages, TDM never drained). Per K block of KS K steps the waves
-// run MMAS = KS x W WMMAs (W = FM x FN, B-outer: WMMA p is K step p / W, B fragment p % W / FM, A fragment p % FM);
-// table.at[p] is the LDS -> register load issued after WMMA p. Barrier 1 at P1 (after the block's last current-stage
-// load) precedes the TDM of the next-but-one block into the freed stage, barrier 2 at P2 follows the arrival of the
-// next block; the loads after P2 fill the first K steps of the next block. Fragment (ks, idx) of A goes to ring slot
-// (ks x FM + idx) % NAS, of B to NAS + (ks x FN + idx) % NBS. Invariants (check): WAR >= GUARD WMMAs after the slot's
-// last read; RAW >= D WMMAs reading exactly the loaded fragment, no other load into the slot in between;
-// current-stage loads before P1, next-stage loads after P2 (read in the next block); none in the first FIRST WMMAs of
-// a block (a block starts a basic block, where the compiler forgets the WMMAs in flight); every fragment loaded once.
-// =====================================================================================================================
 enum LoadKind { NONE, A_CUR, B_CUR, A_NXT, B_NXT };
 struct LoadEv {
     int kind;
@@ -180,7 +185,6 @@ struct LoadSched {
     static constexpr int last_read(bool a, int ks, int idx) {
         return ks * W + (a ? (FN - 1) * FM + idx : idx * FM + FM - 1);
     }
-    // block-relative last read of the previous content of fragment (ks, idx)'s slot (< 0: the previous block)
     static constexpr int prev_last_read(bool a, int ks, int idx) {
         const int n  = a ? FM : FN;
         const int g  = ks * n + idx - (a ? NAS : NBS);
@@ -196,7 +200,6 @@ struct LoadSched {
         bool ok;
     };
 
-    // Earliest-deadline-first placement of n loads into positions [lo, hi), one per WMMA; false if a deadline misses.
     static constexpr bool place(Table &t, const LoadEv *ev, const int *rel, const int *dl, int n, int lo, int hi) {
         bool done[NL] = {};
         int left = n;
@@ -220,8 +223,6 @@ struct LoadSched {
         return left == 0;
     }
 
-    // K steps n0 .. KS - 1 as current-stage loads from FIRST, P1 right after the last of them, P2 = P1 + gap, then K
-    // steps 0 .. n0 - 1 of the next block as next-stage loads.
     static constexpr Table build_n0(int n0, int gap) {
         Table t{};
         for (int p = 0; p < MMAS; p++) {
@@ -268,7 +269,6 @@ struct LoadSched {
         return t;
     }
 
-    // The smallest n0 that schedules, with the widest P1 -> P2 window (one K step, halved until it fits).
     static constexpr Table build_fixed() {
         for (int n0 = 1; n0 < KS; n0++) {
             for (int gap = W; gap >= 1; gap /= 2) {
@@ -281,8 +281,6 @@ struct LoadSched {
         return Table{};
     }
 
-    // Every load in its window [previous content's last read + GUARD, first use - D] (block-relative; negative = a
-    // next-stage load in the previous block), EDF over the positions (P2 - MMAS, 0) and [FIRST, P1).
     static constexpr Table build_p(int p1, int p2) {
         Table t{};
         for (int p = 0; p < MMAS; p++) {
@@ -337,7 +335,6 @@ struct LoadSched {
         return t;
     }
 
-    // All P1 and P2 - P1 in {1, 2, 4, 8, 16}: the most slack before P1 (wait_ds 0), then the earliest P2.
     static constexpr Table build_search() {
         Table best{};
         best.ok = false;
@@ -397,11 +394,6 @@ struct LoadSched {
     }
 };
 
-// Software-pipelined K loop of the 4-wave kernels over k_iters blocks of the schedule TB (block it in stage it % 2):
-// mma(p, par): WMMA p, then a compiler fence (and what may follow it); at_p1(par, it): after barrier 1, the TDM of
-// block it + 2 into stage par; at_p2(par): after barrier 2 (wait_tdm<WAIT_TDM>: block it + 1 has landed);
-// load(p, par): the load TB.at[p] (current stage par, next stage par ^ 1); keep(q): keep the slots WMMA q reads live
-// past it (called for the GUARD WMMAs before the load; no full va_vdst wait).
 template <int MMAS, int GUARD, int WAIT_TDM, const auto &TB, typename Mma, typename Load, typename P1, typename P2,
           typename Keep>
 __device__ __forceinline__ void pipelined_k_loop(int k_iters, Mma &&mma, Load &&load, P1 &&at_p1, P2 &&at_p2,
@@ -443,17 +435,11 @@ __device__ __forceinline__ void pipelined_k_loop(int k_iters, Mma &&mma, Load &&
     }
 }
 
-// =====================================================================================================================
-// Epilogue
-// =====================================================================================================================
-// Accumulator fragment (16x16 fp32, rt_16x16_s) of this lane as 8 floats.
 template <typename RT>
 __device__ __forceinline__ v8f frag8(const RT &t) {
     return *reinterpret_cast<const v8f *>(t.data);
 }
 
-// Split-K partials: the fp32 fragments (FM x FN per wave, lane rows row0 + 16 i, columns col0 + 16 j) straight to the
-// workspace tile ws (column-major, ld M), 32-bit offsets from the uniform tile base while they fit (M < 2^22).
 template <int FM, int FN, typename ACC>
 __device__ __forceinline__ void store_partials(float *ws, const ACC &acc, int row0, int col0, int M, bool edge,
                                                int m_rem, int n_rem) {
@@ -472,8 +458,6 @@ __device__ __forceinline__ void store_partials(float *ws, const ACC &acc, int ro
     }
 }
 
-// Stage the accumulators to LDS as StT, column c at c * (BR * sizeof(StT) + 16); scale (16-bit staging, a uniform
-// branch): alpha applied before the one rounding.
 template <int FM, int FN, int BR, typename StT, typename ACC>
 __device__ __forceinline__ void stage_acc(uint32_t lds, const ACC &acc, int row0, int col0, float alpha, bool scale) {
     auto stage = [&](auto SCALE) {
@@ -497,7 +481,6 @@ __device__ __forceinline__ void stage_acc(uint32_t lds, const ACC &acc, int row0
     }
 }
 
-// EPI_THREADS: threads of the workgroup storing the tile.
 template <int BLOCK_ROW, int BLOCK_COL, typename StT, GemmEpilogue EPILOGUE, bool ACCUMULATE, typename OutT,
           typename AuxT, bool PLAIN_ALPHA, bool EDGE, int EPI_THREADS>
 __device__ __forceinline__ void gemm_epilogue(uint32_t lds0, OutT *__restrict__ d, const AuxT *__restrict__ bias,
@@ -558,11 +541,6 @@ __device__ __forceinline__ void gemm_epilogue(uint32_t lds0, OutT *__restrict__ 
     }
 }
 
-// Copy the LDS-staged 256x256 tile (column c at c * STRIDE, 2-byte rows) to D (column-major, ld M) for the non-edge
-// plain epilogue. Per thread 64 columns of 16 B, software-pipelined in batches of 8: batch b + 1 is read from LDS
-// before batch b is stored, so a batch's registers are reused only a batch after its stores issued (gemm_epilogue's
-// loop reuses them at once: one s_wait_xcnt 0 per 4 stores), and a uniform base + 32-bit lane offset needs one 64-bit
-// add per store instead of 64-bit multiply-adds. Needs 512 * M < 2^32 (callers check M < 2^23).
 template <int STRIDE, typename OutT>
 __device__ __forceinline__ void w4_copy_out(uint32_t lds0, OutT *d, int M, int m_tile, int n_tile) {
     constexpr int ROW_CHUNKS = 32;
@@ -597,8 +575,6 @@ __device__ __forceinline__ void w4_copy_out(uint32_t lds0, OutT *d, int M, int m
     });
 }
 
-// Staged epilogue of a BR x BC tile: accumulators -> LDS at lds0 (stage_acc), then D (and bias / aux) from LDS
-// (gemm_epilogue; plain 16-bit interior 256x256 tiles by w4_copy_out).
 template <int BR, int BC, int FM, int FN, typename StT, GemmEpilogue EPILOGUE, bool ACCUMULATE, typename OutT,
           typename AuxT, bool PLAIN_ALPHA, typename ACC>
 __device__ __forceinline__ void staged_epilogue(uint32_t lds0, const ACC &acc, int row0, int col0, bool scale,
@@ -624,7 +600,6 @@ __device__ __forceinline__ void staged_epilogue(uint32_t lds0, const ACC &acc, i
         lds0, d, bias, aux, alpha, beta, M, N, m_tile, n_tile);
 }
 
-// All partials of an element are loaded before the first add; fixed z order keeps the sum deterministic.
 template <typename OutT, bool ACC>
 __global__ void __launch_bounds__(REDUCE_THREADS)
 splitk_reduce_kernel(const float *__restrict__ ws, OutT *__restrict__ D, float alpha, float beta, size_t mn,
@@ -653,17 +628,12 @@ splitk_reduce_kernel(const float *__restrict__ ws, OutT *__restrict__ D, float a
     }
 }
 
-// =====================================================================================================================
-// Host
-// =====================================================================================================================
-// Launch a GEMM kernel (THREADS threads) with `lds` bytes of dynamic LDS.
 template <typename... KArgs, typename... Args>
 static void launch_kernel(void (*kernel)(KArgs...), dim3 grid, int lds, hipStream_t stream, Args &&...args) {
     hipFuncSetAttribute(reinterpret_cast<const void *>(kernel), hipFuncAttributeMaxDynamicSharedMemorySize, lds);
     hipLaunchKernelGGL(kernel, grid, dim3(THREADS), lds, stream, std::forward<Args>(args)...);
 }
 
-// The split-K reduce of the fp32 partials at workspace into D (fp32, fp16 or bf16).
 template <typename Args>
 static void launch_reduce(const Args &args, const void *workspace, int splits) {
     auto launch = [&](auto out) {
@@ -684,7 +654,6 @@ static void launch_reduce(const Args &args, const void *workspace, int splits) {
     }
 }
 
-// Every pointer 16-byte aligned (nullptr included).
 template <typename... P>
 static bool aligned16(const P *...p) {
     return (reinterpret_cast<uintptr_t>(p) | ...) % 16 == 0;
@@ -696,16 +665,13 @@ struct GemmPlan {
     int bm                = 256;
     int bn                = 256;
     void *workspace       = nullptr;
-    size_t workspace_size = 0;  // usable bytes at workspace (aligned)
-    // MXFP8 256x256: the scale tensors to launch it with (K-major: group-major, row pitch sr_a / sr_b)
+    size_t workspace_size = 0;
     const void *scale_a = nullptr;
     const void *scale_b = nullptr;
     int sr_a            = 0;
     int sr_b            = 0;
 };
 
-// Epilogue and workspace of a GEMM; the tile is 256x256, unsplit (the epilogue-fused GEMMs run it), and plan_tile
-// chooses the tile and split of DEFAULT GEMMs.
 template <typename Args>
 static bool plan_gemm(const Args &args, GemmPlan *plan) {
     const bool bias = args.bias != nullptr;
@@ -728,11 +694,6 @@ static bool plan_gemm(const Args &args, GemmPlan *plan) {
     return true;
 }
 
-// Per-CU time model of a tile (fitted on measured tile x split sweeps): a workgroup takes
-// kb x max(share x tc, tb x act) + share x f us for kb = ceil(K blocks / s) (tc = compute-bound time per block, tb =
-// per-block time when every CU streams, scaled by act = workgroups resident per CU, f = fixed cost: head latency,
-// epilogue; share = 1 alone or 2 x f2 for occ = 2 co-resident workgroups); full rounds then the last one;
-// + sa x s x M x N / CUs + sb for split-K's partials and reduce.
 struct TileModel {
     int bm;
     int bn;
@@ -746,12 +707,9 @@ struct TileCosts {
     double f2;
     double sa;
     double sb;
-    int split_round_kb;  // a split grid beyond one occupancy round only with >= split_round_kb K blocks per split
+    int split_round_kb;
 };
 
-// DEFAULT GEMMs: the tile x split (from `splits`, up to the tile's max_split; every split >= 1 K block, partials
-// within the workspace) with the least modelled busiest-CU time; extra_256 is added to the 256x256 tile's. Ties keep
-// the earlier candidate.
 template <size_t NT, size_t NS>
 static void plan_tile(const TileModel (&tiles)[NT], const int (&splits)[NS], const TileCosts &k, int block_k,
                       double extra_256, int M, int N, int K, int cu_count, GemmPlan *plan) {

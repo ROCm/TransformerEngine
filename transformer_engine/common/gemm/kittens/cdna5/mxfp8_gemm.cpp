@@ -3,8 +3,6 @@
  * License for AMD contributions = MIT. See LICENSE for more information
 *************************************************************************/
 
-// MXFP8 (block-scaled FP8) GEMM for gfx1250: 4-wave kernels, TDM-filled LDS double buffer, scaled 16x16x128 WMMA.
-
 #include "hip/hip_runtime.h"
 #include <algorithm>
 #include <cstdint>
@@ -24,13 +22,12 @@ constexpr int STAGES    = 2;
 constexpr int OP_LD     = BLOCK_K + 16;
 constexpr int SC_K      = BLOCK_K / 32;
 
-// LDS stage of a ROWS-wide operand: MN-major [BLOCK_K][ROWS + 16] or K-major [ROWS][OP_LD], whichever is larger.
+constexpr int FRAG_VGPRS                   = 16;
+constexpr int STRICT_WMMA_SCALE_VGPR_LIMIT = 256;
+
 constexpr int op_stage(int rows) { return BLOCK_K * (rows + 16); }
 constexpr int sc_stage(int rows) { return SC_K * (rows + 32); }
 constexpr int lds_bytes(int bm, int bn) { return STAGES * (op_stage(bm) + op_stage(bn) + sc_stage(bm) + sc_stage(bn)); }
-// Tiles: 256x256 runs w4 (every epilogue; the epilogue-fused GEMMs always run it), 256x128 / 128x128 run w4tm
-// (DEFAULT / split-K partials). plan_tile picks the tile and split of DEFAULT GEMMs (TileModel; one workgroup per CU);
-// 256x256 costs MX_SW0 + MX_SW1 x rows x K / 32 / 1e6 more for the in-call swizzle of compact K-major scales.
 constexpr TileModel MX_TILES[] = {{256, 256, 1, 8, 1.627, 1.944, 5.47},
                                   {256, 128, 1, 4, 0.996, 1.840, 5.58},
                                   {128, 128, 1, 8, 0.904, 1.030, 5.00}};
@@ -43,12 +40,20 @@ using kittens::v4u32;
 using kittens::v8u32;
 
 using FragT = kittens::rt_base<kittens::fp8e4m3, kittens::ducks::rt_layout::row, kittens::ducks::rt_shape::rt_16x128>;
+static_assert(sizeof(FragT) == FRAG_VGPRS * sizeof(uint32_t));
 
-// One 16x128 operand fragment: MN-major with 8 x ds_load_tr8_b64 (one per 16 K rows), else 4 x ds_load_b128.
+__device__ __forceinline__ kittens::i32x2 load_tr8(uint32_t addr) {
+    return __builtin_amdgcn_ds_load_tr8_b64_v2i32(lds_ptr<kittens::i32x2>(addr));
+}
+
 template <bool MN, int LD>
 __device__ __forceinline__ void load_frag(FragT &dst, uint32_t base, int frag, int ks) {
     if constexpr (MN) {
-        kittens::load_lds_f8_tr<LD>(dst, base + ks * K_STEP * LD + frag * 16);
+        kittens::i32x2 *d = reinterpret_cast<kittens::i32x2 *>(dst.data);
+#pragma unroll
+        for (int l = 0; l < 8; l++) {
+            d[l] = load_tr8(base + ks * K_STEP * LD + frag * 16 + l * 16 * LD);
+        }
     } else {
         const uint32_t addr = base + frag * 16 * LD + ks * K_STEP;
         kittens::u32x4 *d   = reinterpret_cast<kittens::u32x4 *>(dst.data);
@@ -59,10 +64,8 @@ __device__ __forceinline__ void load_frag(FragT &dst, uint32_t base, int frag, i
     }
 }
 
-using kittens::mma_ABt_base_mx;  // SEL_*: lane half holding the e8m0 scales; REUSE_*: previous WMMA same A (B)
-using kittens::sched::keep_live;  // empty register use: the next load cannot take these VGPRs (no wait on a WMMA)
+using kittens::mma_ABt_base_mx;
 
-// TDM load from prebuilt descriptor groups 1-3; count 0 is the NULL descriptor.
 __device__ __forceinline__ void tdm_load(uint32_t count, uint32_t lds, uint64_t gaddr, const v8u32 &g1,
                                          const v4u32 &g2, const v4u32 &g3) {
     const v4u32 g0 = {count, lds, static_cast<uint32_t>(gaddr),
@@ -70,7 +73,6 @@ __device__ __forceinline__ void tdm_load(uint32_t count, uint32_t lds, uint64_t 
     kittens::emit_tensor_load_to_lds(g0, g1, g2, g3);
 }
 
-// TDM descriptor groups 1-3 of one wave's part of an operand or scale tile: [0] head block, [1] full blocks.
 struct TdmPart {
     v8u32 g1[2];
     v4u32 g2;
@@ -128,7 +130,6 @@ __device__ __forceinline__ TdmPart make_tdm_part(const uint8_t *A, const uint8_t
 #pragma unroll
     for (int full = 0; full < 2; full++) {
         const int kq      = (full ? BLOCK_K : k_head) >> k_shift;
-        // Extent left from this part's origin along the split dimension (MN-major operand K: 32-row blocks).
         const int left    = mn ? kq - (scales ? r0 : r0 / 32) : rem - r0;
         const bool valid  = left > 0;
         const uint32_t lv = valid ? uint32_t(left) : 0u;
@@ -149,7 +150,6 @@ __device__ __forceinline__ TdmPart make_tdm_part(const uint8_t *A, const uint8_t
     return t;
 }
 
-// Logical K block blk >= 1 into stage st; !pred is the NULL descriptor (moves nothing).
 __device__ __forceinline__ void tdm_block(const TdmPart &op, const TdmPart &sc, int blk, int st, bool pred, int su,
                                           int k_iters) {
     const uint64_t pb = pred ? uint64_t(stagger_k(blk, su, k_iters)) : 0;
@@ -157,22 +157,14 @@ __device__ __forceinline__ void tdm_block(const TdmPart &op, const TdmPart &sc, 
     tdm_load(pred ? sc.cnt[1] : 0u, sc.lds + st * sc.stage, sc.gaddr + pb * sc.step, sc.g1[1], sc.g2, sc.g3[1]);
 }
 
-// ---------------------------------------------------------------------------------------------------------------
-// w4tm: 4-wave MXFP8 kernels for the tiles below 256x256 (256x128, 128x128), TN / NN / NT, compact (rowwise K-major /
-// columnwise MN-major) scales as given. 2 x 2 waves of (16 FM) x (16 FN), a BM x BN LDS layout and TDM parts (wave w
-// moves part w >> 1 of 2 of operand w & 1 and of its scale tile; head block: whole tiles on waves 0-3), 2 stages (P1:
-// TDM of block it + 2 into the freed stage; P2: wait_tdm<2> + barrier, then the next block's scales and next-stage
-// fragments), fragment ring of 2 K steps (128-K fp8 fragments), generated load schedule (LoadSched; MXFP8 WMMAs take
-// 16 cycles: RAW >= 8 WMMAs, no load in the first 4 of a block, WAR guard 5). Scales: both K steps of a block per lane
-// row in one i32x2, double-buffered by block parity in registers.
-// The 128x128 B ring has 4 slots (one K step: 12 fragments instead of 16, keeps the low-256 VGPRs the WMMA scale
-// operands need free under gfx1250-strict; WAR guard 4) and the searched schedule (build_search).
 template <bool TRANSA, bool TRANSB, int FM, int FN, GemmEpilogue EPILOGUE, bool ACCUMULATE, typename OutT>
 struct W4tmCfg {
     static constexpr int BM    = 32 * FM;
     static constexpr int BN    = 32 * FN;
     static constexpr bool T44  = FM == 4 && FN == 4;
     static constexpr int NBS   = T44 ? 4 : 2 * FN;
+    static_assert(!T44 || (2 * FM + NBS) * FRAG_VGPRS < STRICT_WMMA_SCALE_VGPR_LIMIT,
+                  "gfx1250-strict: WMMA scale operands need free VGPRs below v256");
     static constexpr int GUARD = T44 ? 4 : 5;
     using S = LoadSched<FM, FN, K_STEPS, 2 * FM, NBS, 4, 8, GUARD>;
     static constexpr typename S::Table TB = T44 ? S::build_search() : S::build_fixed();
@@ -180,10 +172,9 @@ struct W4tmCfg {
     using StT = std::conditional_t<EPILOGUE == GemmEpilogue::DEFAULT && !ACCUMULATE && sizeof(OutT) == 2, OutT, float>;
     static constexpr int OPS = lds_bytes(BM, BN);
     static constexpr int EPI = BN * (BM * int(sizeof(StT)) + 16);
-    // PARK: 36 B of epilogue scalars kept in LDS across the K loop (beyond the stages and the epilogue staging)
     static constexpr int PARK = ((OPS > EPI ? OPS : EPI) + 15) / 16 * 16;
     static constexpr int LDS  = PARK + 48;
-    static_assert(LDS <= 320 * 1024);
+    static_assert(LDS <= CU_LDS_BYTES);
 };
 
 template <bool TRANSA, bool TRANSB, int FMT_A, int FMT_B, GemmEpilogue EPILOGUE, bool ACCUMULATE, typename OutT,
@@ -222,7 +213,6 @@ void w4tm_gemm_kernel(const uint8_t *A, const uint8_t *B, const uint8_t *scale_A
         const int b1     = nb * (z + 1) / splits;
         k0 = z == 0 ? 0 : kh + b0 * BLOCK_K;
         kz = (b1 - b0) * BLOCK_K + (z == 0 ? kh : 0);
-        // (D is offset by the split in the epilogue: keeps the D argument out of SGPRs across the K loop)
     }
     const int tiles_M = kittens::ceil_div(M, BM);
     const int tiles_N = kittens::ceil_div(N, BN);
@@ -250,7 +240,6 @@ void w4tm_gemm_kernel(const uint8_t *A, const uint8_t *B, const uint8_t *scale_A
         return make_tdm_part<TRANSA, TRANSB, BM, BN>(A, B, scale_A, scale_B, M, N, K, m_tile, n_tile, k0, k_head, lds0,
                                                      is_b, scales, part, nparts);
     };
-    // Head block first (its descriptor dies before the loop's are built: lower SGPR peak).
     {
         const TdmPart t_h = make_part((wid & 1) != 0, wid >= 2, 0, 1);
         tdm_load(t_h.cnt[0], t_h.lds, t_h.src, t_h.g1[0], t_h.g2, t_h.g3[0]);
@@ -275,32 +264,30 @@ void w4tm_gemm_kernel(const uint8_t *A, const uint8_t *B, const uint8_t *scale_A
         b_st[st]  = b_lane + st * op_stage(BN);
         sa_st[st] = sa_lane + st * sc_stage(BM);
         sb_st[st] = sb_lane + st * sc_stage(BN);
-        kittens::sched::own_vgpr(a_st[st]);
-        kittens::sched::own_vgpr(b_st[st]);
-        kittens::sched::own_vgpr(sa_st[st]);
-        kittens::sched::own_vgpr(sb_st[st]);
+        own_vgpr(a_st[st]);
+        own_vgpr(b_st[st]);
+        own_vgpr(sa_st[st]);
+        own_vgpr(sb_st[st]);
     }
-    // Scales of a block: lane row word pair {K step 0, K step 1} per two fragments, parity-buffered.
     kittens::i32x2 sca[2][FM / 2];
     kittens::i32x2 scb[2][FN / 2];
     auto load_scales = [&](int sp, int st) {
 #pragma unroll
         for (int p = 0; p < FM / 2; p++) {
             sca[sp][p] = TRANSA ? *lds_ptr<kittens::i32x2>(sa_st[st] + p * 32 * SC_K)
-                                : kittens::load_lds_scale_tr(sa_st[st] + p * 32);
+                                : load_tr8(sa_st[st] + p * 32);
         }
 #pragma unroll
         for (int p = 0; p < FN / 2; p++) {
-            scb[sp][p] = TRANSB ? kittens::load_lds_scale_tr(sb_st[st] + p * 32)
+            scb[sp][p] = TRANSB ? load_tr8(sb_st[st] + p * 32)
                                 : *lds_ptr<kittens::i32x2>(sb_st[st] + p * 32 * SC_K);
         }
     };
 
     kittens::rt_fl<FM * 16, FN * 16, kittens::col_l, kittens::rt_16x16_s> acc;
     kittens::zero(acc);
-    kittens::rt_ring<FragT, NA> fa;
-    kittens::rt_ring<FragT, CFG::NBS> fb;
-    // Load ev of the table into its slot, from stage st (st ^ 1 for next-stage loads).
+    rt_ring<FragT, NA> fa;
+    rt_ring<FragT, CFG::NBS> fb;
     auto load = [&](auto P, auto ST) {
         constexpr LoadEv ev = CFG::TB.at[decltype(P)::value];
         constexpr int st    = decltype(ST)::value;
@@ -323,9 +310,6 @@ void w4tm_gemm_kernel(const uint8_t *A, const uint8_t *B, const uint8_t *scale_A
     });
     kittens::sched::compiler_fence();
 
-    // Epilogue scalars parked in LDS (CFG::PARK, outside the stages and the epilogue staging) across the K loop, whose
-    // TDM descriptors need the SGPRs (NN: both descriptor kinds; 2-6 SGPRs spilled to VGPR lanes otherwise); read
-    // back after it (the loop's barriers order the write) and made scalar (kittens::uniform).
     if (wid == 0 && lane == 0) {
         const uint64_t dp = reinterpret_cast<uint64_t>(D);
         *lds_ptr<v4i>(lds0 + CFG::PARK)      = v4i{M, N, m_tile, n_tile};
@@ -350,15 +334,15 @@ void w4tm_gemm_kernel(const uint8_t *A, const uint8_t *B, const uint8_t *scale_A
         load,
         [&](auto PAR, int it) { tdm_block(t_op, t_sc, it + 2, decltype(PAR)::value, it + 2 < k_iters, su, k_iters); },
         [&](auto PAR) {
-            load_scales(decltype(PAR)::value ^ 1, decltype(PAR)::value ^ 1);  // block it + 1 (its stage has landed)
+            load_scales(decltype(PAR)::value ^ 1, decltype(PAR)::value ^ 1);
             kittens::sched::compiler_fence();
         },
         [&](auto Q) {
             constexpr int q  = decltype(Q)::value;
             constexpr int qk = q / W;
-            kittens::sched::keep_live(fb.template slot<S::slot_b(qk, q % W / FM) - NA>());
+            keep_live(fb.template slot<S::slot_b(qk, q % W / FM) - NA>());
             if constexpr (q % W >= W - FM) {
-                kittens::sched::keep_live(fa.template slot<S::slot_a(qk, q % FM)>());
+                keep_live(fa.template slot<S::slot_a(qk, q % FM)>());
             }
         });
 
@@ -367,43 +351,33 @@ void w4tm_gemm_kernel(const uint8_t *A, const uint8_t *B, const uint8_t *scale_A
     kittens::sched::compiler_fence();
     const v4i ep0  = *lds_ptr<v4i>(lds0 + CFG::PARK);
     const v4i ep1  = *lds_ptr<v4i>(lds0 + CFG::PARK + 16);
-    const int eM   = kittens::uniform(ep0[0]);
-    const int eN   = kittens::uniform(ep0[1]);
-    const int em   = kittens::uniform(ep0[2]);
-    const int en   = kittens::uniform(ep0[3]);
-    void *ep_d     = reinterpret_cast<void *>(uint64_t(uint32_t(kittens::uniform(ep1[2]))) << 32 |
-                                              uint32_t(kittens::uniform(ep1[1])));
+    const int eM   = __builtin_amdgcn_readfirstlane(ep0[0]);
+    const int eN   = __builtin_amdgcn_readfirstlane(ep0[1]);
+    const int em   = __builtin_amdgcn_readfirstlane(ep0[2]);
+    const int en   = __builtin_amdgcn_readfirstlane(ep0[3]);
+    void *ep_d     = reinterpret_cast<void *>(uint64_t(uint32_t(__builtin_amdgcn_readfirstlane(ep1[2]))) << 32 |
+                                              uint32_t(__builtin_amdgcn_readfirstlane(ep1[1])));
     const bool edge = (em + 1) * BM > eM || (en + 1) * BN > eN || eM % 8 != 0;
     kittens::sync::wait_tdm<0>();
     kittens::sync::wait_ds<0>();
     if constexpr (EPILOGUE == GemmEpilogue::SPLIT_K) {
-        const int ez = kittens::uniform(ep1[0]);
+        const int ez = __builtin_amdgcn_readfirstlane(ep1[0]);
         float *d     = static_cast<float *>(ep_d) + size_t(ez) * eM * eN + size_t(en) * BN * eM + size_t(em) * BM;
         store_partials<FM, FN>(d, acc, row0, col0, eM, edge, eM - em * BM, eN - en * BN);
     } else {
-        const float e_alpha = __builtin_bit_cast(float, kittens::uniform(ep1[3]));
-        const float e_beta  = __builtin_bit_cast(float, kittens::uniform(*lds_ptr<int>(lds0 + CFG::PARK + 32)));
-        // TN plain (bf16 / fp16) staging with alpha != 1: alpha before the rounding (TN has no PLAIN_ALPHA epilogue;
-        // NN / NT apply it in gemm_epilogue), as the 256x256 kernel. Uniform branch.
+        const float e_alpha = __builtin_bit_cast(float, __builtin_amdgcn_readfirstlane(ep1[3]));
+        const float e_beta  =
+            __builtin_bit_cast(float, __builtin_amdgcn_readfirstlane(*lds_ptr<int>(lds0 + CFG::PARK + 32)));
         staged_epilogue<BM, BN, FM, FN, typename CFG::StT, EPILOGUE, ACCUMULATE, OutT, AuxT, !TRANSA>(
             lds0, acc, row0, col0, TRANSA && e_alpha != 1.f, edge, static_cast<OutT *>(ep_d),
             static_cast<const AuxT *>(bias), static_cast<AuxT *>(aux), e_alpha, e_beta, eM, eN, em, en);
     }
 }
 
-// =====================================================================================================================
-// w4: 4-wave MXFP8 256x256x256 kernel (hipBLASLt-style): 4 waves (one per SIMD, 1 WG/CU) x 128x128, the whole A K tile
-// register-resident (16-slot ring) + a 12-slot B ring, 2 LDS stages; per tile 128 scaled WMMAs in B-outer runs of 8
-// (B reuse). Barrier 1 at P1 (after the last read of the tile's stage) -> TDM of block j+2 into it; an LDS-quiet
-// window; wait_tdm<2> + barrier 2 at P2 (only block j+2 still in flight: the TDM queue never drains); then the next
-// tile's step-0 reads. Scales are group-major ([K/128][rows][4 B], the gfx1250 "pre-swizzled" layout): one contiguous
-// 1 KB TDM run per wave and block (operand w & 1, 128-K group w >> 1). Compact K-major scales stream too slowly at 4
-// waves (the TDM row requests of 8-byte scale rows), so they are swizzled in the call.
-// =====================================================================================================================
 namespace w4 {
 
-constexpr int FR      = 8;                    // 16-row fragments per wave per operand
-constexpr int MMAS    = K_STEPS * FR * FR;    // 128 WMMAs per 256-K tile
+constexpr int FR      = 8;
+constexpr int MMAS    = K_STEPS * FR * FR;
 constexpr int P1      = 55;
 constexpr int P2      = 79;
 constexpr int GUARD   = 9;
@@ -416,17 +390,16 @@ constexpr int OFF_SB  = OFF_SA + STAGES * SC_STG;
 constexpr int LDS     = lds_bytes(256, 256);
 static_assert(FR * 16 * 2 == 256 && K_STEPS == 2 && OFF_SB + STAGES * SC_STG == LDS);
 
+constexpr uint32_t E8M0_ONE_X4 = 0x7f7f7f7fu;
+
 enum Kind { NONE, A_CUR, B_CUR, SC_CUR, A_NXT, B_NXT, SC_NXT };
 struct Ev {
     int kind;
     int idx;
 };
 
-// B ring slot of fragment b in K step ks (step 0: b; step 1: b < 4 reuse step 0's slots, others 8..11).
 constexpr int b_slot(int ks, int b) { return ks == 0 || b < 4 ? b : b + 4; }
 
-// Load issued after WMMA p (ks = p / 64, b = p % 64 / 8, a = p % 8): phase 1 reads step 1 of this tile (stage of
-// the tile), phase 3 reads step 0 and the step-0 scales of the next tile (other stage).
 constexpr Ev load_at(int p) {
     constexpr int ph[34][3] = {{14, A_CUR, 0},  {15, SC_CUR, 1}, {16, A_CUR, 1},  {18, A_CUR, 2},  {20, A_CUR, 3},
                                {22, A_CUR, 4},  {24, B_CUR, 0},  {26, A_CUR, 5},  {28, A_CUR, 6},  {30, A_CUR, 7},
@@ -443,7 +416,6 @@ constexpr Ev load_at(int p) {
     return {NONE, 0};
 }
 
-// Ring slot written by a load (-1: scales): 0..15 A (ks * 8 + a), 16..27 B.
 constexpr int dst_slot(Ev e) {
     switch (e.kind) {
     case A_CUR: return FR + e.idx;
@@ -460,7 +432,6 @@ constexpr bool reads(int slot, int q) {
     return slot < 16 ? slot == ks * FR + q % FR : slot - 16 == b_slot(ks, q % 64 / FR);
 }
 
-// The LoadSched invariants (WAR GUARD, RAW 16, stage windows, FIRST) for this schedule's ring (b_slot) and scale loads.
 constexpr bool schedule_ok() {
     if (!(P1 >= 44 && P1 < P2 && P2 < 80)) {
         return false;
@@ -513,11 +484,6 @@ constexpr Table make_table() {
 }
 constexpr Table TABLE = make_table();
 
-// TDM descriptor of a group-major scale tile (a K-major operand's rowwise scales, swizzled in the call): source
-// [K/128][sr][4 B] (sr >= rows), `ng` 128-K groups of the tile's 256 rows (1 KB contiguous per group) from group
-// part * ng of the block (part >= 2 / ng: NULL). LDS per stage [2 groups][256 rows][4 B]. Rows beyond M / N are
-// zero-filled, and so are groups >= kg (the partial K block: kg = its 128-K groups that exist; the bytes of a partial
-// group beyond K are padding, E8M0 1.0 by the in-call swizzle).
 __device__ __forceinline__ TdmPart make_tdm_sws(const uint8_t *scale_A, const uint8_t *scale_B, int M, int N,
                                                 int m_tile, int n_tile, int k0, uint32_t lds0, bool is_b, int part,
                                                 int ng, int sr, int kg = 2) {
@@ -531,7 +497,6 @@ __device__ __forceinline__ TdmPart make_tdm_sws(const uint8_t *scale_A, const ui
     t.lds   = lds0 + OFF_SA + (is_b ? STAGES * SC_STG : 0) + g * 256 * 4;
     t.src   = reinterpret_cast<uint64_t>((is_b ? scale_B : scale_A) + (size_t(k0 / 128 + g) * sr + size_t(tile) * 256) * 4);
     t.gaddr = t.src;
-    // Byte elements, no padding, no multicast mask.
     const uint32_t dim0    = valid ? uint32_t(rem) * 4 : 0u;
     const uint32_t dim1    = uint32_t(std::min(ng, kg));
     const uint32_t tile0   = 256u * 4;
@@ -547,13 +512,6 @@ __device__ __forceinline__ TdmPart make_tdm_sws(const uint8_t *scale_A, const ui
     return t;
 }
 
-// TN (both operands K-major), NN (A MN-major) or NT (A and B MN-major). K-major operands read group-major scales
-// (sr_a / sr_b: row pitch (rows) of a group); MN-major ones read their compact columnwise scales ([K / 32][rows], TDM
-// rows of 256 B, ds_load_tr8 scale loads); MN-major fragments always ds_load_tr8. Same schedule, barriers and TDM ring
-// for every layout.
-// Any K % 32 == 0: a partial K block (kz % 256 != 0, kz = this split's K) is logical block 0, loaded whole in the
-// prologue with its K extent (the TDM zero-fills the rest of the 256-K block: zero data, zero or padding scales) from
-// the END of the split's K range, so the full blocks 1 .. k_iters - 1 stay 256-aligned (128-K scale groups intact).
 template <bool TRANSA, bool TRANSB, int FMT_A, int FMT_B, GemmEpilogue EPILOGUE, bool ACCUMULATE, typename OutT,
           typename AuxT>
 __global__ __launch_bounds__(THREADS, 1) __attribute__((amdgpu_waves_per_eu(1, 1)))
@@ -574,7 +532,6 @@ void w4_gemm_kernel(const uint8_t *A, const uint8_t *B, const uint8_t *scale_A, 
     int k0 = 0;
     int kz = K;
     if constexpr (EPILOGUE == GemmEpilogue::SPLIT_K) {
-        // Split z: full blocks b0 .. b1 - 1; the last split also takes the partial block (splits <= K / 256).
         const int splits = gridDim.z;
         const int z      = tc.z;
         const int nb     = K / BLOCK_K;
@@ -587,7 +544,7 @@ void w4_gemm_kernel(const uint8_t *A, const uint8_t *B, const uint8_t *scale_A, 
     const int tiles_M = kittens::ceil_div(M, 256);
     const int tiles_N = kittens::ceil_div(N, 256);
     const int k_iters = kittens::ceil_div(kz, BLOCK_K);
-    const int k_tail  = kz % BLOCK_K;  // != 0: logical block 0 = the partial block at k0 + (k_iters - 1) * 256
+    const int k_tail  = kz % BLOCK_K;
     const int k_head  = k_tail != 0 ? k_tail : BLOCK_K;
     const int k_h0    = k_tail != 0 ? k0 + (k_iters - 1) * BLOCK_K : k0;
     const int su      = stagger_shift(K >= STAGGER_KEY_N_MIN_K ? n_tile : m_tile, k_iters);
@@ -602,10 +559,6 @@ void w4_gemm_kernel(const uint8_t *A, const uint8_t *B, const uint8_t *scale_A, 
     const int s    = lane % 16;
     const int h    = lane / 16;
 
-    // Wave w moves half w / 2 of A (even w) or B and group w / 2 of that operand's scales: two transfers per wave and
-    // block, no role branch. Block 0: whole operand tiles (waves 0 / 1) and whole scale tiles (waves 2 / 3).
-    // Full blocks: logical block it >= 1 is physical 256-K block stagger_k(it) - (k_tail != 0) from k0. (Lambdas
-    // capture by value: by-reference captures put kernel arguments on the stack under gfx1250-strict.)
     const bool is_b  = (wid & 1) != 0;
     const int sr_w   = is_b ? sr_b : sr_a;
     const bool back  = k_tail != 0;
@@ -620,7 +573,7 @@ void w4_gemm_kernel(const uint8_t *A, const uint8_t *B, const uint8_t *scale_A, 
         t.gaddr = t.src - (back ? t.step : 0);
         return t;
     };
-    const bool sc_cw   = (wid & 1) ? B_MN : A_MN;  // this wave's operand has compact columnwise scales
+    const bool sc_cw   = (wid & 1) ? B_MN : A_MN;
     const TdmPart t_op = make_part(false, wid >> 1, 2, k0, BLOCK_K);
     const TdmPart t_sc = sc_cw ? make_part(true, wid >> 1, 2, k0, BLOCK_K) : make_sws(wid >> 1, 1, k0, 2);
 
@@ -628,7 +581,6 @@ void w4_gemm_kernel(const uint8_t *A, const uint8_t *B, const uint8_t *scale_A, 
     kittens::zero(acc);
 
     {
-        // Block 0 (the partial block if any: K extent k_head from k_h0, 128-K groups ceil(k_head / 128)).
         const TdmPart t_h = wid < 2 ? make_part(false, 0, 1, k_h0, k_head)
                             : sc_cw  ? make_part(true, 0, 1, k_h0, k_head)
                                      : make_sws(0, 2, k_h0, (k_head + 127) / 128);
@@ -645,50 +597,45 @@ void w4_gemm_kernel(const uint8_t *A, const uint8_t *B, const uint8_t *scale_A, 
     uint32_t b_st[STAGES];
 #pragma unroll
     for (int st = 0; st < STAGES; st++) {
-        // K-major: row s, 16 K bytes at 16 * h; MN-major (tr8): K row 8 * h + tr_row, 8 bytes at tr_col
         const int tr_row = (s & 3) + 4 * (s >> 3);
         const int tr_col = 8 * ((s >> 2) & 1);
         a_st[st] = lds0 + (A_MN ? (8 * h + tr_row) * OP_LD + m0 + tr_col : (m0 + s) * OP_LD + 16 * h) + st * OP_STG;
         b_st[st] = lds0 + OFF_B + (B_MN ? (8 * h + tr_row) * OP_LD + n0 + tr_col : (n0 + s) * OP_LD + 16 * h) +
                    st * OP_STG;
-        kittens::sched::own_vgpr(a_st[st]);
-        kittens::sched::own_vgpr(b_st[st]);
+        own_vgpr(a_st[st]);
+        own_vgpr(b_st[st]);
     }
-    // Scale bases for row pairs p even / odd (+128 B): every scale load offset (stage, group 1024 B, 256 * (p / 2))
-    // is a multiple of 256 B, so loads pair into ds_load_2addr_stride64_b32 with no address VALU.
     uint32_t sa_base[2];
     uint32_t sb_base[2];
 #pragma unroll
     for (int e = 0; e < 2; e++) {
-        // MN-major: columnwise scales [8 K groups][256 + 32], tr8 lane base (both K steps from one load)
         const int tr_row = (s & 3) + 4 * (s >> 3);
         const int tr_col = 8 * ((s >> 2) & 1);
         sa_base[e] = lds0 + OFF_SA + (A_MN ? tr_row * (256 + 32) + m0 + 16 * h + tr_col : (m0 + lane) * 4 + e * 128);
         sb_base[e] = lds0 + OFF_SB + (B_MN ? tr_row * (256 + 32) + n0 + 16 * h + tr_col : (n0 + lane) * 4 + e * 128);
-        kittens::sched::own_vgpr(sa_base[e]);
-        kittens::sched::own_vgpr(sb_base[e]);
+        own_vgpr(sa_base[e]);
+        own_vgpr(sb_base[e]);
     }
 
-    kittens::rt_ring<FragT, 2 * FR> fa;
-    kittens::rt_ring<FragT, FR + 4> fb;
+    rt_ring<FragT, 2 * FR> fa;
+    rt_ring<FragT, FR + 4> fb;
     int sca[K_STEPS][FR / 2];
     int scb[K_STEPS][FR / 2];
     auto load_scales = [&](int st, int ks) {
 #pragma unroll
         for (int p = 0; p < FR / 2; p++) {
             if constexpr (A_MN) {
-                sca[ks][p] = kittens::load_lds_scale_tr(sa_base[0] + st * SC_STG + p * 32)[ks];
+                sca[ks][p] = load_tr8(sa_base[0] + st * SC_STG + p * 32)[ks];
             } else {
-                sca[ks][p] = kittens::load_lds_scale_step(sa_base[p % 2] + st * SC_STG + ks * 1024 + p / 2 * 256, 0);
+                sca[ks][p] = *lds_ptr<int>(sa_base[p % 2] + st * SC_STG + ks * 1024 + p / 2 * 256);
             }
             if constexpr (B_MN) {
-                scb[ks][p] = kittens::load_lds_scale_tr(sb_base[0] + st * SC_STG + p * 32)[ks];
+                scb[ks][p] = load_tr8(sb_base[0] + st * SC_STG + p * 32)[ks];
             } else {
-                scb[ks][p] = kittens::load_lds_scale_step(sb_base[p % 2] + st * SC_STG + ks * 1024 + p / 2 * 256, 0);
+                scb[ks][p] = *lds_ptr<int>(sb_base[p % 2] + st * SC_STG + ks * 1024 + p / 2 * 256);
             }
         }
     };
-    // Load TB.at[p] (current stage par, next stage par ^ 1).
     auto load = [&](auto P, auto PAR) {
         constexpr Ev ev   = load_at(decltype(P)::value);
         constexpr int par = decltype(PAR)::value;
@@ -706,7 +653,6 @@ void w4_gemm_kernel(const uint8_t *A, const uint8_t *B, const uint8_t *scale_A, 
             load_scales(par ^ 1, 0);
         }
     };
-    // Prologue: step 0 of block 0 in phase 3's order (the loop head then merges equal s_wait_dscnt states).
     static_for<MMAS>([&](auto P) {
         constexpr int kind = load_at(decltype(P)::value).kind;
         if constexpr (kind == A_NXT || kind == B_NXT || kind == SC_NXT) {
@@ -722,17 +668,15 @@ void w4_gemm_kernel(const uint8_t *A, const uint8_t *B, const uint8_t *scale_A, 
             constexpr int ks = p / 64;
             constexpr int b  = p % 64 / FR;
             constexpr int a  = p % FR;
-            kittens::mma_mx_run_b<FMT_A, FMT_B, FR, a, b % 2>(acc.tiles[a][b], fa.template slot<ks * FR + a>(),
-                                                              fb.template slot<b_slot(ks, b)>(), sca[ks][a / 2],
-                                                              scb[ks][b / 2]);
+            mma_ABt_base_mx<FMT_A, FMT_B, a % 2, b % 2, false, (a + 1 < FR)>(
+                acc.tiles[a][b], fa.template slot<ks * FR + a>(), fb.template slot<b_slot(ks, b)>(), acc.tiles[a][b],
+                sca[ks][a / 2], scb[ks][b / 2]);
             kittens::sched::compiler_fence();
         },
         load,
         [&](auto PAR, int it) { tdm_block(t_op, t_sc, it + 2, decltype(PAR)::value, it + 2 < k_iters, su, k_iters); },
         [](auto) {},
         [&](auto Q) {
-            // B slots read by the last GUARD WMMAs; an A slot only after the last read of its K step (pinning all of
-            // them spills).
             constexpr int q  = decltype(Q)::value;
             constexpr int qk = q / 64;
             keep_live(fb.template slot<b_slot(qk, q % 64 / FR)>());
@@ -754,18 +698,11 @@ void w4_gemm_kernel(const uint8_t *A, const uint8_t *B, const uint8_t *scale_A, 
         std::conditional_t<EPILOGUE == GemmEpilogue::DEFAULT && !ACCUMULATE && sizeof(OutT) == 2, OutT, float>;
     kittens::sync::wait_tdm<0>();
     kittens::sync::wait_ds<0>();
-    // Plain (bf16 / fp16) staging: alpha applied before the one rounding (no PLAIN_ALPHA epilogue); NN / NT always,
-    // TN only for alpha != 1 (a uniform branch: the alpha == 1 loop is the unscaled one).
     staged_epilogue<256, 256, FR, FR, StT, EPILOGUE, ACCUMULATE, OutT, AuxT, false>(
         lds0, acc, row0, col0, !TRANSA || alpha != 1.f, edge, static_cast<OutT *>(D), static_cast<const AuxT *>(bias),
         static_cast<AuxT *>(aux), alpha, beta, M, N, m_tile, n_tile);
 }
 
-// Compact row-major scales [rows][ld] (ld = K/32 rounded up to 4) -> group-major [ld / 4][sr][4 B], both operands in
-// one launch (blockIdx.z = operand); a block moves 64 rows x 16 groups through LDS (64-byte row reads, 256-byte group
-// writes). Rows rows..sr-1 get E8M0 1.0 (never read: the GEMM's TDM zero-fills rows beyond M / N), and so do the
-// padding bytes k32 .. ld - 1 of the last group (K % 128 != 0: the 4-wave kernel reads them against zero data, so
-// they must not be NaN, whatever the compact tensor's padding holds).
 __global__ void __launch_bounds__(256) swizzle_scales_kernel(const uint8_t *in_a, uint32_t *out_a, int rows_a,
                                                              int sr_a, const uint8_t *in_b, uint32_t *out_b,
                                                              int rows_b, int sr_b, int ld, int groups, int k32) {
@@ -787,13 +724,13 @@ __global__ void __launch_bounds__(256) swizzle_scales_kernel(const uint8_t *in_a
         const int gg  = idx % 16;
         const int r   = r0 + rr;
         const int g   = g0 + gg;
-        uint32_t v = 0x7f7f7f7fu;
+        uint32_t v = E8M0_ONE_X4;
         if (r < rows && g < groups) {
             v = *reinterpret_cast<const uint32_t *>(in + size_t(r) * ld + 4 * g);
-            const int valid = k32 - 4 * g;  // scale bytes of this group inside K (>= 1)
+            const int valid = k32 - 4 * g;
             if (valid < 4) {
                 const uint32_t keep = (1u << (8 * valid)) - 1u;
-                v = (v & keep) | (0x7f7f7f7fu & ~keep);
+                v = (v & keep) | (E8M0_ONE_X4 & ~keep);
             }
         }
         t[rr][gg] = v;
@@ -812,8 +749,6 @@ __global__ void __launch_bounds__(256) swizzle_scales_kernel(const uint8_t *in_a
 
 }  // namespace w4
 
-// 256x256: w4 (TN / NN / NT, DEFAULT / SPLIT_K / BIAS / GELU; K-major scales group-major, MN-major ones columnwise
-// compact); 256x128 / 128x128: w4tm (DEFAULT / SPLIT_K, compact scales as given).
 template <bool TRANSA, bool TRANSB, int FMT_A, int FMT_B, GemmEpilogue EPILOGUE, bool ACCUMULATE, typename OutT,
           typename AuxT, int BM = 256, int BN = 256>
 static void launch_gemm(const MXFP8GemmArgs &args, void *d, int splits, const GemmPlan &plan) {
@@ -836,7 +771,6 @@ static void launch_gemm(const MXFP8GemmArgs &args, void *d, int splits, const Ge
     }
 }
 
-// f(OutT{}) for D's dtype (fp32, fp16 or bf16).
 template <typename F>
 static bool with_out_type(int dtype, F &&f) {
     switch (dtype) {
@@ -849,7 +783,6 @@ static bool with_out_type(int dtype, F &&f) {
 
 template <bool TRANSA, bool TRANSB, int FMT_A, int FMT_B, bool ACCUMULATE>
 static bool dispatch_gemm(const MXFP8GemmArgs &args, const GemmPlan &plan) {
-    // EPI with D type OutT and bias / aux type AuxT
     auto launch = [&](auto epi, auto out, auto aux) {
         constexpr GemmEpilogue EPI = decltype(epi)::value;
         using OutT                 = decltype(out);
@@ -881,7 +814,6 @@ static bool dispatch_gemm(const MXFP8GemmArgs &args, const GemmPlan &plan) {
         return plan.bn == 256 ? tile(I{}, I{}) : plan.bm == 256 ? tile(I{}, H{}) : tile(H{}, H{});
     }
     case Epi::BIAS:
-        // bias dtype == D dtype, or bf16 bias with fp32 D
         if constexpr (TRANSA || !ACCUMULATE) {
             return with_out_type(args.out_dtype, [&](auto out) {
                 using OutT = decltype(out);
@@ -894,7 +826,6 @@ static bool dispatch_gemm(const MXFP8GemmArgs &args, const GemmPlan &plan) {
         }
         return false;
     case Epi::GELU_AUX:
-        // bf16 aux
         if constexpr (TRANSA && !ACCUMULATE) {
             return args.aux_dtype == KITTENS_BFLOAT16 && with_out_type(args.out_dtype, [&](auto out) {
                 return launch(std::integral_constant<Epi, Epi::GELU_AUX>{}, out, __bf16{});
@@ -902,7 +833,6 @@ static bool dispatch_gemm(const MXFP8GemmArgs &args, const GemmPlan &plan) {
         }
         return false;
     case Epi::GELU_AUX_BIAS:
-        // bias (and aux) dtype: D dtype, bf16 with fp32 D
         if constexpr (TRANSA && !ACCUMULATE) {
             return with_out_type(args.out_dtype, [&](auto out) {
                 using OutT  = decltype(out);
@@ -931,12 +861,9 @@ static bool mxfp8_gemm_impl(const MXFP8GemmArgs &args, const GemmPlan &plan) {
     return ok;
 }
 
-// Scales of a 256x256 plan: the K-major operands' compact scales swizzled to group-major (A and B in one launch) into
-// the workspace after the split-K partials, else a stream-ordered temporary (*temp); MN-major operands' compact
-// columnwise scales as given. false: no memory (plan unchanged).
 static bool plan_w4_scales(const MXFP8GemmArgs &args, GemmPlan &plan, void **temp) {
-    const bool a_k       = args.transa;   // A K-major (rowwise scales)
-    const bool b_k       = !args.transb;  // B K-major
+    const bool a_k       = args.transa;
+    const bool b_k       = !args.transb;
     const int k32        = args.K / 32;
     const int ld         = (k32 + 3) / 4 * 4;
     const int groups     = ld / 4;
@@ -980,11 +907,7 @@ static bool plan_w4_scales(const MXFP8GemmArgs &args, GemmPlan &plan, void **tem
 
 class MXFP8GemmCdna5 final : public MXFP8GemmBackend {
  public:
-    // Compact scales (rowwise K-major [rows][K/32 rounded up to 4], columnwise MN-major [K/32][rows]); TE's
-    // GEMM-swizzled scales go to hipBLASLt (rocm_gemm.cu).
     bool gemm(const MXFP8GemmArgs &args) override {
-        // High-precision output only (an FP8 D would need scale / amax handling, and the split-K reduce writes
-        // 2-byte values): FP8 D stays with hipBLASLt.
         const bool out_ok = args.out_dtype == KITTENS_FLOAT32 || args.out_dtype == KITTENS_FLOAT16 ||
                             args.out_dtype == KITTENS_BFLOAT16;
         if (!out_ok || (args.transa && args.transb) || args.M <= 0 || args.N <= 0 || args.K <= 0 ||
@@ -998,7 +921,6 @@ class MXFP8GemmCdna5 final : public MXFP8GemmBackend {
             return false;
         }
         if (plan.epilogue == GemmEpilogue::DEFAULT) {
-            // 256x256 swizzles the K-major scales in the call
             const int swz_rows = (args.transa ? args.M : 0) + (!args.transb ? args.N : 0);
             const double swz   = swz_rows > 0 ? MX_SW0 + MX_SW1 * double(swz_rows) * args.K / 32 / 1e6 : 0.;
             plan_tile(MX_TILES, MX_SPLITS, MX_COSTS, BLOCK_K, swz, args.M, args.N, args.K, args.cu_count, &plan);

@@ -92,11 +92,6 @@ else()
 
     set(_cdna5_flags "SHELL:-mllvm -amdgpu-expert-scheduling-mode")
 
-    # ROCm 10.3's pre-RA optimizations make the MXFP8 kernels spill VGPRs for gfx1250-strict (all 256x256 instances,
-    # about half the MXFP8 throughput). Disabling them keeps every cdna5 kernel spill-free with expert scheduling and
-    # costs nothing measurable (10.3 + expert + pre-RA=0 matches 10.2 + expert within 0.3%); the earlier
-    # iterative-minreg scheduler also avoided the spills but cost ~2% MXFP8 (OProj-like TN up to 10-15%).
-    # TODO: Drop this workaround when fixed.
     set(_cdna5_source_flags "")
     set(_rocm_version "")
     if(EXISTS "${ROCM_PATH}/.info/version")
@@ -107,7 +102,7 @@ else()
         list(APPEND _cdna5_source_flags cdna5/mxfp8_gemm.cpp
              "-mllvm -amdgpu-enable-pre-ra-optimizations=0")
         message(STATUS "HipKittens: ROCm ${_rocm_version}, building cdna5/mxfp8_gemm.cpp without "
-                       "pre-RA optimizations")
+                       "pre-RA optimizations (they make its gfx1250-strict kernels spill VGPRs)")
     endif()
 
     kittens_add_arch(TAG cdna5 GFX gfx1250 gfx1250-strict

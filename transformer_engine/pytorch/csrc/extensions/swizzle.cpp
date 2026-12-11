@@ -64,7 +64,6 @@ std::tuple<std::optional<at::Tensor>, std::optional<at::Tensor>> swizzle_scales_
   }
 
 #ifdef USE_ROCM
-  // ROCm GEMMs take compact MXFP8 scales; rocm_gemm.cu swizzles them for hipBLASLt.
   return {std::nullopt, std::nullopt};
 #endif
 
@@ -180,7 +179,6 @@ std::optional<at::Tensor> multi_tensor_swizzle_scales_for_gemm_impl(
   }
 
 #ifdef USE_ROCM
-  // ROCm GEMMs take compact MXFP8 scales; rocm_gemm.cu swizzles them for hipBLASLt.
   return std::nullopt;
 #endif
 
@@ -650,7 +648,6 @@ void inplace_swizzle_scale_for_gemm(py::handle &tensor) {
   }
 
 #ifdef USE_ROCM
-  // ROCm GEMMs take compact MXFP8 scales; rocm_gemm.cu swizzles them for hipBLASLt.
   return;
 #endif
 
