@@ -2447,8 +2447,8 @@ bool try_kittens_gemm(const Tensor *inputA, cublasOperation_t transa, const Tens
   if (!supported || (!hipblaslt_unsupported && use_hipblaslt(is_16bit))) {
     return false;
   }
-  if (is_mxfp8 && (inputA->with_gemm_swizzled_scales || inputB->with_gemm_swizzled_scales ||
-                   (gfx1250 && !(a_mxfp8 && b_mxfp8)))) {
+  if (is_mxfp8 && gfx1250 &&
+      (inputA->with_gemm_swizzled_scales || inputB->with_gemm_swizzled_scales)) {
     return false;
   }
 
