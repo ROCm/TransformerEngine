@@ -26,7 +26,6 @@
 #include <cstdlib>
 #include <string>
 #include <cstdint>
-#include <cstdio>
 #include <cstring>
 
 #include "../common.h"
@@ -49,8 +48,6 @@ static_assert(static_cast<int>(KITTENS_BLOCK_SCALING_2D) == static_cast<int>(NVT
 #endif
 
 namespace transformer_engine {
-
-void swizzle_scaling_factors(const Tensor *input, Tensor *output, cudaStream_t stream);
 
 namespace {
 
@@ -336,20 +333,6 @@ Tensor make_mxfp8_rowwise_from_columnwise(const Tensor& input, std::vector<void*
   output.scale_inv = SimpleTensor(rowwise_scale, std::vector<size_t>{padded_m, k_scale},
                                   input.columnwise_scale_inv.dtype);
   output.with_gemm_swizzled_scales = true;
-  return output;
-}
-
-Tensor make_mxfp8_swizzled_rowwise(const Tensor& input, std::vector<void*>& buffers,
-                                   hipStream_t stream) {
-  Tensor compact;
-  compact.scaling_mode = NVTE_MXFP8_1D_SCALING;
-  compact.data      = input.data;
-  compact.scale_inv = input.scale_inv;
-
-  Tensor output = compact;
-  output.scale_inv.dptr = allocate_async_temp(buffers, input.scale_inv.buffer_size_bytes(), stream);
-  output.with_gemm_swizzled_scales = true;
-  swizzle_scaling_factors(&compact, &output, stream);
   return output;
 }
 
@@ -2448,7 +2431,9 @@ bool try_kittens_gemm(const Tensor *inputA, cublasOperation_t transa, const Tens
     return false;
   }
   if (is_mxfp8 && gfx1250 &&
-      (inputA->with_gemm_swizzled_scales || inputB->with_gemm_swizzled_scales)) {
+      !(inputA->with_gemm_swizzled_scales && inputB->with_gemm_swizzled_scales)) {
+    NVTE_CHECK(!hipblaslt_unsupported,
+               "MXFP8 GEMM with bias or non-TN accumulation requires GEMM-swizzled scales on gfx1250.");
     return false;
   }
 
@@ -2682,38 +2667,18 @@ void cublas_gemm(const Tensor *inputA, const Tensor *inputB, Tensor *outputD,
                  "hipBLASLt MXFP8 GEMM does not support bias");
     }
 #endif
-    std::vector<void*> swizzle_buffers;
-    std::optional<Tensor> A_swizzled, B_swizzled;
-    try {
-      if (is_mxfp8 && cuda::sm_arch() == 125) {
-        if (is_transa && inputA->scaling_mode == NVTE_MXFP8_1D_SCALING &&
-            !inputA->with_gemm_swizzled_scales) {
-          A_swizzled = make_mxfp8_swizzled_rowwise(*inputA, swizzle_buffers, gemm_stream);
-        }
-        if (!is_transb && inputB->scaling_mode == NVTE_MXFP8_1D_SCALING &&
-            !inputB->with_gemm_swizzled_scales) {
-          B_swizzled = make_mxfp8_swizzled_rowwise(*inputB, swizzle_buffers, gemm_stream);
-        }
-      }
-      const Tensor *A_gemm = A_swizzled ? &*A_swizzled : inputA;
-      const Tensor *B_gemm = B_swizzled ? &*B_swizzled : inputB;
-      // FIXME(https://amd-hub.atlassian.net/browse/ROCM-26110): Remove this workaround once hipBLASLt supports NN/NT
-      // layouts for MXFP8 on gfx1250.
-      bool handled = try_mxfp8_non_tn_transpose_to_tn(A_gemm, B_gemm, outputD, inputBias,
-                                                      outputPreGelu, transa, transb, grad,
-                                                      workspace, workspaceSize, alpha, beta,
-                                                      use_split_accumulator, math_sm_count,
-                                                      gemm_stream, handle, m, n, k);
-      if (!handled) {
-        hipblaslt_gemm(A_gemm, B_gemm, outputD, inputBias, outputPreGelu, m, n, k, lda, ldb, ldd,
-                       transa, transb, grad, workspace, workspaceSize, alpha, beta,
-                       use_split_accumulator, math_sm_count, gemm_stream, handle);
-      }
-    } catch (...) {
-      free_async_temps(swizzle_buffers, gemm_stream);
-      throw;
+    // FIXME(https://amd-hub.atlassian.net/browse/ROCM-26110): Remove this workaround once hipBLASLt supports NN/NT
+    // layouts for MXFP8 on gfx1250.
+    bool handled = try_mxfp8_non_tn_transpose_to_tn(inputA, inputB, outputD, inputBias,
+                                                    outputPreGelu, transa, transb, grad,
+                                                    workspace, workspaceSize, alpha, beta,
+                                                    use_split_accumulator, math_sm_count,
+                                                    gemm_stream, handle, m, n, k);
+    if (!handled) {
+      hipblaslt_gemm(inputA, inputB, outputD, inputBias, outputPreGelu, m, n, k, lda, ldb, ldd, transa,
+                     transb, grad, workspace, workspaceSize, alpha, beta, use_split_accumulator,
+                     math_sm_count, gemm_stream, handle);
     }
-    free_async_temps(swizzle_buffers, gemm_stream);
 #ifdef USE_HIPKITTENS_GEMM
   }
 #endif

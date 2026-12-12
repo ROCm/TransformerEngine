@@ -313,6 +313,7 @@ to the regular CK/AITER fused-attention path:
 * head dimension is 128 or 256, with matching Q/K and V head dimensions;
 * number of attention heads is 16 or 32, with no GQA/MQA (num_heads == num_gqa_groups);
 * no attention bias and no dropout;
+* in the forward pass, ``return_max_logit`` is not set (the backward pass may use them either way);
 * Q, K and V in separate tensors (no packed QKV or KV layouts);
 * mask type is ``no_mask`` or ``padding`` (no causal masks), without a sliding window;
 
@@ -406,9 +407,10 @@ legacy single-stage atomic kernel by setting:
 Tensor Data Mover kernels on gfx1250
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
-On gfx1250, the FP8, MXFP8, MXFP4 and NVFP4 quantize and dequantize kernels move their data with
-the Tensor Data Mover (TDM) where the tensor shapes and alignment allow it, and use the other
-kernels otherwise. NVTE_USE_ATOMIC_AMAX=1 also applies to their amax.
+On gfx1250, the FP8, MXFP8, MXFP4 and NVFP4 quantize and dequantize kernels, the LayerNorm and
+RMSNorm kernels, and the transposes of tensors and MXFP8 scales move their data with the Tensor
+Data Mover (TDM) where they apply, and use the other kernels otherwise. NVTE_USE_ATOMIC_AMAX=1 also
+applies to their amax.
 
 If needed (e.g., for debugging or performance comparisons), you can disable the TDM kernels by
 setting:

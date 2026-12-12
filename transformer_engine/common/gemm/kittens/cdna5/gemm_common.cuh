@@ -666,10 +666,6 @@ struct GemmPlan {
     int bn                = 256;
     void *workspace       = nullptr;
     size_t workspace_size = 0;
-    const void *scale_a = nullptr;
-    const void *scale_b = nullptr;
-    int sr_a            = 0;
-    int sr_b            = 0;
 };
 
 template <typename Args>
@@ -712,7 +708,7 @@ struct TileCosts {
 
 template <size_t NT, size_t NS>
 static void plan_tile(const TileModel (&tiles)[NT], const int (&splits)[NS], const TileCosts &k, int block_k,
-                      double extra_256, int M, int N, int K, int cu_count, GemmPlan *plan) {
+                      int M, int N, int K, int cu_count, GemmPlan *plan) {
     const int cu         = std::max(cu_count, 1);
     const int nb         = kittens::ceil_div(K, block_k);
     const size_t part    = size_t(M) * N * sizeof(float);
@@ -739,9 +735,6 @@ static void plan_tile(const TileModel (&tiles)[NT], const int (&splits)[NS], con
             double time = (rounds - 1) * full + tail;
             if (s > 1) {
                 time += k.sa * s * double(M) * N / cu + k.sb;
-            }
-            if (c.bm == 256 && c.bn == 256 && extra_256 > 0) {
-                time += extra_256;
             }
             if (best == 0 || time < best) {
                 best         = time;

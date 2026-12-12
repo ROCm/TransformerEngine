@@ -6,12 +6,17 @@
  * See LICENSE for license information.
  ************************************************************************/
 
+#include <algorithm>
+
 #include <cuda_bf16.h>
 #include <cuda_fp8.h>
 #include <cuda_runtime.h>
 #include <gtest/gtest.h>
 
 #include <transformer_engine/activation.h>
+#ifdef __HIP_PLATFORM_AMD__
+#include <transformer_engine/swizzle.h>
+#endif
 #include "../test_common.h"
 #include "transformer_engine/transformer_engine.h"
 
@@ -548,3 +553,93 @@ INSTANTIATE_TEST_SUITE_P(
                            (std::get<5>(info.param) ? "BWD" : "FWD");
         return name;
     });
+
+#ifdef __HIP_PLATFORM_AMD__
+// SwiGLU and dSwiGLU into GEMM-swizzled scales, padded scale tensors included, rowwise, colwise and
+// both, give the data of compact casts and their scales swizzled by nvte_swizzle_scaling_factors.
+TEST(OperatorTest_CastMXFP8_GatedAct_Swizzled, MatchesSwizzledCompactCast) {
+    if (getDeviceComputeCapability() != 125) {
+        GTEST_SKIP();
+    }
+
+    // 98 rows pad the rowwise scales to 100 rows, and 160 rows give 5 colwise scale rows, padded
+    // to 8. 416 columns give 13 rowwise scale columns forward and 26 backward, padded to 16 and 28.
+    const std::vector<std::pair<size_t, size_t>> dims = {{98, 416}, {160, 416}};
+    const std::vector<std::pair<bool, bool>> directions = {
+        {true, false}, {false, true}, {true, true}};
+    auto expect_same_bytes = [](const uint8_t *test, const uint8_t *expected, const size_t n,
+                                const char *what) {
+        const size_t i = std::mismatch(test, test + n, expected).first - test;
+        EXPECT_EQ(i, n) << what << " mismatch at offset " << i << ": "
+                        << static_cast<int>(test[i]) << " vs " << static_cast<int>(expected[i]);
+    };
+    for (const auto &[rows, cols] : dims) {
+        for (const bool bwd : {false, true}) {
+            for (const auto &[rowwise, colwise] : directions) {
+                SCOPED_TRACE(testing::Message() << rows << "x" << cols
+                                                << (bwd ? ", dSwiGLU" : ", SwiGLU")
+                                                << (rowwise ? ", rowwise" : "")
+                                                << (colwise ? ", colwise" : ""));
+                Tensor grad("grad", std::vector<size_t>{rows, cols}, DType::kBFloat16);
+                Tensor input("input", std::vector<size_t>{rows, 2 * cols}, DType::kBFloat16);
+                fillUniform(&grad);
+                fillUniform(&input);
+                auto cast = [&](Tensor &output) {
+                    if (bwd) {
+                        nvte_dswiglu(grad.data(), input.data(), output.data(), 0);
+                    } else {
+                        nvte_swiglu(input.data(), output.data(), 0);
+                    }
+                };
+
+                const std::vector<size_t> shape = {rows, (bwd ? 2 : 1) * cols};
+                Tensor swizzled("swizzled", shape, DType::kFloat8E4M3, rowwise, colwise,
+                                NVTE_MXFP8_1D_SCALING);
+                swizzled.set_with_gemm_swizzled_scales(true);
+                cast(swizzled);
+                // nvte_swizzle_scaling_factors takes one direction, so each has its own reference
+                for (const bool ref_colwise : {false, true}) {
+                    if (!(ref_colwise ? colwise : rowwise)) {
+                        continue;
+                    }
+                    Tensor compact("compact", shape, DType::kFloat8E4M3, !ref_colwise,
+                                   ref_colwise, NVTE_MXFP8_1D_SCALING);
+                    Tensor ref("ref", shape, DType::kFloat8E4M3, !ref_colwise, ref_colwise,
+                               NVTE_MXFP8_1D_SCALING);
+                    ref.set_with_gemm_swizzled_scales(true);
+                    cast(compact);
+                    nvte_swizzle_scaling_factors(compact.data(), ref.data(), 0);
+                    cudaDeviceSynchronize();
+                    auto err = cudaGetLastError();
+                    ASSERT_EQ(err, cudaSuccess) << cudaGetErrorString(err);
+
+                    compact.to_cpu();
+                    swizzled.to_cpu();
+                    const size_t elts = shape[0] * shape[1];
+                    if (!ref_colwise) {
+                        expect_same_bytes(
+                            reinterpret_cast<const uint8_t *>(swizzled.rowwise_cpu_dptr<fp8e4m3>()),
+                            reinterpret_cast<const uint8_t *>(compact.rowwise_cpu_dptr<fp8e4m3>()),
+                            elts, "rowwise data");
+                        expect_same_bytes(swizzled.rowwise_cpu_scale_inv_ptr<fp8e8m0>(),
+                                          ref.rowwise_cpu_scale_inv_ptr<fp8e8m0>(),
+                                          product(swizzled.rowwise_scale_inv_shape()),
+                                          "rowwise scales");
+                    } else {
+                        expect_same_bytes(
+                            reinterpret_cast<const uint8_t *>(
+                                swizzled.columnwise_cpu_dptr<fp8e4m3>()),
+                            reinterpret_cast<const uint8_t *>(
+                                compact.columnwise_cpu_dptr<fp8e4m3>()),
+                            elts, "colwise data");
+                        expect_same_bytes(swizzled.columnwise_cpu_scale_inv_ptr<fp8e8m0>(),
+                                          ref.columnwise_cpu_scale_inv_ptr<fp8e8m0>(),
+                                          product(swizzled.columnwise_scale_inv_shape()),
+                                          "colwise scales");
+                    }
+                }
+            }
+        }
+    }
+}
+#endif  // #ifdef __HIP_PLATFORM_AMD__

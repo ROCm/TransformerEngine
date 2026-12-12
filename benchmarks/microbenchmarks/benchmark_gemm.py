@@ -57,8 +57,7 @@ RECIPES = build_recipes()
 # per build by _triton_gemm_env. mxfp8 defaults to HipKittens; NVTE_ROCM_USE_HIPBLASLT
 # (rocm_gemm.cu) selects hipBLASLt (1) or HipKittens (0) for mxfp8 and, on gfx1250, bf16
 # (legacy NVTE_ROCM_USE_HIPBLASLT_MXFP8=1 forces hipBLASLt). fp8 has a single backend.
-# Blockwise FP8
-# (fp8_block_*) GEMMs only run on HipKittens (rocm_gemm.cu). FlyDSL
+# Blockwise FP8 (fp8_block_*) GEMMs only run on HipKittens (rocm_gemm.cu). FlyDSL
 # (gfx950-only, BF16/FP8/MXFP8) is NVTE_GEMM_BACKEND=FLYDSL (cpp_extensions/gemm.py).
 # mxfp4 has no selector: on gfx1250 every MXFP4 GEMM runs FlyDSL (PR #786, no fallback);
 # on gfx950 it runs AITER a4w4 unless NVTE_ROCM_USE_HIPBLASLT_MXFP4=1 (cpp_extensions/
@@ -307,7 +306,7 @@ def test_gemm(microbench, case, monkeypatch):
         if _device_cc() != (12, 5) or not te_honors_env(_HIPBLASLT + "\0"):
             pytest.skip("HipKittens BF16 GEMM needs gfx1250 and NVTE_ROCM_USE_HIPBLASLT")
     if (case["Backend"] == "hipkittens" and case["Precision"] == "mxfp8"
-            and (case["N"] % 256 or case["K"] % 256)):
+            and _device_cc() == (9, 5) and (case["N"] % 256 or case["K"] % 256)):
         pytest.skip("HipKittens MXFP8 GEMM needs 256-aligned N/K")
     if (case["Backend"] == "flydsl" and case["Precision"] != "mxfp4"
             and not _flydsl_gemm_supported()):

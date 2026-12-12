@@ -643,9 +643,6 @@ std::optional<std::string> checkMxFP8Support(const TestParams& params, const cud
   }
 
   if (params.force_hipblaslt) {
-    if (params.k % 128) {
-      return "hipBLASLt MXFP8 is tested with K a multiple of 128";
-    }
     return std::nullopt;
   }
 #ifdef __HIP_PLATFORM_AMD__
@@ -859,8 +856,8 @@ void performTest(const TestParams& params) {
     RefD,
     params.use_gelu ? &RefPreGeluOut : nullptr);
 
-  // On gfx1250, hipBLASLt MXFP8 kernels expect pre-swizzled scales.
-  if (use_mxfp8 && params.force_hipblaslt && prop.major == 12 && prop.minor == 5) {
+  // On gfx1250, MXFP8 GEMMs expect pre-swizzled scales.
+  if (use_mxfp8 && prop.major == 12 && prop.minor == 5) {
     swizzle_mxfp8_scales(A, !a_colwise);
     swizzle_mxfp8_scales(B, !b_colwise);
   }
@@ -962,10 +959,10 @@ void performDqTest(const TestParams &params) {
   nvte_dequantize(A_fp8.data(), A_ref.data(), 0);
   nvte_dequantize(B_fp8.data(), B_ref.data(), 0);
 
-  // On gfx1250, hipBLASLt MXFP8 kernels expect pre-swizzled scales.
+  // On gfx1250, MXFP8 GEMMs expect pre-swizzled scales.
   const bool a_colwise = !params.transa;
   const bool b_colwise = params.transb;
-  if (params.force_hipblaslt && prop.major == 12 && prop.minor == 5) {
+  if (prop.major == 12 && prop.minor == 5) {
     swizzle_mxfp8_scales(A_fp8, !a_colwise);
     swizzle_mxfp8_scales(B_fp8, !b_colwise);
   }
@@ -2135,11 +2132,8 @@ TEST_P(HkEpilogueGEMMTestSuite, Testbf16xbf16) {
 INSTANTIATE_TEST_SUITE_P(
     OperatorTestHK, HkEpilogueGEMMTestSuite,
     ::testing::Values(
-        HkEpilogueParams{"BiasGrad", 520, 200, 1000, kNT, true, false, 1.0f, 0.0f, false},
         HkEpilogueParams{"BiasGradAccumulateFp32", 520, 200, 1000, kNT, true, false, 1.0f, 1.0f, true},
-        HkEpilogueParams{"DGelu", 520, 200, 1000, kNN, false, true, 1.0f, 0.0f, false},
-        HkEpilogueParams{"Alpha", 520, 200, 1000, kTN, false, false, 0.5f, 0.0f, false},
-        HkEpilogueParams{"Accumulate", 520, 200, 1000, kNN, false, false, 1.0f, 1.0f, false},
+        HkEpilogueParams{"AlphaDGelu", 520, 200, 1000, kNN, false, true, 0.5f, 0.0f, false},
         HkEpilogueParams{"SplitKAlphaAccumulate", 768, 4096, 1024, kTN, false, false, 0.5f, 1.0f, false}),
     [](const testing::TestParamInfo<HkEpilogueParams>& info) { return std::string(info.param.name); });
 

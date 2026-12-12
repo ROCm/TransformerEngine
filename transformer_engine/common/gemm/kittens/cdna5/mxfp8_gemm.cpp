@@ -6,7 +6,6 @@
 #include "hip/hip_runtime.h"
 #include <algorithm>
 #include <cstdint>
-#include <cstring>
 #include <type_traits>
 #include <utility>
 #include "kittens.cuh"
@@ -33,8 +32,6 @@ constexpr TileModel MX_TILES[] = {{256, 256, 1, 8, 1.627, 1.944, 5.47},
                                   {128, 128, 1, 8, 0.904, 1.030, 5.00}};
 constexpr TileCosts MX_COSTS   = {0., 4.0e-4, 4.00, 0};
 constexpr int MX_SPLITS[]      = {1, 2, 3, 4, 6, 8};
-constexpr double MX_SW0        = 3.00;
-constexpr double MX_SW1        = 7.00;
 
 using kittens::v4u32;
 using kittens::v8u32;
@@ -86,56 +83,49 @@ struct TdmPart {
 };
 
 template <bool TRANSA, bool TRANSB, int BM, int BN>
-__device__ __forceinline__ TdmPart make_tdm_part(const uint8_t *A, const uint8_t *B, const uint8_t *scale_A,
-                                                 const uint8_t *scale_B, int M, int N, int K, int m_tile, int n_tile,
-                                                 int k0, int k_head, uint32_t lds0, bool is_b, bool scales,
-                                                 int part, int nparts) {
-    constexpr int OFF_B  = STAGES * op_stage(BM);
-    constexpr int OFF_SA = OFF_B + STAGES * op_stage(BN);
+__device__ __forceinline__ TdmPart make_tdm_part(const uint8_t *A, const uint8_t *B, int M, int N, int K, int m_tile,
+                                                 int n_tile, int k0, int k_head, uint32_t lds0, bool is_b, int part,
+                                                 int nparts) {
+    constexpr int OFF_B = STAGES * op_stage(BM);
     TdmPart t;
     const bool mn    = is_b ? TRANSB : !TRANSA;
-    const bool perm  = mn && !scales;
     const int tile   = is_b ? n_tile : m_tile;
     const int t_rows = is_b ? BN : BM;
-    const uint32_t dsize   = scales && !mn && K % 128 != 0 ? 0 : 2;
     const uint32_t rows    = is_b ? N : M;
     const int rem          = int(rows) - tile * t_rows;
-    const uint32_t ld      = scales ? (K / 32 + 3) / 4 * 4 : K;
-    const uint32_t k_bytes = scales ? SC_K : BLOCK_K;
-    const uint32_t k_shift = (mn || scales ? 5 : 0) + (mn ? 0 : dsize);
-    const int q_rows       = (mn ? (scales ? SC_K : BLOCK_K) : t_rows) / nparts;
+    const uint32_t k_shift = mn ? 5 : 2;
+    const int q_rows       = (mn ? BLOCK_K : t_rows) / nparts;
     const int r0           = part * q_rows;
-    const uint32_t lds_row = mn ? t_rows + (scales ? 32 : 16) : (scales ? SC_K : OP_LD);
-    const uint64_t gl_row  = mn ? rows : ld;
+    const uint32_t lds_row = mn ? t_rows + 16 : OP_LD;
+    const uint64_t gl_row  = mn ? rows : K;
     const uint32_t pad_int = __builtin_ctz(mn ? t_rows : BLOCK_K) - 3;
-    t.step  = mn ? uint64_t(k_bytes) * rows : k_bytes;
-    t.stage = scales ? sc_stage(t_rows) : op_stage(t_rows);
-    t.lds   = lds0 + (scales ? OFF_SA + is_b * STAGES * sc_stage(BM) : is_b * OFF_B) + r0 * lds_row;
-    const size_t k_off = scales ? k0 / 32 : k0;
-    const uint8_t *src = (is_b ? (scales ? scale_B : B) : (scales ? scale_A : A)) +
-                         (mn ? size_t(tile) * t_rows + k_off * rows : size_t(tile) * t_rows * ld + k_off) +
+    t.step  = mn ? uint64_t(BLOCK_K) * rows : BLOCK_K;
+    t.stage = op_stage(t_rows);
+    t.lds   = lds0 + is_b * OFF_B + r0 * lds_row;
+    const uint8_t *src = (is_b ? B : A) +
+                         (mn ? size_t(tile) * t_rows + size_t(k0) * rows : size_t(tile) * t_rows * K + k0) +
                          size_t(r0) * gl_row;
     t.src   = reinterpret_cast<uint64_t>(src);
     t.gaddr = t.src - t.step * (BLOCK_K - k_head) / BLOCK_K;
-    const uint32_t flags = dsize << 16 | (scales && !mn ? 0 : 1u << 20 | pad_int << 22 | (scales ? 7u : 3u) << 25);
-    const uint32_t tile0   = (mn ? t_rows : k_bytes) >> dsize;
-    const uint32_t tile1   = mn ? (scales ? q_rows : 8) : q_rows;
-    const uint32_t tile4   = perm ? q_rows / 32 : 0;
-    const uint32_t dim23   = perm ? 2 : 0;
-    const uint64_t stride0 = (mn ? rows : ld) >> dsize;
-    const uint64_t stride1 = perm ? 4ull * rows : 0;
-    const uint64_t stride2 = perm ? 2ull * rows : 0;
-    const uint64_t stride3 = perm ? 8ull * rows : 0;
+    const uint32_t flags   = 2u << 16 | 1u << 20 | pad_int << 22 | 3u << 25;
+    const uint32_t tile0   = (mn ? t_rows : BLOCK_K) >> 2;
+    const uint32_t tile1   = mn ? 8 : q_rows;
+    const uint32_t tile4   = mn ? q_rows / 32 : 0;
+    const uint32_t dim23   = mn ? 2 : 0;
+    const uint64_t stride0 = (mn ? rows : K) >> 2;
+    const uint64_t stride1 = mn ? 4ull * rows : 0;
+    const uint64_t stride2 = mn ? 2ull * rows : 0;
+    const uint64_t stride3 = mn ? 8ull * rows : 0;
     t.g2 = {dim23, dim23, uint32_t(stride2), uint32_t(stride2 >> 32) | dim23 << 16};
 #pragma unroll
     for (int full = 0; full < 2; full++) {
         const int kq      = (full ? BLOCK_K : k_head) >> k_shift;
-        const int left    = mn ? kq - (scales ? r0 : r0 / 32) : rem - r0;
+        const int left    = mn ? kq - r0 / 32 : rem - r0;
         const bool valid  = left > 0;
         const uint32_t lv = valid ? uint32_t(left) : 0u;
         const uint32_t dim0 = mn ? uint32_t(rem) / 4 : uint32_t(kq);
-        const uint32_t dim1 = mn ? (scales ? lv : 8u) : lv;
-        const uint32_t dim4 = perm ? lv : 0u;
+        const uint32_t dim1 = mn ? 8u : lv;
+        const uint32_t dim4 = mn ? lv : 0u;
         t.g1[full] = {flags,
                       dim0 << 16,
                       dim0 >> 16 | dim1 << 16,
@@ -145,6 +135,39 @@ __device__ __forceinline__ TdmPart make_tdm_part(const uint8_t *A, const uint8_t
                       uint32_t(stride0 >> 32) | uint32_t(stride1) << 16,
                       uint32_t(stride1 >> 16)};
         t.g3[full]  = {uint32_t(stride3), uint32_t(stride3 >> 32) | dim4 << 16, dim4 >> 16 | tile4 << 16, 0};
+        t.cnt[full] = valid ? 1u : 0u;
+    }
+    return t;
+}
+
+template <int BM, int BN>
+__device__ __forceinline__ TdmPart make_tdm_sws(const uint8_t *scale_A, const uint8_t *scale_B, int M, int N,
+                                                int m_tile, int n_tile, int k0, uint32_t lds0, bool is_b, int part,
+                                                int ng, int kg) {
+    constexpr int OFF_SA = STAGES * (op_stage(BM) + op_stage(BN));
+    TdmPart t;
+    const int tile   = is_b ? n_tile : m_tile;
+    const int br     = is_b ? BN : BM;
+    const int sr     = is_b ? N : M;
+    const int rem    = sr - tile * br;
+    const bool valid = part < 2 / ng && rem > 0;
+    const int g      = valid ? part * ng : 0;
+    t.step  = uint64_t(2) * uint64_t(sr) * 4;
+    t.stage = sc_stage(br);
+    t.lds   = lds0 + OFF_SA + (is_b ? STAGES * sc_stage(BM) : 0) + g * br * 4;
+    t.src   = reinterpret_cast<uint64_t>((is_b ? scale_B : scale_A) +
+                                         (size_t(k0 / 128 + g) * sr + size_t(tile) * br) * 4);
+    t.gaddr = t.src;
+    const uint32_t dim0    = valid ? uint32_t(rem) * 4 : 0u;
+    const uint32_t dim1    = uint32_t(std::min(ng, kg));
+    const uint32_t tile0   = uint32_t(br) * 4;
+    const uint64_t stride0 = uint64_t(sr) * 4;
+    t.g2 = {0u, 0u, 0u, 0u};
+#pragma unroll
+    for (int full = 0; full < 2; full++) {
+        t.g1[full]  = {0u, dim0 << 16, dim0 >> 16 | dim1 << 16, dim1 >> 16 | tile0 << 16, uint32_t(ng),
+                       uint32_t(stride0), uint32_t(stride0 >> 32), 0u};
+        t.g3[full]  = {0u, 0u, 0u, 0u};
         t.cnt[full] = valid ? 1u : 0u;
     }
     return t;
@@ -233,20 +256,27 @@ void w4tm_gemm_kernel(const uint8_t *A, const uint8_t *B, const uint8_t *scale_A
     const int tr_col = 8 * ((s >> 2) & 1);
     const uint32_t a_lane  = lds0 + (TRANSA ? (m0 + s) * A_LD + 16 * h : (8 * h + tr_row) * A_LD + m0 + tr_col);
     const uint32_t b_lane  = lds0 + OFF_B + (TRANSB ? (8 * h + tr_row) * B_LD + n0 + tr_col : (n0 + s) * B_LD + 16 * h);
-    const uint32_t sa_lane = lds0 + OFF_SA + (TRANSA ? (m0 + lane) * SC_K : tr_row * (BM + 32) + m0 + 16 * h + tr_col);
-    const uint32_t sb_lane = lds0 + OFF_SB + (TRANSB ? tr_row * (BN + 32) + n0 + 16 * h + tr_col : (n0 + lane) * SC_K);
+    const uint32_t sa_lane = lds0 + OFF_SA + (m0 + lane) * 4;
+    const uint32_t sb_lane = lds0 + OFF_SB + (n0 + lane) * 4;
 
-    auto make_part = [&](bool is_b, bool scales, int part, int nparts) {
-        return make_tdm_part<TRANSA, TRANSB, BM, BN>(A, B, scale_A, scale_B, M, N, K, m_tile, n_tile, k0, k_head, lds0,
-                                                     is_b, scales, part, nparts);
+    const bool is_b = (wid & 1) != 0;
+    auto make_part = [=](int part, int nparts) {
+        return make_tdm_part<TRANSA, TRANSB, BM, BN>(A, B, M, N, K, m_tile, n_tile, k0, k_head, lds0, is_b, part,
+                                                     nparts);
+    };
+    auto make_sws = [=](int part, int ng) {
+        TdmPart t = make_tdm_sws<BM, BN>(scale_A, scale_B, M, N, m_tile, n_tile, k0, lds0, is_b, part, ng,
+                                         k_head / 128);
+        t.gaddr = t.src - t.step * (BLOCK_K - k_head) / BLOCK_K;
+        return t;
     };
     {
-        const TdmPart t_h = make_part((wid & 1) != 0, wid >= 2, 0, 1);
+        const TdmPart t_h = wid < 2 ? make_part(0, 1) : make_sws(0, 2);
         tdm_load(t_h.cnt[0], t_h.lds, t_h.src, t_h.g1[0], t_h.g2, t_h.g3[0]);
     }
     kittens::sched::compiler_fence();
-    const TdmPart t_op = make_part((wid & 1) != 0, false, wid >> 1, 2);
-    const TdmPart t_sc = make_part((wid & 1) != 0, true, wid >> 1, 2);
+    const TdmPart t_op = make_part(wid >> 1, 2);
+    const TdmPart t_sc = make_sws(wid >> 1, 1);
     kittens::sync::wait_tdm<0>();
     kittens::sched::compiler_fence();
     kittens::sync::sync();
@@ -274,13 +304,11 @@ void w4tm_gemm_kernel(const uint8_t *A, const uint8_t *B, const uint8_t *scale_A
     auto load_scales = [&](int sp, int st) {
 #pragma unroll
         for (int p = 0; p < FM / 2; p++) {
-            sca[sp][p] = TRANSA ? *lds_ptr<kittens::i32x2>(sa_st[st] + p * 32 * SC_K)
-                                : load_tr8(sa_st[st] + p * 32);
+            sca[sp][p] = {*lds_ptr<int>(sa_st[st] + p * 128), *lds_ptr<int>(sa_st[st] + p * 128 + BM * 4)};
         }
 #pragma unroll
         for (int p = 0; p < FN / 2; p++) {
-            scb[sp][p] = TRANSB ? load_tr8(sb_st[st] + p * 32)
-                                : *lds_ptr<kittens::i32x2>(sb_st[st] + p * 32 * SC_K);
+            scb[sp][p] = {*lds_ptr<int>(sb_st[st] + p * 128), *lds_ptr<int>(sb_st[st] + p * 128 + BN * 4)};
         }
     };
 
@@ -390,8 +418,6 @@ constexpr int OFF_SB  = OFF_SA + STAGES * SC_STG;
 constexpr int LDS     = lds_bytes(256, 256);
 static_assert(FR * 16 * 2 == 256 && K_STEPS == 2 && OFF_SB + STAGES * SC_STG == LDS);
 
-constexpr uint32_t E8M0_ONE_X4 = 0x7f7f7f7fu;
-
 enum Kind { NONE, A_CUR, B_CUR, SC_CUR, A_NXT, B_NXT, SC_NXT };
 struct Ev {
     int kind;
@@ -484,39 +510,11 @@ constexpr Table make_table() {
 }
 constexpr Table TABLE = make_table();
 
-__device__ __forceinline__ TdmPart make_tdm_sws(const uint8_t *scale_A, const uint8_t *scale_B, int M, int N,
-                                                int m_tile, int n_tile, int k0, uint32_t lds0, bool is_b, int part,
-                                                int ng, int sr, int kg = 2) {
-    TdmPart t;
-    const int tile   = is_b ? n_tile : m_tile;
-    const int rem    = (is_b ? N : M) - tile * 256;
-    const bool valid = part < 2 / ng && rem > 0;
-    const int g      = valid ? part * ng : 0;
-    t.step  = uint64_t(2) * uint64_t(sr) * 4;
-    t.stage = SC_STG;
-    t.lds   = lds0 + OFF_SA + (is_b ? STAGES * SC_STG : 0) + g * 256 * 4;
-    t.src   = reinterpret_cast<uint64_t>((is_b ? scale_B : scale_A) + (size_t(k0 / 128 + g) * sr + size_t(tile) * 256) * 4);
-    t.gaddr = t.src;
-    const uint32_t dim0    = valid ? uint32_t(rem) * 4 : 0u;
-    const uint32_t dim1    = uint32_t(std::min(ng, kg));
-    const uint32_t tile0   = 256u * 4;
-    const uint64_t stride0 = uint64_t(sr) * 4;
-    t.g2 = {0u, 0u, 0u, 0u};
-#pragma unroll
-    for (int full = 0; full < 2; full++) {
-        t.g1[full]  = {0u, dim0 << 16, dim0 >> 16 | dim1 << 16, dim1 >> 16 | tile0 << 16, uint32_t(ng),
-                       uint32_t(stride0), uint32_t(stride0 >> 32), 0u};
-        t.g3[full]  = {0u, 0u, 0u, 0u};
-        t.cnt[full] = valid ? 1u : 0u;
-    }
-    return t;
-}
-
 template <bool TRANSA, bool TRANSB, int FMT_A, int FMT_B, GemmEpilogue EPILOGUE, bool ACCUMULATE, typename OutT,
           typename AuxT>
 __global__ __launch_bounds__(THREADS, 1) __attribute__((amdgpu_waves_per_eu(1, 1)))
 void w4_gemm_kernel(const uint8_t *A, const uint8_t *B, const uint8_t *scale_A, const uint8_t *scale_B, void *D,
-                    const void *bias, void *aux, float alpha, float beta, int M, int N, int K, int sr_a, int sr_b) {
+                    const void *bias, void *aux, float alpha, float beta, int M, int N, int K) {
     constexpr bool A_MN = !TRANSA;
     constexpr bool B_MN = TRANSB;
     static_assert(!(TRANSA && TRANSB), "TN / NN / NT only");
@@ -560,30 +558,26 @@ void w4_gemm_kernel(const uint8_t *A, const uint8_t *B, const uint8_t *scale_A, 
     const int h    = lane / 16;
 
     const bool is_b  = (wid & 1) != 0;
-    const int sr_w   = is_b ? sr_b : sr_a;
     const bool back  = k_tail != 0;
-    auto make_part = [=](bool scales, int part, int nparts, int kb0, int kh) {
-        TdmPart t = make_tdm_part<TRANSA, TRANSB, 256, 256>(A, B, scale_A, scale_B, M, N, K, m_tile, n_tile, kb0, kh,
-                                                            lds0, is_b, scales, part, nparts);
+    auto make_part = [=](int part, int nparts, int kb0, int kh) {
+        TdmPart t = make_tdm_part<TRANSA, TRANSB, 256, 256>(A, B, M, N, K, m_tile, n_tile, kb0, kh, lds0, is_b, part,
+                                                            nparts);
         t.gaddr = t.src - (back ? t.step : 0);
         return t;
     };
     auto make_sws = [=](int part, int ng, int kb0, int kg) {
-        TdmPart t = make_tdm_sws(scale_A, scale_B, M, N, m_tile, n_tile, kb0, lds0, is_b, part, ng, sr_w, kg);
+        TdmPart t = make_tdm_sws<256, 256>(scale_A, scale_B, M, N, m_tile, n_tile, kb0, lds0, is_b, part, ng, kg);
         t.gaddr = t.src - (back ? t.step : 0);
         return t;
     };
-    const bool sc_cw   = (wid & 1) ? B_MN : A_MN;
-    const TdmPart t_op = make_part(false, wid >> 1, 2, k0, BLOCK_K);
-    const TdmPart t_sc = sc_cw ? make_part(true, wid >> 1, 2, k0, BLOCK_K) : make_sws(wid >> 1, 1, k0, 2);
+    const TdmPart t_op = make_part(wid >> 1, 2, k0, BLOCK_K);
+    const TdmPart t_sc = make_sws(wid >> 1, 1, k0, 2);
 
     kittens::rt_fl<FR * 16, FR * 16, kittens::col_l, kittens::rt_16x16_s> acc;
     kittens::zero(acc);
 
     {
-        const TdmPart t_h = wid < 2 ? make_part(false, 0, 1, k_h0, k_head)
-                            : sc_cw  ? make_part(true, 0, 1, k_h0, k_head)
-                                     : make_sws(0, 2, k_h0, (k_head + 127) / 128);
+        const TdmPart t_h = wid < 2 ? make_part(0, 1, k_h0, k_head) : make_sws(0, 2, k_h0, (k_head + 127) / 128);
         tdm_load(t_h.cnt[0], t_h.lds, t_h.src, t_h.g1[0], t_h.g2, t_h.g3[0]);
     }
     kittens::sync::wait_tdm<0>();
@@ -609,10 +603,8 @@ void w4_gemm_kernel(const uint8_t *A, const uint8_t *B, const uint8_t *scale_A, 
     uint32_t sb_base[2];
 #pragma unroll
     for (int e = 0; e < 2; e++) {
-        const int tr_row = (s & 3) + 4 * (s >> 3);
-        const int tr_col = 8 * ((s >> 2) & 1);
-        sa_base[e] = lds0 + OFF_SA + (A_MN ? tr_row * (256 + 32) + m0 + 16 * h + tr_col : (m0 + lane) * 4 + e * 128);
-        sb_base[e] = lds0 + OFF_SB + (B_MN ? tr_row * (256 + 32) + n0 + 16 * h + tr_col : (n0 + lane) * 4 + e * 128);
+        sa_base[e] = lds0 + OFF_SA + (m0 + lane) * 4 + e * 128;
+        sb_base[e] = lds0 + OFF_SB + (n0 + lane) * 4 + e * 128;
         own_vgpr(sa_base[e]);
         own_vgpr(sb_base[e]);
     }
@@ -624,16 +616,8 @@ void w4_gemm_kernel(const uint8_t *A, const uint8_t *B, const uint8_t *scale_A, 
     auto load_scales = [&](int st, int ks) {
 #pragma unroll
         for (int p = 0; p < FR / 2; p++) {
-            if constexpr (A_MN) {
-                sca[ks][p] = load_tr8(sa_base[0] + st * SC_STG + p * 32)[ks];
-            } else {
-                sca[ks][p] = *lds_ptr<int>(sa_base[p % 2] + st * SC_STG + ks * 1024 + p / 2 * 256);
-            }
-            if constexpr (B_MN) {
-                scb[ks][p] = load_tr8(sb_base[0] + st * SC_STG + p * 32)[ks];
-            } else {
-                scb[ks][p] = *lds_ptr<int>(sb_base[p % 2] + st * SC_STG + ks * 1024 + p / 2 * 256);
-            }
+            sca[ks][p] = *lds_ptr<int>(sa_base[p % 2] + st * SC_STG + ks * 1024 + p / 2 * 256);
+            scb[ks][p] = *lds_ptr<int>(sb_base[p % 2] + st * SC_STG + ks * 1024 + p / 2 * 256);
         }
     };
     auto load = [&](auto P, auto PAR) {
@@ -703,64 +687,20 @@ void w4_gemm_kernel(const uint8_t *A, const uint8_t *B, const uint8_t *scale_A, 
         static_cast<AuxT *>(aux), alpha, beta, M, N, m_tile, n_tile);
 }
 
-__global__ void __launch_bounds__(256) swizzle_scales_kernel(const uint8_t *in_a, uint32_t *out_a, int rows_a,
-                                                             int sr_a, const uint8_t *in_b, uint32_t *out_b,
-                                                             int rows_b, int sr_b, int ld, int groups, int k32) {
-    const bool zb     = blockIdx.z != 0;
-    const uint8_t *in = zb ? in_b : in_a;
-    uint32_t *out     = zb ? out_b : out_a;
-    const int rows    = zb ? rows_b : rows_a;
-    const int sr      = zb ? sr_b : sr_a;
-    const int r0      = blockIdx.x * 64;
-    const int g0      = blockIdx.y * 16;
-    if (r0 >= sr) {
-        return;
-    }
-    __shared__ uint32_t t[64][17];
-#pragma unroll
-    for (int i = 0; i < 4; i++) {
-        const int idx = threadIdx.x + 256 * i;
-        const int rr  = idx / 16;
-        const int gg  = idx % 16;
-        const int r   = r0 + rr;
-        const int g   = g0 + gg;
-        uint32_t v = E8M0_ONE_X4;
-        if (r < rows && g < groups) {
-            v = *reinterpret_cast<const uint32_t *>(in + size_t(r) * ld + 4 * g);
-            const int valid = k32 - 4 * g;
-            if (valid < 4) {
-                const uint32_t keep = (1u << (8 * valid)) - 1u;
-                v = (v & keep) | (E8M0_ONE_X4 & ~keep);
-            }
-        }
-        t[rr][gg] = v;
-    }
-    __syncthreads();
-#pragma unroll
-    for (int i = 0; i < 4; i++) {
-        const int idx = threadIdx.x + 256 * i;
-        const int gg  = idx / 64;
-        const int rr  = idx % 64;
-        if (g0 + gg < groups && r0 + rr < sr) {
-            out[size_t(g0 + gg) * sr + r0 + rr] = t[rr][gg];
-        }
-    }
-}
-
 }  // namespace w4
 
 template <bool TRANSA, bool TRANSB, int FMT_A, int FMT_B, GemmEpilogue EPILOGUE, bool ACCUMULATE, typename OutT,
           typename AuxT, int BM = 256, int BN = 256>
-static void launch_gemm(const MXFP8GemmArgs &args, void *d, int splits, const GemmPlan &plan) {
+static void launch_gemm(const MXFP8GemmArgs &args, void *d, int splits) {
     static_assert(!(TRANSA && TRANSB), "TN / NN / NT only");
     const dim3 grid(kittens::ceil_div(args.M, BM), kittens::ceil_div(args.N, BN), splits);
     const auto *a = static_cast<const uint8_t *>(args.A);
     const auto *b = static_cast<const uint8_t *>(args.B);
     if constexpr (BM == 256 && BN == 256) {
         launch_kernel(w4::w4_gemm_kernel<TRANSA, TRANSB, FMT_A, FMT_B, EPILOGUE, ACCUMULATE, OutT, AuxT>, grid, w4::LDS,
-                      args.stream, a, b, static_cast<const uint8_t *>(plan.scale_a),
-                      static_cast<const uint8_t *>(plan.scale_b), d, args.bias, args.aux_gelu, args.alpha, args.beta,
-                      args.M, args.N, args.K, plan.sr_a, plan.sr_b);
+                      args.stream, a, b, static_cast<const uint8_t *>(args.scale_A),
+                      static_cast<const uint8_t *>(args.scale_B), d, args.bias, args.aux_gelu, args.alpha, args.beta,
+                      args.M, args.N, args.K);
     } else {
         constexpr int FM = BM / 32;
         constexpr int FN = BN / 32;
@@ -787,7 +727,7 @@ static bool dispatch_gemm(const MXFP8GemmArgs &args, const GemmPlan &plan) {
         constexpr GemmEpilogue EPI = decltype(epi)::value;
         using OutT                 = decltype(out);
         using AuxT                 = decltype(aux);
-        launch_gemm<TRANSA, TRANSB, FMT_A, FMT_B, EPI, ACCUMULATE, OutT, AuxT>(args, args.C, 1, plan);
+        launch_gemm<TRANSA, TRANSB, FMT_A, FMT_B, EPI, ACCUMULATE, OutT, AuxT>(args, args.C, 1);
         return true;
     };
     using Epi = GemmEpilogue;
@@ -798,14 +738,14 @@ static bool dispatch_gemm(const MXFP8GemmArgs &args, const GemmPlan &plan) {
             constexpr int bn = decltype(BN)::value;
             if (plan.splits > 1) {
                 launch_gemm<TRANSA, TRANSB, FMT_A, FMT_B, Epi::SPLIT_K, false, float, float, bm, bn>(
-                    args, plan.workspace, plan.splits, plan);
+                    args, plan.workspace, plan.splits);
                 launch_reduce(args, plan.workspace, plan.splits);
                 return true;
             }
             return with_out_type(args.out_dtype, [&](auto out) {
                 using OutT = decltype(out);
-                launch_gemm<TRANSA, TRANSB, FMT_A, FMT_B, Epi::DEFAULT, ACCUMULATE, OutT, OutT, bm, bn>(args, args.C, 1,
-                                                                                                    plan);
+                launch_gemm<TRANSA, TRANSB, FMT_A, FMT_B, Epi::DEFAULT, ACCUMULATE, OutT, OutT, bm, bn>(args, args.C,
+                                                                                                    1);
                 return true;
             });
         };
@@ -861,50 +801,6 @@ static bool mxfp8_gemm_impl(const MXFP8GemmArgs &args, const GemmPlan &plan) {
     return ok;
 }
 
-static bool plan_w4_scales(const MXFP8GemmArgs &args, GemmPlan &plan, void **temp) {
-    const bool a_k       = args.transa;
-    const bool b_k       = !args.transb;
-    const int k32        = args.K / 32;
-    const int ld         = (k32 + 3) / 4 * 4;
-    const int groups     = ld / 4;
-    const int sr_a       = kittens::ceil_div(args.M, 128) * 128;
-    const int sr_b       = kittens::ceil_div(args.N, 128) * 128;
-    const size_t bytes_a = a_k ? (size_t(groups) * sr_a * 4 + WS_ALIGN - 1) / WS_ALIGN * WS_ALIGN : 0;
-    const size_t need    = bytes_a + (b_k ? size_t(groups) * sr_b * 4 : 0);
-    uint8_t *buf = nullptr;
-    if (need > 0) {
-        const size_t used = plan.splits > 1 ? size_t(plan.splits) * args.M * args.N * sizeof(float) : 0;
-        if (plan.workspace_size >= used + need + WS_ALIGN) {
-            buf = static_cast<uint8_t *>(plan.workspace) + (used + WS_ALIGN - 1) / WS_ALIGN * WS_ALIGN;
-        } else if (hipMallocAsync(temp, need, args.stream) == hipSuccess) {
-            buf = static_cast<uint8_t *>(*temp);
-        } else {
-            *temp = nullptr;
-            return false;
-        }
-    }
-    uint32_t *oa = reinterpret_cast<uint32_t *>(buf);
-    uint32_t *ob = reinterpret_cast<uint32_t *>(buf + bytes_a);
-    const auto *sa = static_cast<const uint8_t *>(args.scale_A);
-    const auto *sb = static_cast<const uint8_t *>(args.scale_B);
-    if (a_k && b_k) {
-        hipLaunchKernelGGL(w4::swizzle_scales_kernel, dim3((std::max(sr_a, sr_b) + 63) / 64, (groups + 15) / 16, 2),
-                           dim3(256), 0, args.stream, sa, oa, args.M, sr_a, sb, ob, args.N, sr_b, ld, groups, k32);
-    } else if (a_k || b_k) {
-        const uint8_t *src = a_k ? sa : sb;
-        uint32_t *dst      = a_k ? oa : ob;
-        const int rows     = a_k ? args.M : args.N;
-        const int sr       = a_k ? sr_a : sr_b;
-        hipLaunchKernelGGL(w4::swizzle_scales_kernel, dim3((sr + 63) / 64, (groups + 15) / 16, 1), dim3(256), 0,
-                           args.stream, src, dst, rows, sr, src, dst, rows, sr, ld, groups, k32);
-    }
-    plan.scale_a = a_k ? static_cast<const void *>(oa) : args.scale_A;
-    plan.scale_b = b_k ? static_cast<const void *>(ob) : args.scale_B;
-    plan.sr_a    = a_k ? sr_a : 0;
-    plan.sr_b    = b_k ? sr_b : 0;
-    return true;
-}
-
 class MXFP8GemmCdna5 final : public MXFP8GemmBackend {
  public:
     bool gemm(const MXFP8GemmArgs &args) override {
@@ -921,21 +817,16 @@ class MXFP8GemmCdna5 final : public MXFP8GemmBackend {
             return false;
         }
         if (plan.epilogue == GemmEpilogue::DEFAULT) {
-            const int swz_rows = (args.transa ? args.M : 0) + (!args.transb ? args.N : 0);
-            const double swz   = swz_rows > 0 ? MX_SW0 + MX_SW1 * double(swz_rows) * args.K / 32 / 1e6 : 0.;
-            plan_tile(MX_TILES, MX_SPLITS, MX_COSTS, BLOCK_K, swz, args.M, args.N, args.K, args.cu_count, &plan);
+            if (args.K % 128 != 0) {
+                const TileModel w4_only[] = {MX_TILES[0]};
+                plan_tile(w4_only, MX_SPLITS, MX_COSTS, BLOCK_K, args.M, args.N, args.K, args.cu_count, &plan);
+            } else {
+                plan_tile(MX_TILES, MX_SPLITS, MX_COSTS, BLOCK_K, args.M, args.N, args.K, args.cu_count, &plan);
+            }
         }
-        void *temp = nullptr;
-        if (plan.bm == 256 && plan.bn == 256 && !plan_w4_scales(args, plan, &temp)) {
-            return false;
-        }
-        const bool ok = args.transa && !args.transb ? mxfp8_gemm_impl<true, false>(args, plan)
-                        : args.transb               ? mxfp8_gemm_impl<false, true>(args, plan)
-                                                    : mxfp8_gemm_impl<false, false>(args, plan);
-        if (temp != nullptr) {
-            hipFreeAsync(temp, args.stream);
-        }
-        return ok;
+        return args.transa && !args.transb ? mxfp8_gemm_impl<true, false>(args, plan)
+               : args.transb               ? mxfp8_gemm_impl<false, true>(args, plan)
+                                           : mxfp8_gemm_impl<false, false>(args, plan);
     }
 
     bool grouped_gemm(const MXFP8GroupedGemmArgs &) override { return false; }

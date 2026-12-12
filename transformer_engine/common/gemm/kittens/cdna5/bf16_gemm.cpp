@@ -557,7 +557,7 @@ class Bf16GemmCdna5 final : public Bf16GemmBackend {
             return false;
         }
         if (plan.epilogue == GemmEpilogue::DEFAULT) {
-            plan_tile(BF_TILES, BF_SPLITS, BF_COSTS, BLOCK_K, 0., args.M, args.N, args.K, args.cu_count, &plan);
+            plan_tile(BF_TILES, BF_SPLITS, BF_COSTS, BLOCK_K, args.M, args.N, args.K, args.cu_count, &plan);
         }
         const bool fp16 = args.a_dtype == KITTENS_FLOAT16;
         if (args.transa && !args.transb) {
