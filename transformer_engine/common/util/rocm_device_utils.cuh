@@ -259,6 +259,30 @@ namespace detail {
 typedef uint32_t u32x4 __attribute__((ext_vector_type(4)));
 typedef uint32_t u32x8 __attribute__((ext_vector_type(8)));
 
+// Completes the LDS writes that are still queued, of all waves that used the LDS, ended ones
+// included. Works around an MI450 hardware issue: s_wait_dscnt 0 can return while a DS store still
+// waits in the LDS write queue, as can s_wait_tensorcnt for a TDM load that went through it, and TDM
+// ops do not wait for that queue. A TDM store can then read the bytes from before such a write (the
+// BF16 TDM transpose did on gfx1250 B0), and a queued write can land after a TDM load and overwrite
+// it. Six lanes OR 0 into LDS address 0, and the wait then completes the queued writes; the lanes
+// are set here, so this works under any exec. The compiler workaround (llvm/llvm-project#247817)
+// inserts the same sequence before TDM ops.
+// TODO: Drop this once the toolchain has that workaround, so that TDM ops do not flush twice.
+__device__ __forceinline__ void lds_flush() {
+  uint32_t exec_saved;
+  uint32_t zero;
+  asm volatile(
+      "s_mov_b32 %0, exec_lo\n"
+      "s_mov_b32 exec_lo, 0x3f\n"
+      "v_mov_b32 %1, 0\n"
+      "ds_or_b32 %1, %1\n"
+      "s_mov_b32 exec_lo, %0\n"
+      "s_wait_dscnt 0x0"
+      : "=&s"(exec_saved), "=&v"(zero)
+      :
+      : "memory");
+}
+
 template <bool STORE, typename T, size_t TILE_ROWS, size_t TILE_COLS>
 __device__ __forceinline__ void copy_2d(const T (&lds)[TILE_ROWS][TILE_COLS], const T *gmem,
                                         uint32_t rows, uint32_t cols, uint64_t ld, uint32_t row,
@@ -303,8 +327,8 @@ __device__ __forceinline__ void copy_2d(const T (&lds)[TILE_ROWS][TILE_COLS], co
   const u32x4 z4 = {0, 0, 0, 0};
   const u32x8 z8 = {0, 0, 0, 0, 0, 0, 0, 0};
 
-  // The TDM does not order against this wave's outstanding LDS accesses.
-  asm volatile("s_wait_dscnt 0x0" ::: "memory");
+  // The TDM does not order against this wave's outstanding LDS accesses, nor against queued ones.
+  lds_flush();
   if constexpr (STORE) {
     __builtin_amdgcn_tensor_store_from_lds(g0, g1, z4, z4, z8, 0);
   } else {

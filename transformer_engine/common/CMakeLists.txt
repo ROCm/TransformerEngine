@@ -493,6 +493,7 @@ if(USE_ROCM)
       gemm/ck_grouped_gemm/ck_grouped_gemm_fp16_tt.cpp
       gemm/ck_grouped_gemm/ck_mx_grouped_gemm.cpp
       gemm/rocm_gemm.cu
+      normalization/rocm_norm.cu
       util/rocm_amax_slots.cu)
 endif()
 
@@ -631,6 +632,10 @@ set_property(
 else()
   set(CK_ROOT ${CMAKE_CURRENT_SOURCE_DIR}/../../3rdparty/composable_kernel)
   target_include_directories(transformer_engine PRIVATE ${CK_ROOT}/include)
+  # CK's unified framework does not support gfx125x yet (matches CK's own CMake)
+  if(CMAKE_HIP_ARCHITECTURES MATCHES "gfx125")
+    target_compile_definitions(transformer_engine PRIVATE USE_NEW_UNIFIED_FRAMEWORK=0)
+  endif()
 endif() #USE_CUDA
 
 # Configure dependencies
