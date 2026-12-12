@@ -33,8 +33,6 @@ TEST_UTIL=$ROCJITSU_CPP_BUILD_DIR/util/test_util
 # Shapes that take minutes per test case under emulation, as they appear in gtest names.
 LARGE_SHAPES="*8192X7168*:*2048X12288*:*256X65536*:*65536X*:*4096X13312*:*1024X16384*:*X768X6144X*"
 LARGE_SHAPES="$LARGE_SHAPES:*X16384X1616*:*32X1481X677*:*2304x768x4096*:*768x3072x4096*:*768x768x4096*"
-# Known gfx1250 MXFP8 bug (compact scales in GEMM-swizzled outputs); delete once fixed
-KNOWN_FAILURES="*/SwizzledScalesFusedCastMXFP8TestSuite.*"
 
 install_prerequisites() {
     # The CI image carries no gfx1250 device code for the ROCm libraries and PyTorch.
@@ -155,7 +153,7 @@ cpp() {
         if [ -n "$TE_CI_LIST_ITEMS" ]; then
             echo "TE_CI_ITEM $tag"
         else
-            gtest_run $tag $shard $shards "$test_binary" "$3-$LARGE_SHAPES:$KNOWN_FAILURES"
+            gtest_run $tag $shard $shards "$test_binary" "$3-$LARGE_SHAPES"
         fi
     done
 }
@@ -167,19 +165,30 @@ py() {
 }
 
 run_test_config() {
-    MXFP8="OperatorTest_FusedCastMXFP8*:OperatorTest_CastMXFP8_2DQuantization*:OperatorTest/DequantizeMXFP8*"
+    MXFP8="OperatorTest_FusedCastMXFP8*:OperatorTest_CastMXFP8_2DQuantization*:OperatorTest/*DequantizeMXFP8*"
     MXFP8="$MXFP8:OperatorTest/CastMXFP8_GatedActTestSuite.*:OperatorTest/MultiQuantizeMXFP8TestSuite.*"
     MXFP8="$MXFP8:OperatorTest/MxNormTestSuite.*:OperatorTest/MxSwizzleTestSuite.*"
+    MXFP8="$MXFP8:OperatorTest_*_Swizzled*:OperatorTest/MxNormSwizzledScalesTestSuite.*"
+    # 2D scaling, GEMM-swizzled scales, dequantize and multi-quantize in the generic kernels, which
+    # TDM otherwise takes over
+    MXFP8_NOTDM="OperatorTest_CastMXFP8_2DQuantization*:OperatorTest_GroupedFusedCastMXFP8.Test2DQuantization"
+    MXFP8_NOTDM="$MXFP8_NOTDM:OperatorTest_*_Swizzled*:OperatorTest/MxNormSwizzledScalesTestSuite.*"
+    MXFP8_NOTDM="$MXFP8_NOTDM:OperatorTest/DequantizeMXFP8*:OperatorTest/MultiQuantizeMXFP8TestSuite.*"
     FP8="OperatorTest/CTTestSuite.*:OperatorTest/CastTestSuite.*:OperatorTest/CTDBias*:OperatorTest/CastDBias*"
     FP8="$FP8:OperatorTest/CTCSTestSuite.*:OperatorTest/CastCSTestSuite.*:OperatorTest/MultiCastTranspose*"
+    FP8="$FP8:OperatorTest/TTestSuite.*:OperatorTest/TTestSuiteND.*"
 
     # TDM load/store smoke test; the operator groups run the TDM kernels
     cpp 1 tdm "RocmTdmTest/*" 1 "$TEST_UTIL"
     cpp 1 mxfp8 "$MXFP8"
+    cpp 1 mxfp8_grouped "OperatorTest_GroupedFusedCastMXFP8*"
+    NVTE_USE_TDM=0 cpp 1 mxfp8_notdm "$MXFP8_NOTDM" 2
     cpp 1 nvfp4 "*NVFP4*"
     cpp 1 mxfp4 "*MXFP4*"
     cpp 1 fp8 "$FP8"
     cpp 1 norm "OperatorTest/NormTestSuite.*"
+    # TDM norm smoke test, also of FP8 with the transpose; the norm group's shapes take other kernels
+    cpp 1 norm_tdm "RocmTdm/Norm*" 1
     cpp 1 gemm "OperatorTest/GEMMTestSuite.*:OperatorTestFP8/FP8GEMMTestSuite.*"
     py 1 nvfp4/test_nvfp4_quantize_exact.py -k "not 1024 and not 2048 and not 8192"
     py 1 nvfp4/test_nvfp4_group_quantize.py -k "not 8192 and not 16384"

@@ -493,6 +493,7 @@ if(USE_ROCM)
       gemm/ck_grouped_gemm/ck_grouped_gemm_fp16_tt.cpp
       gemm/ck_grouped_gemm/ck_mx_grouped_gemm.cpp
       gemm/rocm_gemm.cu
+      normalization/rocm_norm.cu
       util/rocm_amax_slots.cu)
 endif()
 
@@ -631,6 +632,10 @@ set_property(
 else()
   set(CK_ROOT ${CMAKE_CURRENT_SOURCE_DIR}/../../3rdparty/composable_kernel)
   target_include_directories(transformer_engine PRIVATE ${CK_ROOT}/include)
+  # CK's unified framework does not support gfx125x yet (matches CK's own CMake)
+  if(CMAKE_HIP_ARCHITECTURES MATCHES "gfx125")
+    target_compile_definitions(transformer_engine PRIVATE USE_NEW_UNIFIED_FRAMEWORK=0)
+  endif()
 endif() #USE_CUDA
 
 # Configure dependencies
@@ -858,6 +863,23 @@ else() # USE_ROCM
   list(APPEND transformer_engine_LINKER_LIBS hiprtc)
   find_package(hipblaslt)
   list(APPEND transformer_engine_LINKER_LIBS roc::hipblaslt)
+  # Device scalar alpha (ROCm/rocm-libraries#13482) is not in a hipBLASLt release yet; detect the
+  # enum rather than a version, since dev builds can share a version number with releases.
+  include(CheckCXXSourceCompiles)
+  include(CMakePushCheckState)
+  cmake_push_check_state(RESET)
+  set(CMAKE_REQUIRED_LIBRARIES roc::hipblaslt hip::host)
+  unset(NVTE_HIPBLASLT_DEVICE_SCALAR_ALPHA CACHE)
+  check_cxx_source_compiles("
+    #include <hipblaslt/hipblaslt.h>
+    int main() { return HIPBLASLT_POINTER_MODE_ALPHA_DEVICE_SCALAR_BETA_HOST_EXT; }"
+    NVTE_HIPBLASLT_DEVICE_SCALAR_ALPHA)
+  cmake_pop_check_state()
+  if(NVTE_HIPBLASLT_DEVICE_SCALAR_ALPHA)
+    target_compile_definitions(transformer_engine PRIVATE NVTE_HIPBLASLT_DEVICE_SCALAR_ALPHA)
+  endif()
+  find_package(hipcub)
+  list(APPEND transformer_engine_LINKER_LIBS hip::hipcub)
   if(USE_FUSED_ATTN_AOTRITON)
     target_compile_definitions(transformer_engine PUBLIC USE_FUSED_ATTN_AOTRITON)
     list(APPEND transformer_engine_LINKER_LIBS aotriton)

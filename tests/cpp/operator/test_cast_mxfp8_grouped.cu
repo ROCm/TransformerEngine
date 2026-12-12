@@ -250,6 +250,22 @@ void compare_scaled_elts(const std::string &name,
     }
 }
 
+#ifdef __HIP_PLATFORM_AMD__
+// Inverse of the per-tensor MX pre-swizzle of swizzle_scaling_factors_mx, in place.
+void unswizzle_scales(fp8e8m0* scales, const size_t scale_rows, const size_t scale_cols,
+                      const bool rowwise) {
+    const std::vector<fp8e8m0> swizzled(scales, scales + scale_rows * scale_cols);
+    const size_t padded_dim = rowwise ? scale_rows : scale_cols;
+    for (size_t r = 0; r < scale_rows; ++r) {
+        for (size_t c = 0; c < scale_cols; ++c) {
+            const size_t i = rowwise ? r : c;
+            const size_t j = rowwise ? c : r;
+            scales[r * scale_cols + c] = swizzled[(j / 4) * (padded_dim * 4) + i * 4 + j % 4];
+        }
+    }
+}
+#endif
+
 /**
  * Scaling along single dimension (either rows or columns)
  * Produces one set of output data and the corresponding data of the fused operation (dbias):
@@ -268,7 +284,8 @@ void performTest(const ProcessingMethod processing_method,
                  const std::vector<size_t>& offsets_h,
                  const bool rowwise,
                  const bool colwise,
-                 const bool use_2d_quantization = false) {
+                 const bool use_2d_quantization = false,
+                 const bool with_gemm_swizzled_scales = false) {
     using namespace test;
 
     DType itype = TypeInfo<InputType>::dtype;
@@ -496,6 +513,13 @@ void performTest(const ProcessingMethod processing_method,
                                       &out_scales_colwise_tensor, sizeof(out_scales_colwise_tensor));
     }
 
+    if (with_gemm_swizzled_scales) {
+        const uint8_t swizzled = 1;
+        nvte_set_grouped_tensor_param(out_group_tensor,
+                                      NVTEGroupedTensorParam::kNVTEGroupedWithGEMMSwizzledScales,
+                                      &swizzled, sizeof(swizzled));
+    }
+
     if (compute_dbias) {
         cudaMalloc((void**)&dbias_out_data_d, dbias_data_size);
         cudaMemset(dbias_out_data_d, 0, dbias_data_size);
@@ -604,6 +628,10 @@ void performTest(const ProcessingMethod processing_method,
 #ifdef USE_ROCM
         std::vector<size_t> mismatches_scales_indices;
         for (size_t t = 0; t < num_tensors; t++) {
+            if (with_gemm_swizzled_scales) {
+                unswizzle_scales(out_scales_rowwise_h.data() + rowwise_scales_offset[t],
+                                 rowwise_scales_first_dim[t], rowwise_scales_last_dim[t], true);
+            }
             compare_scaling_factors("rowwise_scales",
                                     out_scales_rowwise_h.data() + rowwise_scales_offset[t],
                                     out_scales_rowwise_ref.data() + rowwise_scales_offset[t],
@@ -640,6 +668,10 @@ void performTest(const ProcessingMethod processing_method,
 #ifdef USE_ROCM
         std::vector<size_t> mismatches_scales_indices;
         for (size_t t = 0; t < num_tensors; t++) {
+            if (with_gemm_swizzled_scales) {
+                unswizzle_scales(out_scales_colwise_h.data() + colwise_scales_offset[t],
+                                 colwise_scales_first_dim[t], colwise_scales_last_dim[t], false);
+            }
             compare_scaling_factors("colwise_scales",
                                     out_scales_colwise_h.data() + colwise_scales_offset[t],
                                     out_scales_colwise_ref.data() + colwise_scales_offset[t],
@@ -1000,6 +1032,193 @@ std::string MakeGroupedFusedCastMXFP8TestName(
 
     return name;
 }
+
+#ifdef __HIP_PLATFORM_AMD__
+struct GroupedShape {
+    ShapeRepresentation shape_rep;
+    size_t num_tensors;
+    std::vector<size_t> logical_shape;
+    std::vector<size_t> first_dims;
+    std::vector<size_t> last_dims;
+    std::vector<size_t> offsets;
+};
+
+// Expands an input_config entry the way the parameterized test does.
+GroupedShape make_grouped_shape(const std::vector<size_t>& config) {
+    GroupedShape shape;
+    shape.shape_rep = static_cast<ShapeRepresentation>(config[0]);
+    shape.num_tensors = config[1];
+    shape.logical_shape = {config[2], config[3]};
+    shape.offsets.assign(shape.num_tensors + 1, 0);
+    for (size_t t = 0; t < shape.num_tensors; ++t) {
+        switch (shape.shape_rep) {
+            case SAME_BOTH_DIMS:
+                shape.first_dims.push_back(config[2] / shape.num_tensors);
+                shape.last_dims.push_back(config[3]);
+                break;
+            case VARYING_FIRST_DIM:
+                shape.first_dims.push_back(config[t + 4]);
+                shape.last_dims.push_back(config[3]);
+                break;
+            case VARYING_LAST_DIM:
+                shape.first_dims.push_back(config[2]);
+                shape.last_dims.push_back(config[t + 4]);
+                break;
+            case VARYING_BOTH_DIMS:
+                shape.first_dims.push_back(config[t + 4]);
+                shape.last_dims.push_back(config[t + 4 + shape.num_tensors]);
+                break;
+        }
+        shape.offsets[t + 1] = shape.offsets[t] + shape.first_dims[t] * shape.last_dims[t];
+    }
+    return shape;
+}
+
+// Dims are multiples of 128, with scale blocks wider than 4 so that the swizzle moves scales.
+std::vector<std::vector<size_t>> input_config_swizzled = {
+    {SAME_BOTH_DIMS,        2,      512,256},
+    {VARYING_FIRST_DIM,     4,      1024,384,                   128,256,0,640},
+    {VARYING_LAST_DIM,      3,      256,896,                    128,256,512},
+    {VARYING_BOTH_DIMS,     3,      1,(128*256)+(256*512)+(384*384),
+                                                               128,256,384,     256,512,384},
+    // Over 32M logical elements: 128x128 chunks with packed rowwise scale stores.
+    {VARYING_FIRST_DIM,     3,      66560,512,                  128,256,640},
+};
+
+TEST(OperatorTest_GroupedFusedCastMXFP8, SwizzledScales) {
+    if (getDeviceComputeCapability() != 125) {
+        GTEST_SKIP();
+    }
+
+    const std::vector<std::pair<ProcessingMethod, float (*)(const float)>> methods = {
+        {ProcessingMethod::CAST_ONLY,       &identity},
+        {ProcessingMethod::CAST_DBIAS,      &identity},
+        {ProcessingMethod::CAST_ACT,        &gelu},
+        {ProcessingMethod::CAST_DBIAS_DACT, &dgelu},
+    };
+    for (const auto& config : input_config_swizzled) {
+        const GroupedShape shape = make_grouped_shape(config);
+        const bool is_single_tensor =
+            (shape.shape_rep == SAME_BOTH_DIMS) || (shape.shape_rep == VARYING_FIRST_DIM);
+        for (const auto& [processing_method, OP] : methods) {
+            const bool compute_dbias = (processing_method == ProcessingMethod::CAST_DBIAS
+                                        || processing_method == ProcessingMethod::CAST_DBIAS_DACT);
+            if (compute_dbias && !is_single_tensor) {
+                continue;
+            }
+            for (const auto scaling_direction : scaling_directions) {
+                SCOPED_TRACE(testing::Message() << to_string(processing_method) << ", direction "
+                             << scaling_direction << ", shape " << config[2] << "x" << config[3]);
+                performTest<bf16, fp8e4m3>(processing_method, OP, shape.shape_rep,
+                                           shape.num_tensors, shape.logical_shape,
+                                           shape.first_dims, shape.last_dims, shape.offsets,
+                                           scaling_direction != ScalingDirection::COLWISE,
+                                           scaling_direction != ScalingDirection::ROWWISE,
+                                           /*use_2d_quantization=*/false,
+                                           /*with_gemm_swizzled_scales=*/true);
+                if (::testing::Test::HasFatalFailure()) {
+                    return;
+                }
+            }
+        }
+    }
+
+    const GroupedShape shape = make_grouped_shape(input_config_swizzled[3]);
+    for (const auto scaling_direction : scaling_directions) {
+        SCOPED_TRACE(testing::Message() << "FP32 to E5M2, direction " << scaling_direction);
+        performTest<float, fp8e5m2>(ProcessingMethod::CAST_ONLY, &identity, shape.shape_rep,
+                                    shape.num_tensors, shape.logical_shape,
+                                    shape.first_dims, shape.last_dims, shape.offsets,
+                                    scaling_direction != ScalingDirection::COLWISE,
+                                    scaling_direction != ScalingDirection::ROWWISE,
+                                    /*use_2d_quantization=*/false,
+                                    /*with_gemm_swizzled_scales=*/true);
+        if (::testing::Test::HasFatalFailure()) {
+            return;
+        }
+    }
+}
+
+TEST(OperatorTest_GroupedFusedCastMXFP8, SwizzledScales2D) {
+    if (getDeviceComputeCapability() != 125) {
+        GTEST_SKIP();
+    }
+
+    // 64x64 and 128x128 chunks.
+    for (const auto& config : {input_config_swizzled[0], input_config_swizzled[4]}) {
+        const GroupedShape shape = make_grouped_shape(config);
+        for (const auto scaling_direction : scaling_directions) {
+            SCOPED_TRACE(testing::Message() << "direction " << scaling_direction << ", shape "
+                         << config[2] << "x" << config[3]);
+            performTest<bf16, fp8e4m3>(ProcessingMethod::CAST_ONLY, &identity, shape.shape_rep,
+                                       shape.num_tensors, shape.logical_shape,
+                                       shape.first_dims, shape.last_dims, shape.offsets,
+                                       scaling_direction != ScalingDirection::COLWISE,
+                                       scaling_direction != ScalingDirection::ROWWISE,
+                                       /*use_2d_quantization=*/true,
+                                       /*with_gemm_swizzled_scales=*/true);
+            if (::testing::Test::HasFatalFailure()) {
+                return;
+            }
+        }
+    }
+}
+
+// Grouped quantize of num_tensors x [rows, cols] into GEMM-swizzled scales must be refused.
+void expect_swizzled_rejection(const size_t num_tensors, const size_t rows, const size_t cols) {
+    const size_t elts = num_tensors * rows * cols;
+    const std::vector<size_t> logical_shape_vec = {num_tensors * rows, cols};
+    const std::vector<size_t> scales_shape_vec = {num_tensors * rows * divide_round_up(cols, 32)};
+    const NVTEShape logical_shape =
+        nvte_make_shape(logical_shape_vec.data(), logical_shape_vec.size());
+    const NVTEShape scales_shape =
+        nvte_make_shape(scales_shape_vec.data(), scales_shape_vec.size());
+
+    auto in_data_d = cuda_alloc<bf16>(elts * sizeof(bf16));
+    auto out_data_d = cuda_alloc<fp8e4m3>(elts * sizeof(fp8e4m3));
+    auto out_scales_d = cuda_alloc<fp8e8m0>(scales_shape_vec[0] * sizeof(fp8e8m0));
+    NVTE_CHECK_CUDA(cudaMemset(in_data_d.get(), 0, elts * sizeof(bf16)));
+
+    GroupedTensorHandle in_group_tensor(
+        nvte_create_grouped_tensor(NVTE_DELAYED_TENSOR_SCALING, num_tensors, logical_shape));
+    GroupedTensorHandle out_group_tensor(
+        nvte_create_grouped_tensor(NVTE_MXFP8_1D_SCALING, num_tensors, logical_shape));
+    NVTEBasicTensor in_data_tensor = {in_data_d.get(), kNVTEBFloat16, logical_shape};
+    NVTEBasicTensor out_data_tensor = {out_data_d.get(), kNVTEFloat8E4M3, logical_shape};
+    NVTEBasicTensor out_scales_tensor = {out_scales_d.get(), kNVTEFloat8E8M0, scales_shape};
+    nvte_set_grouped_tensor_param(in_group_tensor.get(),
+                                  NVTEGroupedTensorParam::kNVTEGroupedRowwiseData,
+                                  &in_data_tensor, sizeof(in_data_tensor));
+    nvte_set_grouped_tensor_param(out_group_tensor.get(),
+                                  NVTEGroupedTensorParam::kNVTEGroupedRowwiseData,
+                                  &out_data_tensor, sizeof(out_data_tensor));
+    nvte_set_grouped_tensor_param(out_group_tensor.get(),
+                                  NVTEGroupedTensorParam::kNVTEGroupedRowwiseScaleInv,
+                                  &out_scales_tensor, sizeof(out_scales_tensor));
+    const uint8_t swizzled = 1;
+    nvte_set_grouped_tensor_param(out_group_tensor.get(),
+                                  NVTEGroupedTensorParam::kNVTEGroupedWithGEMMSwizzledScales,
+                                  &swizzled, sizeof(swizzled));
+
+    try {
+        nvte_group_quantize(in_group_tensor.get(), out_group_tensor.get(), nullptr, 0);
+        NVTE_CHECK_CUDA(cudaDeviceSynchronize());
+        ADD_FAILURE() << "Expected a rejection of " << num_tensors << " x [" << rows << ", "
+                      << cols << "]";
+    } catch (const std::runtime_error& e) {
+        EXPECT_NE(std::string(e.what()).find("divisible by 128"), std::string::npos) << e.what();
+    }
+}
+
+TEST(OperatorTest_GroupedFusedCastMXFP8, SwizzledScalesRejectUnaligned) {
+    if (getDeviceComputeCapability() != 125) {
+        GTEST_SKIP();
+    }
+
+    expect_swizzled_rejection(2, 128, 160);
+    expect_swizzled_rejection(2, 64, 256);
+}
+#endif  // #ifdef __HIP_PLATFORM_AMD__
 
 }  // namespace
 

@@ -140,10 +140,21 @@ __device__ __forceinline__ fp8e4m3 block_scale(const float *x, const float amax,
   }
 }
 
-// Quantizes chunk (chunk_Y, chunk_X) of the rows x cols input to the rowwise NVFP4 data, rows x
-// cols / 2 bytes, and the columnwise data of its transpose, cols x rows / 2 bytes. With kRHT, the
-// columnwise data is that of the random Hadamard transform of the transpose with sign_mask, rounded
-// to BF16 as hadamard_transform stores it.
+// Chunks per block in x: with rowwise output, a block's waves share their packed output rows in
+// LDS, so that they are 128 bytes wide; on gfx1250 B0, 64-byte stores reach about half the write
+// bandwidth. 32-bit inputs and 4over6's error buffers leave no LDS for that. Taller blocks, for
+// wider transposed rows, lose: they fill a WGP's LDS, so no other block's loads and stores overlap
+// their compute.
+__host__ __device__ constexpr int block_chunks_x(const bool rowwise, const bool use_4over6,
+                                                 const size_t itype_size) {
+  return rowwise && !use_4over6 && itype_size <= 2 ? 2 : 1;
+}
+
+// Quantizes the block_chunks_x chunks from (chunk_Y, chunk_X) of the rows x cols input to the
+// rowwise NVFP4 data, rows x cols / 2 bytes, and the columnwise data of its transpose, cols x
+// rows / 2 bytes. Wave j * kWaves + band quantizes that band of chunk (chunk_Y, chunk_X + j). With
+// kRHT, the columnwise data is that of the random Hadamard transform of the transpose with
+// sign_mask, rounded to BF16 as hadamard_transform stores it.
 template <bool kRowwise, bool kColwise, bool k2D, bool kSR, bool kRHT, bool k4Over6,
           typename IType>
 __device__ __forceinline__ void quantize_chunk(
@@ -153,30 +164,40 @@ __device__ __forceinline__ void quantize_chunk(
     const size_t scale_t_stride, const bool row_scaled, const size_t *rng_state,
     const float e4m3_max, const bool use_mse, const uint32_t chunk_Y, const uint32_t chunk_X) {
 #ifdef __GFX12__
+  constexpr int BX          = block_chunks_x(kRowwise, k4Over6, sizeof(IType));
+  constexpr bool kShared    = BX > 1;
+  constexpr int kBlockWaves = BX * kWaves;
+  constexpr int kRowBytes   = BX * kChunkDim / 2;  // of a packed row of the block
   // 4over6 scales 2D blocks by their error, summed per row (rowwise) or column (colwise) first.
   constexpr bool k2DErr = k4Over6 && k2D;
   // Unrolled, 4over6 scoring overflows the instruction cache in all but 2D rowwise-only kernels.
   constexpr bool kRolled = k4Over6 && (!k2D || kColwise);
-  __shared__ alignas(128) IType in_sh[kWaves][kBandY][kChunkDim];
-  __shared__ alignas(128) uint8_t rowwise_sh[kRowwise ? kWaves : 1][kBandY][kChunkDim / 2];
-  __shared__ alignas(8) uint8_t rowwise_scale_sh[kRowwise ? kWaves : 1][kBandY][kBlocks];
-  // The transpose of the chunk, so that its rows go out in kChunkDim / 2-byte segments.
-  __shared__ alignas(128) uint8_t colwise_sh[kColwise ? kChunkDim : 1][kChunkDim / 2];
-  __shared__ alignas(8) uint8_t colwise_scale_sh[kColwise ? kChunkDim : 1][kBlocks];
-  __shared__ float block_amax_sh[k2D ? kWaves : 1][kBandBlocks][kBlocks];
-  __shared__ float row_err_sh[k2DErr && kRowwise ? kWaves : 1][2][kBandY][kBlocks];
-  __shared__ float col_err_sh[k2DErr && kColwise ? kWaves : 1][2][kBandBlocks][kChunkDim];
+  __shared__ alignas(128) IType in_sh[kBlockWaves][kBandY][kChunkDim];
+  // Row band `band` of the block, all BX chunks of it
+  __shared__ alignas(128) uint8_t rowwise_sh[kRowwise ? kWaves : 1][kBandY][kRowBytes];
+  __shared__ alignas(16) uint8_t rowwise_scale_sh[kRowwise ? kWaves : 1][kBandY][BX * kBlocks];
+  // The transpose of each chunk, so that its rows go out in kChunkDim / 2-byte segments.
+  __shared__ alignas(128) uint8_t colwise_sh[kColwise ? BX : 1][kColwise ? kChunkDim : 1]
+                                           [kChunkDim / 2];
+  __shared__ alignas(8) uint8_t colwise_scale_sh[kColwise ? BX : 1][kColwise ? kChunkDim : 1]
+                                                [kBlocks];
+  __shared__ float block_amax_sh[k2D ? kBlockWaves : 1][kBandBlocks][kBlocks];
+  __shared__ float row_err_sh[k2DErr && kRowwise ? kBlockWaves : 1][2][kBandY][kBlocks];
+  __shared__ float col_err_sh[k2DErr && kColwise ? kBlockWaves : 1][2][kBandBlocks][kChunkDim];
   // [wave][rowwise, colwise][map-to-6, map-to-4][block row][block column]
-  __shared__ float block_err_sh[k2DErr ? kWaves : 1][2][2][kBandBlocks][kBlocks];
+  __shared__ float block_err_sh[k2DErr ? kBlockWaves : 1][2][2][kBandBlocks][kBlocks];
 
   const int wave = __builtin_amdgcn_readfirstlane(threadIdx.x / kWaveSize);
+  const int cj   = wave / kWaves;
+  const int band = wave % kWaves;
   const int lane = threadIdx.x % kWaveSize;
   const uint32_t chunk_offset_Y = chunk_Y * kChunkDim;
-  const uint32_t chunk_offset_X = chunk_X * kChunkDim;
-  const uint32_t band_offset_Y  = chunk_offset_Y + wave * kBandY;
-  // The columnwise stores need every wave at the barrier.
-  const bool active = band_offset_Y < rows;
-  if (!kColwise && !active) {
+  const uint32_t block_offset_X = chunk_X * kChunkDim;
+  const uint32_t chunk_offset_X = block_offset_X + cj * kChunkDim;
+  const uint32_t band_offset_Y  = chunk_offset_Y + band * kBandY;
+  // The columnwise and shared stores need every wave at the barrier.
+  const bool active = band_offset_Y < rows && chunk_offset_X < cols;
+  if (!kColwise && !kShared && !active) {
     return;
   }
   auto &in = in_sh[wave];
@@ -190,7 +211,7 @@ __device__ __forceinline__ void quantize_chunk(
   Philox rng;
   if constexpr (kSR) {
     const size_t sequence =
-        threadIdx.x + (blockIdx.x + static_cast<size_t>(blockIdx.y) * gridDim.x) * kThreads;
+        threadIdx.x + (blockIdx.x + static_cast<size_t>(blockIdx.y) * gridDim.x) * blockDim.x;
     rng.init(rng_state != nullptr ? rng_state[0] : 0, sequence,
              rng_state != nullptr ? rng_state[1] : 0);
   }
@@ -292,8 +313,8 @@ __device__ __forceinline__ void quantize_chunk(
     constexpr int kRowsPerStep = kWaveSize / kBlocks;  // 4
     constexpr int kUnroll      = kRolled ? 1 : kBandY / kRowsPerStep;
     const int block = lane % kBlocks;
-    auto &out    = rowwise_sh[wave];
-    auto &scales = rowwise_scale_sh[wave];
+    auto &out    = rowwise_sh[band];
+    auto &scales = rowwise_scale_sh[band];
 #pragma unroll kUnroll
     for (int step = 0; step < kBandY / kRowsPerStep; step++) {
       const int y = step * kRowsPerStep + lane / kBlocks;
@@ -319,25 +340,27 @@ __device__ __forceinline__ void quantize_chunk(
       const fp8e4m3 scale_inv = block_scale<k4Over6, k2D>(
           x, amax, row_scaled ? row_global_scales(global_amax, row, rows, e4m3_max) : g, use_mse,
           err_denom, err6, err4, encode_scale);
-      scales[y][block] = __builtin_bit_cast(uint8_t, scale_inv);
-      *reinterpret_cast<uint2 *>(&out[y][block * kBlockDim / 2]) =
+      scales[y][cj * kBlocks + block] = __builtin_bit_cast(uint8_t, scale_inv);
+      *reinterpret_cast<uint2 *>(&out[y][cj * kChunkDim / 2 + block * kBlockDim / 2]) =
           encode_block<kSR>(x, encode_scale, rng);
     }
-    tdm::store_2d(output_c, out, rows, cols / 2, cols / 2, band_offset_Y, chunk_offset_X / 2);
-    // A lane per band row writes the row's scales.
-    const uint32_t row         = band_offset_Y + lane;
-    const uint32_t first_scale = chunk_offset_X / kBlockDim;
-    if (row < rows) {
-      dispatch::common::store_bytes(scales_c + row * scale_stride + first_scale, scales[lane],
-                                    DIVUP(cols, uint32_t{kBlockDim}) - first_scale);
+    if constexpr (!kShared) {
+      tdm::store_2d(output_c, out, rows, cols / 2, cols / 2, band_offset_Y, chunk_offset_X / 2);
+      // A lane per band row writes the row's scales.
+      const uint32_t row         = band_offset_Y + lane;
+      const uint32_t first_scale = chunk_offset_X / kBlockDim;
+      if (row < rows) {
+        dispatch::common::store_bytes(scales_c + row * scale_stride + first_scale, scales[lane],
+                                      DIVUP(cols, uint32_t{kBlockDim}) - first_scale);
+      }
     }
   }
 
   if constexpr (kColwise) {
     // A lane quantizes the blocks of its kColsPerLane columns; block b of column c is segment
-    // wave * kBandBlocks + b of row c of the transpose.
+    // band * kBandBlocks + b of row c of the chunk's transpose.
     const auto quantize_column = [&](float *x, const int b, const int c) {
-      const int segment = wave * kBandBlocks + b;
+      const int segment = band * kBandBlocks + b;
       if constexpr (kRHT) {
 #pragma unroll
         for (int y = 0; y < kBlockDim; y++) {
@@ -367,8 +390,8 @@ __device__ __forceinline__ void quantize_chunk(
       float encode_scale;
       const fp8e4m3 scale_inv =
           block_scale<k4Over6, k2D>(x, amax, g_t, use_mse, err_denom, err6, err4, encode_scale);
-      colwise_scale_sh[c][segment] = __builtin_bit_cast(uint8_t, scale_inv);
-      *reinterpret_cast<uint2 *>(&colwise_sh[c][segment * kBlockDim / 2]) =
+      colwise_scale_sh[cj][c][segment] = __builtin_bit_cast(uint8_t, scale_inv);
+      *reinterpret_cast<uint2 *>(&colwise_sh[cj][c][segment * kBlockDim / 2]) =
           encode_block<kSR>(x, encode_scale, rng);
     };
     if (active) {
@@ -404,17 +427,45 @@ __device__ __forceinline__ void quantize_chunk(
         }
       }
     }
+  }
+  if constexpr (kColwise || kShared) {
     __syncthreads();
-    if (wave == 0) {
-      tdm::store_2d(output_t, colwise_sh, cols, rows / 2, rows / 2, chunk_offset_X,
-                    chunk_offset_Y / 2);
+  }
+  if constexpr (kRowwise && kShared) {
+    // The BX waves of a row band each store kBandY / BX of its rows, all kRowBytes of them, and the
+    // first one of them writes the rows' scales, a lane per row.
+    constexpr int kOutRows = kBandY / BX;
+    if (band_offset_Y < rows) {
+      tdm::store_2d(output_c,
+                    *reinterpret_cast<const uint8_t(*)[kOutRows][kRowBytes]>(
+                        rowwise_sh[band][cj * kOutRows]),
+                    rows, cols / 2, cols / 2, band_offset_Y + cj * kOutRows, block_offset_X / 2);
+      const uint32_t row         = band_offset_Y + lane;
+      const uint32_t first_scale = block_offset_X / kBlockDim;
+      if (cj == 0 && row < rows) {
+        dispatch::common::store_bytes(scales_c + row * scale_stride + first_scale,
+                                      rowwise_scale_sh[band][lane],
+                                      DIVUP(cols, uint32_t{kBlockDim}) - first_scale);
+      }
     }
-    // A thread per column writes its scales.
-    const uint32_t col         = chunk_offset_X + threadIdx.x;
+  }
+  if constexpr (kColwise) {
+    // The kWaves waves of chunk j each store kTRows of its transposed rows.
+    constexpr int kTRows = kChunkDim / kWaves;
+    const uint32_t t_row = chunk_offset_X + band * kTRows;
+    if (t_row < cols) {
+      tdm::store_2d(output_t,
+                    *reinterpret_cast<const uint8_t(*)[kTRows][kChunkDim / 2]>(
+                        colwise_sh[cj][band * kTRows]),
+                    cols, rows / 2, rows / 2, t_row, chunk_offset_Y / 2);
+    }
+    // A thread per column of the block writes its scales.
+    const uint32_t col         = block_offset_X + threadIdx.x;
     const uint32_t first_scale = chunk_offset_Y / kBlockDim;
     if (col < cols) {
       dispatch::common::store_bytes(scales_t + col * scale_t_stride + first_scale,
-                                    colwise_scale_sh[threadIdx.x],
+                                    colwise_scale_sh[threadIdx.x / kChunkDim]
+                                                    [threadIdx.x % kChunkDim],
                                     DIVUP(rows, uint32_t{kBlockDim}) - first_scale);
     }
   }
@@ -424,7 +475,7 @@ __device__ __forceinline__ void quantize_chunk(
 
 template <bool kRowwise, bool kColwise, bool k2D, bool kSR, bool kRHT, bool k4Over6,
           typename IType>
-__global__ void __launch_bounds__(kThreads)
+__global__ void __launch_bounds__(block_chunks_x(kRowwise, k4Over6, sizeof(IType)) * kThreads)
     quantize_kernel(const IType *input, const float *global_amax, const float *global_amax_t,
                     const uint16_t *rht_matrix, uint8_t *output_c, uint8_t *output_t,
                     uint8_t *scales_c, uint8_t *scales_t, const uint32_t rows, const uint32_t cols,
@@ -445,7 +496,7 @@ __global__ void __launch_bounds__(kThreads)
   quantize_chunk<kRowwise, kColwise, k2D, kSR, kRHT, k4Over6>(
       input, global_amax, global_amax_t, sign_mask, output_c, output_t, scales_c, scales_t, rows,
       cols, scale_stride, scale_t_stride, row_scaled, rng_state, e4m3_max, use_mse, blockIdx.y,
-      blockIdx.x);
+      block_chunks_x(kRowwise, k4Over6, sizeof(IType)) * blockIdx.x);
 #endif  // __GFX12__
 }
 
@@ -470,7 +521,7 @@ struct GroupArgs {
 
 // quantize_kernel of each split, with a chunk row of the grid per chunk row of a split.
 template <bool kRowwise, bool kColwise, bool kSR, bool kRHT, bool k4Over6, typename IType>
-__global__ void __launch_bounds__(kThreads)
+__global__ void __launch_bounds__(block_chunks_x(kRowwise, k4Over6, sizeof(IType)) * kThreads)
     group_quantize_kernel(const GroupArgs args, const uint32_t sign_mask, const uint32_t cols,
                           const size_t *rng_state, const float e4m3_max, const bool use_mse) {
   int t  = 0;
@@ -487,7 +538,8 @@ __global__ void __launch_bounds__(kThreads)
       static_cast<const IType *>(args.input[t]), args.amax[t], args.amax_t[t], sign_mask,
       args.output_c[t], args.output_t[t], args.scales_c[t], args.scales_t[t], args.rows[t], cols,
       args.scale_stride[t], args.scale_t_stride[t], false, rng_state, e4m3_max, use_mse,
-      blockIdx.y - args.first_chunk_Y[t], blockIdx.x);
+      blockIdx.y - args.first_chunk_Y[t],
+      block_chunks_x(kRowwise, k4Over6, sizeof(IType)) * blockIdx.x);
 }
 
 // Whether quantize_kernel takes an NVFP4 quantize: TDM applies, packed rows are whole 16-byte TDM
@@ -513,7 +565,8 @@ void launch(const SimpleTensor &input, const float *global_amax, const float *gl
             const SimpleTensor &output_t, const size_t rows, const size_t cols, const bool rowwise,
             const bool colwise, const size_t *rng_state, const bool row_scaled, const float *noop,
             const float e4m3_max, const bool use_mse, cudaStream_t stream) {
-  const dim3 grid(DIVUP(cols, static_cast<size_t>(kChunkDim)),
+  const int chunks_x = block_chunks_x(rowwise, k4Over6, sizeof(IType));
+  const dim3 grid(DIVUP(cols, static_cast<size_t>(chunks_x * kChunkDim)),
                   DIVUP(rows, static_cast<size_t>(kChunkDim)));
   // The RHT applies to the columnwise output only.
   TRANSFORMER_ENGINE_SWITCH_CONDITION(
@@ -521,7 +574,7 @@ void launch(const SimpleTensor &input, const float *global_amax, const float *gl
       TRANSFORMER_ENGINE_SWITCH_CONDITION(
           colwise, kColwise,
           quantize_kernel<kRowwise, kColwise, k2D, kSR, kRHT && kColwise, k4Over6, IType>
-          <<<grid, kThreads, 0, stream>>>(
+          <<<grid, chunks_x * kThreads, 0, stream>>>(
               reinterpret_cast<const IType *>(input.dptr), global_amax, global_amax_t, rht_matrix,
               reinterpret_cast<uint8_t *>(output.dptr), reinterpret_cast<uint8_t *>(output_t.dptr),
               reinterpret_cast<uint8_t *>(scale_inv.dptr),
@@ -607,7 +660,8 @@ template <bool kSR, bool kRHT, bool k4Over6>
 void launch_group(const GroupArgs &args, const uint32_t sign_mask, const size_t cols,
                   const bool rowwise, const bool colwise, const size_t *rng_state,
                   const float e4m3_max, const bool use_mse, cudaStream_t stream) {
-  const dim3 grid(DIVUP(cols, static_cast<size_t>(kChunkDim)),
+  const int chunks_x = block_chunks_x(rowwise, k4Over6, sizeof(bf16));
+  const dim3 grid(DIVUP(cols, static_cast<size_t>(chunks_x * kChunkDim)),
                   args.first_chunk_Y[args.num_tensors]);
   // The RHT applies to the columnwise outputs only.
   TRANSFORMER_ENGINE_SWITCH_CONDITION(
@@ -615,8 +669,8 @@ void launch_group(const GroupArgs &args, const uint32_t sign_mask, const size_t 
       TRANSFORMER_ENGINE_SWITCH_CONDITION(
           colwise, kColwise,
           group_quantize_kernel<kRowwise, kColwise, kSR, kRHT && kColwise, k4Over6, bf16>
-          <<<grid, kThreads, 0, stream>>>(args, sign_mask, cols, rng_state, e4m3_max,
-                                          use_mse);));  // NOLINT(*)
+          <<<grid, chunks_x * kThreads, 0, stream>>>(args, sign_mask, cols, rng_state, e4m3_max,
+                                                     use_mse);));  // NOLINT(*)
   NVTE_CHECK_CUDA(cudaGetLastError());
 }
 

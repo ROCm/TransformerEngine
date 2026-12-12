@@ -222,6 +222,8 @@ These backends are not enabled by default. The following environment variables c
 * ``NVTE_USE_CK_GROUPED_GEMM=1`` -- Explicitly select CK, bypassing HipKittens.
 
 When none are set, TE uses multi-stream dispatch (one hipBLASLt GEMM per expert).
+FP8 block scaling does not use these grouped GEMM backends; it runs one HipKittens blockwise FP8 GEMM per expert.
+Setting ``NVTE_USE_BLOCKWISE_GMM_TRITON=1`` instead lets ``GroupedLinear`` use a Triton blockwise FP8 grouped GEMM where supported.
 
 
 FlyDSL GEMM Backend on ROCm
@@ -311,6 +313,7 @@ to the regular CK/AITER fused-attention path:
 * head dimension is 128 or 256, with matching Q/K and V head dimensions;
 * number of attention heads is 16 or 32, with no GQA/MQA (num_heads == num_gqa_groups);
 * no attention bias and no dropout;
+* in the forward pass, ``return_max_logit`` is not set (the backward pass may use them either way);
 * Q, K and V in separate tensors (no packed QKV or KV layouts);
 * mask type is ``no_mask`` or ``padding`` (no causal masks), without a sliding window;
 
@@ -362,7 +365,9 @@ Blockwise FP8 GEMM support on ROCm (gfx942 and gfx950)
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 Blockwise FP8 GEMM is supported on gfx942 and gfx950 GPUs through the HipKittens backend and is enabled by default.
 It supports 1Dx2D and 1Dx1D scaling, e4m3/e5m2 inputs in any combination except e5m2 x e5m2, bf16/fp32/fp16 output, and bias/beta/DGELU epilogues.
-The K and N dimensions must be multiples of 16.
+The K dimension must be a multiple of 128, the N dimension a multiple of 16, and the A and B data 128-byte aligned; other inputs raise an error.
+K is in_features in fprop and out_features in dgrad (per tensor-parallel rank), and the number of tokens in wgrad (per expert for grouped GEMMs), so callers must pad.
+Fp8Padding with align_size left unset pads each expert's tokens to a multiple of 128.
 The backend shares the existing USE_HIPKITTENS_GEMM build option with MXFP8:
 
 * OFF - disable the HipKittens blockwise FP8 and MXFP8 GEMM backend;
@@ -389,9 +394,10 @@ legacy single-stage atomic kernel by setting:
 Tensor Data Mover kernels on gfx1250
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
-On gfx1250, the FP8, MXFP8, MXFP4 and NVFP4 quantize and dequantize kernels move their data with
-the Tensor Data Mover (TDM) where the tensor shapes and alignment allow it, and use the other
-kernels otherwise. NVTE_USE_ATOMIC_AMAX=1 also applies to their amax.
+On gfx1250, the FP8, MXFP8, MXFP4 and NVFP4 quantize and dequantize kernels, the LayerNorm and
+RMSNorm kernels, and the transposes of tensors and MXFP8 scales move their data with the Tensor
+Data Mover (TDM) where they apply, and use the other kernels otherwise. NVTE_USE_ATOMIC_AMAX=1 also
+applies to their amax.
 
 If needed (e.g., for debugging or performance comparisons), you can disable the TDM kernels by
 setting:
