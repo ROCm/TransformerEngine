@@ -41,6 +41,7 @@ Environment Variables:
         module cache. Default is "1" (runs when more than one local device is visible).
 """
 
+import functools
 import hashlib
 import os
 import tempfile
@@ -216,6 +217,15 @@ __all__ = ["triton_call_lowering", "get_triton_info"]
 # Triton kernel cache (module-level, shared across all kernels)
 _TRITON_KERNEL_CACHE = {}
 
+# sha256 of jaxlib ROCm _triton.so builds that launch num_warps * 64 threads.
+_JAXLIB_HIP_WAVE64_LAUNCHERS = frozenset(
+    (
+        "f4c4fbc14c47dfb34105ba47f40e7f7c97360f2bccae9b2b55d1eee170d5a062",
+        "41fa28fc95e3b20362b44ae040bc367c76d18bddf37129e7a06b5b6b0f9f46ff",
+        "f28ee3400a2787fde342fc0f09454463a65f5eb6f70691bb57c6c32066c9bfc9",
+    )
+)
+
 # Process-scoped temp dir for ROCm HSACO blobs (removed at interpreter exit).
 _HSACO_TMPDIR = None
 _HSACO_TMPDIR_LOCK = threading.Lock()
@@ -371,6 +381,33 @@ def get_triton_dtype(aval):
     return f"*{dtype_map[aval.dtype]}"
 
 
+@functools.cache
+def _jaxlib_hip_launches_wave64():
+    """Whether the loaded plugin is in _JAXLIB_HIP_WAVE64_LAUNCHERS."""
+    path = getattr(getattr(gpu_triton, "_hip_triton", None), "__file__", None)
+    try:
+        with open(path, "rb") as f:
+            digest = hashlib.sha256(f.read()).hexdigest()
+    except (TypeError, OSError):
+        digest = None
+    if digest in _JAXLIB_HIP_WAVE64_LAUNCHERS:
+        return True
+    warnings.warn(
+        f"Unknown jaxlib ROCm Triton plugin {path} (sha256 {digest}); Triton kernels are launched"
+        " with num_warps * warp_size threads per block. If they fail with 'unspecified launch"
+        " failure', this plugin launches num_warps * 64 threads.",
+        RuntimeWarning,
+    )
+    return False
+
+
+def _jaxlib_hip_threads_per_warp(warp_size):
+    """Threads per warp that jaxlib launches for a warp_size kernel."""
+    if warp_size < 64 and _jaxlib_hip_launches_wave64():
+        return 64
+    return warp_size
+
+
 def compile_triton(
     kernel_fn: Callable,
     signature: Mapping[str, str],
@@ -438,6 +475,11 @@ def compile_triton(
 
         target = triton.runtime.driver.active.get_current_target()
         backend = make_backend(target)
+        if not is_gluon:
+            # At least one jaxlib warp.
+            num_warps = max(
+                num_warps, _jaxlib_hip_threads_per_warp(target.warp_size) // target.warp_size
+            )
         options = backend.parse_options(
             {
                 "num_warps": num_warps,
@@ -495,6 +537,18 @@ def compile_triton(
 
     compiled = tc.compile(src, target=target, options=options.__dict__)
 
+    # Launch with the compiled block size.
+    launch_num_warps = num_warps
+    if is_hip:
+        threads_per_warp = _jaxlib_hip_threads_per_warp(compiled.metadata.warp_size)
+        num_threads = compiled.metadata.num_warps * compiled.metadata.warp_size
+        if num_threads % threads_per_warp:
+            raise ValueError(
+                f"{compiled.name}: {num_threads} threads per block cannot be launched by "
+                f"jaxlib, which needs a multiple of {threads_per_warp}."
+            )
+        launch_num_warps = num_threads // threads_per_warp
+
     # The plugin's HIP branch takes a filename, not the blob; it reads the file once, unlinks it,
     # and serves every later launch from its own cache.
     binary = compiled.asm[binary_key]
@@ -509,7 +563,7 @@ def compile_triton(
     if version.parse(jax.__version__) >= version.parse("0.8.2"):
         kernel = gpu_triton.TritonKernel(
             compiled.name,  # arg0: kernel_name (str)
-            num_warps,  # arg1: num_warps (int)
+            launch_num_warps,  # arg1: num_warps (int)
             num_ctas,  # arg2: num_ctas (int)
             compiled.metadata.shared,  # arg3: shared_mem_bytes (int)
             binary,  # arg4: ptx (str)
@@ -519,7 +573,7 @@ def compile_triton(
     else:
         kernel = gpu_triton.TritonKernel(
             compiled.name,
-            num_warps,
+            launch_num_warps,
             compiled.metadata.shared,
             binary,
             "",  # ttir
