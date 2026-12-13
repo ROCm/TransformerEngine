@@ -26,6 +26,7 @@ from flydsl.expr.typing import T
 from flydsl.expr.typing import Vector as Vec
 
 # Transformer Engine-local FlyDSL utilities.
+from .cu_reservation import gemm_stream
 from .exceptions import FlyDSLUnsupportedError
 from .gemm_common_utils import require_block_tiling, require_launch_size
 from .fp16_gemm_utils import (
@@ -1083,9 +1084,6 @@ def doGemm(
     elif aux is not None:
         raise ValueError(f"FP32 epilogue {epilogue} does not accept an aux tensor")
 
-    if stream is None:
-        stream = torch.cuda.current_stream()
-
     A_arg = A.contiguous().view(torch.uint8).view(-1)
     B_arg = B.contiguous().view(torch.uint8).view(-1)
     C_arg = C.view(-1)
@@ -1099,4 +1097,5 @@ def doGemm(
     else:
         Aux_arg = torch.zeros(1, dtype=torch.float32, device=A.device)
     launch = _cached_launch(int(K_runtime), bool(use_xcd_remap), epilogue)
-    launch(A_arg, B_arg, C_arg, Bias_arg, Aux_arg, M_runtime, N_runtime, stream=stream)
+    with gemm_stream(stream) as stream:
+        launch(A_arg, B_arg, C_arg, Bias_arg, Aux_arg, M_runtime, N_runtime, stream=stream)

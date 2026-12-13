@@ -32,7 +32,9 @@ a WMMA fragment. The WMMA is v_wmma_scale_f32_16x16x128_f8f6f4 with b as its fir
 lane holds 8 consecutive output columns. On B0, 2-wide workgroup clusters share a and b tiles
 through TDM multicast. The output is staged in LDS and written by TDM stores; M and N tails are
 zero-filled on load and clipped on store. A K tail (K % 256) is the last slot fill, loaded through
-descriptors whose K extent ends at K, so the TDM zero-fills the rest of the slot.
+descriptors whose K extent ends at K, so the TDM zero-fills the rest of the slot. Under a CU
+reservation (NVTE_EXT_MARGIN_SM), the kernels run on a stream limited to the CUs left, planned for
+those CUs, and without clusters if fewer than half of the CUs are left.
 """
 
 import contextlib
@@ -52,6 +54,7 @@ from flydsl.expr.rocdl import cluster, tdm_ops
 from flydsl.expr.typing import Constexpr, T, as_ir_value
 from flydsl.expr.typing import Vector as Vec
 
+from .cu_reservation import reserved_cus, reserved_stream
 from .exceptions import FlyDSLUnsupportedError
 
 TILES = (128, 256)  # output tile rows / columns
@@ -1022,9 +1025,11 @@ def plan_gemm(m: int, n: int, k: int, num_cus: int = 256, max_splits: int = SPLI
     return best[1:]
 
 
-def _cluster_shape(device_index: int, grid_m: int, grid_n: int):
-    """2-wide clusters along each grid dimension they divide; none on A0 (cluster kernels hung)."""
-    if _asic_revision(device_index) <= 0:
+def _cluster_shape(device_index: int, grid_m: int, grid_n: int, cus: int = 0):
+    """2-wide clusters along each grid dimension they divide. None on A0 (cluster kernels hung) or
+    under a CU reservation that leaves fewer than half of the CUs: on B0, cluster launches on a
+    stream limited to the first 48 of 256 CUs hung, while 64 to 255 CUs ran."""
+    if _asic_revision(device_index) <= 0 or 0 < cus < (_num_cus(device_index) + 1) // 2:
         return 1, 1
     return (2 if grid_m % 2 == 0 else 1), (2 if grid_n % 2 == 0 else 1)
 
@@ -1087,8 +1092,9 @@ def mxfp8_matmul_gfx1250(
     float16 tensor, also read if beta is nonzero. bias (N values) and gelu_input (M x N) are
     contiguous float32, bfloat16 or float16 tensors; gelu_input receives GELU's input and applies
     GELU (tanh approximation) to D, which needs beta == 0. workspace (uint8) holds split-K partial
-    sums when large enough. stream is a torch.cuda.Stream (default: the current stream). tiles
-    (rows, columns) and splits (K splits) override plan_gemm(); bias and GELU run without split-K.
+    sums when large enough. stream is a torch.cuda.Stream; by default the current stream, or a
+    stream limited to the CUs NVTE_EXT_MARGIN_SM leaves (cu_reservation). tiles (rows, columns) and
+    splits (K splits) override plan_gemm(); bias and GELU run without split-K.
     """
     if a.ndim != 2 or b.ndim != 2 or D.ndim != 2:
         raise ValueError(
@@ -1133,6 +1139,9 @@ def mxfp8_matmul_gfx1250(
         )
 
     device = a.device.index if a.device.index is not None else torch.cuda.current_device()
+    # A CU reservation (NVTE_EXT_MARGIN_SM) leaves the GEMM `cus` CUs, 0 meaning all of them.
+    cus = reserved_cus(device) if stream is None else 0
+    num_cus = cus or _num_cus(device)
     # The raw handle: torch.cuda.current_stream() builds a Stream object per call (~1 us).
     raw_stream = (
         torch._C._cuda_getCurrentRawStream(device) if stream is None else stream.cuda_stream
@@ -1146,7 +1155,7 @@ def mxfp8_matmul_gfx1250(
         max_splits = max(1, min(max_splits, ws_bytes // (m * n * 4)))
     plan = None
     if tiles is None or splits is None:
-        plan = plan_gemm(m, n, k, _num_cus(device), max_splits)
+        plan = plan_gemm(m, n, k, num_cus, max_splits)
     tile_m, tile_n = tiles if tiles is not None else plan[:2]
     splits = splits if splits is not None else plan[2]
     if tile_m not in TILES or tile_n not in TILES:
@@ -1159,8 +1168,8 @@ def mxfp8_matmul_gfx1250(
     if splits > 1 and (bias is not None or gelu):
         raise ValueError("FlyDSL gfx1250 MXFP8 bias and GELU run without split-K")
     grid_m, grid_n = -(-m // tile_m), -(-n // tile_n)
-    cm, cn = _cluster_shape(device, grid_m, grid_n)
-    big_grid = grid_m * grid_n * splits > STAGGER_MIN_WAVES * _num_cus(device)
+    cm, cn = _cluster_shape(device, grid_m, grid_n, cus)
+    big_grid = grid_m * grid_n * splits > STAGGER_MIN_WAVES * num_cus
     stagger = STAGGER_STEP if big_grid else 0
     epi_alpha, epi_beta = alpha != 1.0, beta != 0.0
     out_ptr, out_kind = d_ptr, OUT_KINDS[D.dtype]
@@ -1183,22 +1192,24 @@ def mxfp8_matmul_gfx1250(
             out_ptr = ws.data_ptr()
     consts = (bool(a_mn_major), bool(b_mn_major), out_kind, cm, cn, tile_m, tile_n)
     consts += (int(bool(a_e5m2)), int(bool(b_e5m2)), *gemm_epi)
-    _run(
-        _launch_mxfp8_gemm,
-        (device, *consts),
-        (out_ptr, a_ptr, b_ptr, sa_ptr, sb_ptr, bias_ptr, aux_ptr),
-        (m, n, k, splits, stagger, alpha, beta, grid_m, grid_n, raw_stream, *consts),
-    )
-    if splits > 1:
-        groups = m * n // REDUCE_VEC
-        grid = -(-groups // REDUCE_THREADS)
-        red = (splits, OUT_KINDS[D.dtype], epi_alpha, epi_beta)
+    with reserved_stream(device, cus) if cus else contextlib.nullcontext() as service:
+        launch_stream = service.cuda_stream if cus else raw_stream
         _run(
-            _launch_splitk_reduce,
-            ("reduce", device, *red),
-            (d_ptr, out_ptr),
-            (groups, m * n, alpha, beta, grid, raw_stream, *red),
+            _launch_mxfp8_gemm,
+            (device, *consts),
+            (out_ptr, a_ptr, b_ptr, sa_ptr, sb_ptr, bias_ptr, aux_ptr),
+            (m, n, k, splits, stagger, alpha, beta, grid_m, grid_n, launch_stream, *consts),
         )
+        if splits > 1:
+            groups = m * n // REDUCE_VEC
+            grid = -(-groups // REDUCE_THREADS)
+            red = (splits, OUT_KINDS[D.dtype], epi_alpha, epi_beta)
+            _run(
+                _launch_splitk_reduce,
+                ("reduce", device, *red),
+                (d_ptr, out_ptr),
+                (groups, m * n, alpha, beta, grid, launch_stream, *red),
+            )
     return D
 
 

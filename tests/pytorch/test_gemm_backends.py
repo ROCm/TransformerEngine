@@ -1523,6 +1523,71 @@ def test_flydsl_gfx1250_mxfp8_large_tensors(case):
             assert torch.equal(output[r : r + block].float(), expected)
 
 
+# --- CU reservation (NVTE_EXT_MARGIN_SM) ---------------------------------------
+
+
+def _gpu_time_ms(fn, reps=10):
+    """GPU time of one fn() call in ms: the launches queue up behind a GPU busy-wait, so the timed
+    window holds no host launch overhead."""
+    start, end = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
+    torch.cuda._sleep(20_000_000)
+    start.record()
+    for _ in range(reps):
+        fn()
+    end.record()
+    torch.cuda.synchronize()
+    return start.elapsed_time(end) / reps
+
+
+@pytest.mark.parametrize("kind", ["bf16", "mxfp8"])
+def test_flydsl_cu_reservation(kind, monkeypatch):
+    """NVTE_EXT_MARGIN_SM confines FlyDSL GEMMs to the CUs it leaves, as it does the C++ GEMMs: on
+    5% of the CUs, a GEMM runs over 5x slower than on all of them and matches the reference."""
+    if not (_flydsl_available if kind == "bf16" else _flydsl_mxfp4_available):
+        pytest.skip(f"FlyDSL {kind} GEMMs run on {'gfx950' if kind == 'bf16' else 'gfx1250'}")
+    torch.manual_seed(42)
+    M, K, N = 4096, 2048, 4096
+    if kind == "bf16":
+        A, B = create_regular_tensors(M, K, N, "TN", dtype=torch.bfloat16)
+        A_ref, B_ref, tols = A.float(), B.float(), dict(atol=1e-3, rtol=1e-2)
+    else:
+        A, B, A_ref, B_ref = create_gfx1250_mxfp8_tensors(M, K, N, "TN")
+        tols = dict(atol=5e-3, rtol=1e-2)
+
+    def gemm():
+        return flydsl_call_gemm(A, B, "TN", out_dtype=torch.float32)
+
+    cus = torch.cuda.get_device_properties(torch.cuda.current_device()).multi_processor_count
+    margin = str(cus - cus * 5 // 100)
+    monkeypatch.setenv("NVTE_EXT_MARGIN_SM", margin)
+    assert_gemm_close(gemm(), compute_pytorch_reference(A_ref, B_ref, "TN"), **tols)
+    # Full and reserved samples alternate, so a clock change moves both; anything else running
+    # only adds time, so the fastest sample of each is compared.
+    full, reserved = [], []
+    for _ in range(5):
+        monkeypatch.delenv("NVTE_EXT_MARGIN_SM")
+        full.append(_gpu_time_ms(gemm))
+        monkeypatch.setenv("NVTE_EXT_MARGIN_SM", margin)
+        reserved.append(_gpu_time_ms(gemm))
+    assert min(reserved) > 5 * min(full), f"{min(reserved)} ms reserved vs {min(full)} ms full"
+
+
+@requires_flydsl_gfx1250_mxfp8_backend
+def test_flydsl_cu_reservation_graph_capture(monkeypatch):
+    """Under NVTE_EXT_MARGIN_SM, a CUDA graph captures FlyDSL GEMMs on the capturing stream (graph
+    replay does not use a stream's queue, which holds the CU mask), and they replay correctly."""
+    torch.manual_seed(42)
+    A, B, _, _ = create_gfx1250_mxfp8_tensors(512, 1024, 768, "TN")
+    eager = flydsl_call_gemm(A, B, "TN", out_dtype=torch.float32)
+    monkeypatch.setenv("NVTE_EXT_MARGIN_SM", "16")
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        captured = flydsl_call_gemm(A, B, "TN", out_dtype=torch.float32)
+    graph.replay()
+    torch.cuda.synchronize()
+    assert torch.equal(captured, eager)
+
+
 @requires_flydsl_gfx1250_mxfp8_backend
 @requires_mxfp8_support
 @pytest.mark.parametrize("bias", [False, True], ids=["no_bias", "bias"])

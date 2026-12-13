@@ -14,6 +14,7 @@ import flydsl.compiler as flyc
 import flydsl.expr as fx
 from flydsl.expr import const_expr, range_constexpr
 
+from .cu_reservation import gemm_stream
 from .exceptions import FlyDSLUnsupportedError
 
 MXFP4_BLOCK_SIZE = 32
@@ -661,23 +662,22 @@ def mxfp4_matmul(
         raise ValueError("a, b, scales and D must be on the same device")
     check_mxfp4_shape(m, n, k)
 
-    if stream is None:
-        stream = torch.cuda.current_stream(a.device)
-    launch_gemm(
-        a.view(torch.uint8),
-        b.view(torch.uint8),
-        a_scale,
-        b_scale,
-        D,
-        m,
-        n,
-        k,
-        _scale_row_words(a_scale, m, k),
-        _scale_row_words(b_scale, n, k),
-        *k_loop_constexprs(k),
-        OUT_KINDS[D.dtype],
-        stream=stream,
-    )
+    with gemm_stream(stream, a.device) as stream:
+        launch_gemm(
+            a.view(torch.uint8),
+            b.view(torch.uint8),
+            a_scale,
+            b_scale,
+            D,
+            m,
+            n,
+            k,
+            _scale_row_words(a_scale, m, k),
+            _scale_row_words(b_scale, n, k),
+            *k_loop_constexprs(k),
+            OUT_KINDS[D.dtype],
+            stream=stream,
+        )
     return D
 
 

@@ -242,6 +242,8 @@ The backend is off by default and enabled via an environment variable:
 
 If ``NVTE_GEMM_BACKEND=FLYDSL`` is set but ``flydsl`` is missing or older than ``0.3.0``, TE warns once and falls back to the default GEMM backend. Configurations FlyDSL does not support (e.g. shapes that are not tile-aligned) also fall back transparently.
 
+FlyDSL GEMMs honor ``NVTE_EXT_MARGIN_SM`` like the default backend: with ``NVTE_EXT_MARGIN_SM=N``, they run on a stream limited to the first CU count - N CUs, leaving N CUs to other kernels such as communication.
+
 
 Fused Attention Backends on ROCm
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
