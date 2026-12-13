@@ -11,7 +11,8 @@
 D[M, N] = gelu?(alpha * dequant(a) @ dequant(b)^T + beta * D + bias) for the kernel operands a (TE's
 B) and b (TE's A), E4M3 or E5M2, read in TE's MXFP8 storage: rowwise data is K-contiguous ([MN, K]),
 columnwise data keeps the logical shape and is MN-contiguous ([K, MN]); either orientation's scales
-are the gfx1250 GEMM-swizzled E8M0 layout [ceil(K/128)][MN][4 B]. M, N and K are multiples of 32.
+are the gfx1250 GEMM-swizzled E8M0 layout [ceil(K/128)][MN][4 B]. M, N and K are multiples of 32;
+addresses are 64-bit, so operands and outputs may exceed 4 GiB.
 
 Epilogues: alpha, beta (D's current tile comes in by TDM load) and bias apply in registers before
 the TDM store. GELU stages its FP32 input in LDS, from where 8-column chunks go out as the GELU
@@ -418,17 +419,17 @@ def _launch_mxfp8_gemm(
                     g0, g1, g2, g3, g3_tail = _desc_mn(
                         a_base8, blk_m64, m_left, i32_m, PLANAR_A_BASE, a_mask, tile_m
                     )
-                    return (g0, g1, g2, g3, g1, g3_tail, fx.Int32(STAGE_A), i32_m * SLOT_K)
+                    return (g0, g1, g2, g3, g1, g3_tail, fx.Int32(STAGE_A), m64 * SLOT_K)
                 d = _kmajor_desc(a_base8, blk_m64, tile_m, PLANAR_A_BASE, a_mask, m_left)
-                return (*d, fx.Int32(STAGE_A), fx.Int32(SLOT_K))
+                return (*d, fx.Int32(STAGE_A), fx.Int64(SLOT_K))
             if const_expr(w == 1):
                 if const_expr(B_MN):
                     g0, g1, g2, g3, g3_tail = _desc_mn(
                         b_base8, blk_n64, n_left, i32_n, PLANAR_B_BASE, b_mask, tile_n
                     )
-                    return (g0, g1, g2, g3, g1, g3_tail, fx.Int32(STAGE_B), i32_n * SLOT_K)
+                    return (g0, g1, g2, g3, g1, g3_tail, fx.Int32(STAGE_B), n64 * SLOT_K)
                 d = _kmajor_desc(b_base8, blk_n64, tile_n, PLANAR_B_BASE, b_mask, n_left)
-                return (*d, fx.Int32(STAGE_B), fx.Int32(SLOT_K))
+                return (*d, fx.Int32(STAGE_B), fx.Int64(SLOT_K))
             # Scales: kpair rows of [rows][4 B] each, MN * 4 bytes apart in TE's layout; the tail
             # fill has one row per 128 K left.
             blk64, sc, base, rows_total, left, mask, tile, stage = (
@@ -449,10 +450,10 @@ def _launch_mxfp8_gemm(
                 outer_left=(k_rem + 127) // 128,
                 inner_left=left * 4,
             )
-            return (*d, tail[1], d[3], fx.Int32(stage), rows_total * (4 * kpair))
+            return (*d, tail[1], d[3], fx.Int32(stage), fx.Int64(rows_total) * (4 * kpair))
 
         d0, d1, d2, d3, d1_tail, d3_tail = zero4, zero8, zero4, zero4, zero8, zero4
-        d_lds, d_step = fx.Int32(0), fx.Int32(0)
+        d_lds, d_step = fx.Int32(0), fx.Int64(0)
         if wave == 0:
             d0, d1, d2, d3, d1_tail, d3_tail, d_lds, d_step = _wave_desc(0)
         elif wave == 1:
@@ -462,6 +463,12 @@ def _launch_mxfp8_gemm(
         else:
             d0, d1, d2, d3, d1_tail, d3_tail, d_lds, d_step = _wave_desc(3)
         tdm_base_lds, tdm_base_lo, tdm_base_hi = d0[1], d0[2], d0[3]
+        # 64-bit address math: a fill's offset reaches the operand's size, which may exceed 4 GiB.
+        # Dword 3 holds address bits 32-61 in its bits [29:0] and the descriptor type in [31:30].
+        tdm_base64 = (fx.Int64(tdm_base_hi & fx.Int32(0x3FFFFFFF)) << 32) | (
+            fx.Int64(tdm_base_lo) & fx.Int64(0xFFFFFFFF)
+        )
+        tdm_flags = tdm_base_hi & fx.Int32(-(1 << 30))
 
         def _prepare_tdm(slot, j):
             """This wave's descriptor and group 3 for LDS slot `slot` and slot fill `j` (K offset
@@ -469,8 +476,11 @@ def _launch_mxfp8_gemm(
             tail = j == tail_fill
             desc = tdm_ops.TDMDescriptor2D(as_ir_value(d0), as_ir_value(tail.select(d1_tail, d1)))
             desc = tdm_ops.update_tensor_descriptor_2d_lds_addr(desc, tdm_base_lds + d_lds * slot)
-            desc = tdm_ops.update_tensor_descriptor_2d_addr64(
-                desc, tdm_base_lo, tdm_base_hi, j * d_step
+            addr = tdm_base64 + fx.Int64(j) * d_step
+            desc = tdm_ops.update_tensor_descriptor_2d_addr_lo_hi(
+                desc,
+                as_ir_value(fx.Int32(addr)),
+                as_ir_value((fx.Int32(addr >> 32) & fx.Int32(0x3FFFFFFF)) | tdm_flags),
             )
             return desc, tail.select(d3_tail, d3)
 
@@ -1114,9 +1124,6 @@ def mxfp8_matmul_gfx1250(
                 f"FlyDSL gfx1250 MXFP8 {name} must be a contiguous FP32, BF16 or FP16 tensor of"
                 f" {numel} elements"
             )
-    big = (a.numel(), b.numel(), D.numel() * D.element_size())
-    if max(big) >= 2**31 or (gelu and gelu_input.numel() * gelu_input.element_size() >= 2**31):
-        raise FlyDSLUnsupportedError("FlyDSL gfx1250 MXFP8 needs operands and outputs below 2 GiB")
     d_ptr, a_ptr, b_ptr, sa_ptr, sb_ptr = (t.data_ptr() for t in (D, a, b, a_scale, b_scale))
     bias_ptr = bias.data_ptr() if bias is not None else d_ptr  # unused without bias / GELU
     aux_ptr = gelu_input.data_ptr() if gelu else d_ptr

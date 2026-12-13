@@ -1449,6 +1449,80 @@ def test_flydsl_gfx1250_mxfp8_unsupported_raises(config):
         te_generic_gemm_flydsl(A, True, B, False, D, quantizer, tex.DType.kBFloat16, **kwargs)
 
 
+# Tensors above 4 GiB: operand offsets of late slot fills and output offsets need 64-bit math.
+# Each case peaks at 16 GiB of GPU memory.
+GFX1250_LARGE_FREE_BYTES = 24 << 30
+GFX1250_LARGE_CASES = [
+    "colwise_A_NN",
+    "colwise_B_NT",
+    "rowwise_A_TN",
+    "output_gelu_bias",
+    "output_accumulate",
+]
+
+
+def _pm1(*shape):
+    """Random +-1 (BF16): MXFP8 holds +-1 exactly, so GEMMs of them are exact integer sums."""
+    return torch.empty(shape, dtype=torch.bfloat16, device="cuda").bernoulli_().mul_(2).sub_(1)
+
+
+@requires_flydsl_gfx1250_mxfp8_backend
+@pytest.mark.parametrize("case", GFX1250_LARGE_CASES)
+def test_flydsl_gfx1250_mxfp8_large_tensors(case):
+    """4.5 GiB operands (MN- or K-contiguous), outputs and GELU inputs match exact references.
+    Operands are +-1, so results are exact integers; a large operand is the outer product of two
+    sign vectors, which makes the expected output an outer product as well."""
+    if torch.cuda.mem_get_info()[0] < GFX1250_LARGE_FREE_BYTES:
+        pytest.skip(f"needs {GFX1250_LARGE_FREE_BYTES >> 30} GiB of free GPU memory")
+    torch.manual_seed(42)
+    k_big, mn_big = 65536, 73728  # 4.5 GiB of FP8
+    if case == "colwise_A_NN":  # A (K, M), read columnwise: MN-contiguous kernel operand b
+        s, t, B_ref = _pm1(k_big), _pm1(mn_big), _pm1(32, k_big)
+        A = _mxfp8(torch.outer(s, t), swizzled=True, rowwise=False, columnwise=True)
+        B = _mxfp8(B_ref, swizzled=True, rowwise=True, columnwise=False)
+        output = flydsl_call_gemm(A, B, "NN", out_dtype=torch.float32)
+        assert torch.equal(output, torch.outer(B_ref.float() @ s.float(), t.float()))
+        return
+    if case == "colwise_B_NT":  # B (K, N), read columnwise: MN-contiguous kernel operand a
+        s, u, A_ref = _pm1(k_big), _pm1(mn_big), _pm1(k_big, 32)
+        A = _mxfp8(A_ref, swizzled=True, rowwise=False, columnwise=True)
+        B = _mxfp8(torch.outer(s, u), swizzled=True, rowwise=False, columnwise=True)
+        output = flydsl_call_gemm(A, B, "NT", out_dtype=torch.float32)
+        assert torch.equal(output, torch.outer(u.float(), s.float() @ A_ref.float()))
+        return
+    if case == "rowwise_A_TN":  # A (M, K), read rowwise: K-contiguous kernel operand b
+        s, t, B_ref = _pm1(k_big), _pm1(mn_big), _pm1(32, k_big)
+        A = _mxfp8(torch.outer(t, s), swizzled=True, rowwise=True, columnwise=False)
+        B = _mxfp8(B_ref, swizzled=True, rowwise=True, columnwise=False)
+        output = flydsl_call_gemm(A, B, "TN", out_dtype=torch.float32)
+        assert torch.equal(output, torch.outer(B_ref.float() @ s.float(), t.float()))
+        return
+    # TN with a BF16 output (and GELU input) of N x M = 65536 x 36864: 4.5 GiB each.
+    rows, cols = 65536, 36864
+    A_ref, B_ref = _pm1(cols, 32), _pm1(rows, 32)
+    A = _mxfp8(A_ref, swizzled=True, rowwise=True, columnwise=False)
+    B = _mxfp8(B_ref, swizzled=True, rowwise=True, columnwise=False)
+    if case == "output_gelu_bias":
+        bias = _pm1(cols)
+        output, gelu_input = flydsl_call_gemm_with_gelu(A, B, "TN", torch.bfloat16, bias=bias)
+    else:
+        d_init = _pm1(rows, cols)
+        output, _ = _gfx1250_epilogue_gemm(
+            A, B, "TN", torch.bfloat16, "accumulate", d_init, None, use_flydsl=True
+        )
+    block = 8192  # rows compared at once, bounding the FP32 temporaries
+    for r in range(0, rows, block):
+        expected = B_ref[r : r + block].float() @ A_ref.float().T
+        if case == "output_gelu_bias":
+            expected += bias.float()
+            assert torch.equal(gelu_input[r : r + block].float(), expected)
+            expected = gelu_tanh_ref(expected)
+            assert_gemm_close(output[r : r + block], expected, atol=5e-3, rtol=1e-2)
+        else:
+            expected += d_init[r : r + block].float()
+            assert torch.equal(output[r : r + block].float(), expected)
+
+
 @requires_flydsl_gfx1250_mxfp8_backend
 @requires_mxfp8_support
 @pytest.mark.parametrize("bias", [False, True], ids=["no_bias", "bias"])
