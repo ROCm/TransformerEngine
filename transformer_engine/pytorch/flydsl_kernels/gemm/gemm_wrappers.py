@@ -728,21 +728,25 @@ def _select_mxfp8_data_and_scale(
         scale = getattr(t, "_rowwise_scale_inv", None)
         orientation = "rowwise"
 
-    _mxfp8_debug(
-        f"{name}: will_transpose={will_transpose}, "
-        f"selected={orientation}, data_present={data is not None}, "
-        f"scale_present={scale is not None}"
-    )
+    # Build debug messages only when enabled: formatting them costs ~1 us per operand and GEMM.
+    debug = _mxfp8_debug_enabled()
+    if debug:
+        _mxfp8_debug(
+            f"{name}: will_transpose={will_transpose}, "
+            f"selected={orientation}, data_present={data is not None}, "
+            f"scale_present={scale is not None}"
+        )
 
     if data is None or scale is None:
         raise RuntimeError(f"{name} does not contain required {orientation} MXFP8 data and scales")
 
-    _mxfp8_debug(
-        f"{name} selected data shape={tuple(data.shape)}, "
-        f"dtype={data.dtype}, stride={tuple(data.stride())}; "
-        f"scale shape={tuple(scale.shape)}, dtype={scale.dtype}, "
-        f"stride={tuple(scale.stride())}"
-    )
+    if debug:
+        _mxfp8_debug(
+            f"{name} selected data shape={tuple(data.shape)}, "
+            f"dtype={data.dtype}, stride={tuple(data.stride())}; "
+            f"scale shape={tuple(scale.shape)}, dtype={scale.dtype}, "
+            f"stride={tuple(scale.stride())}"
+        )
     return data, scale
 
 
@@ -786,12 +790,20 @@ def _flatten_mxfp8_scale(
         t = t.reshape(-1, t.shape[-1])
         orientation = "rowwise"
 
-    _mxfp8_debug(
-        f"{name} {orientation} scale flatten: "
-        f"{original_shape} -> {tuple(t.shape)}, "
-        f"contiguous={t.is_contiguous()}"
-    )
+    if _mxfp8_debug_enabled():
+        _mxfp8_debug(
+            f"{name} {orientation} scale flatten: "
+            f"{original_shape} -> {tuple(t.shape)}, "
+            f"contiguous={t.is_contiguous()}"
+        )
     return t
+
+
+def _as_2d_uint8(t, name):
+    """``t`` as a 2-D uint8 tensor (TE's MXFP8 payloads are uint8), skipping no-op views."""
+    if t.ndim != 2:
+        t = _flatten_rowwise(t, name)
+    return t if t.dtype == torch.uint8 else t.view(torch.uint8)
 
 
 def _run_mxfp8_gfx1250(
@@ -831,8 +843,8 @@ def _run_mxfp8_gfx1250(
     B_source_colwise = bool(transb)
     A_data, A_scale = _select_mxfp8_data_and_scale(A, will_transpose=A_source_colwise, name="A")
     B_data, B_scale = _select_mxfp8_data_and_scale(B, will_transpose=B_source_colwise, name="B")
-    a = _flatten_rowwise(B_data, "B MXFP8 payload").view(torch.uint8)
-    b = _flatten_rowwise(A_data, "A MXFP8 payload").view(torch.uint8)
+    a = _as_2d_uint8(B_data, "B MXFP8 payload")
+    b = _as_2d_uint8(A_data, "A MXFP8 payload")
     m = a.shape[1] if B_source_colwise else a.shape[0]
     n = b.shape[1] if A_source_colwise else b.shape[0]
 
@@ -852,12 +864,12 @@ def _run_mxfp8_gfx1250(
     )
     mxfp8_matmul_gfx1250(
         a,
-        B_scale.reshape(-1),
+        B_scale,
         B_source_colwise,
         b,
-        A_scale.reshape(-1),
+        A_scale,
         A_source_colwise,
-        D.view(m, n),
+        D if D.ndim == 2 else D.view(m, n),
     )
     return D
 
@@ -916,12 +928,13 @@ def _run_mxfp8(
             "FlyDSL GEMM does not support transa=True, transb=True (TT)"
         ) from exc
 
-    _mxfp8_debug(
-        f"entry: layout={layout}, common_kernel="
-        f"{mxfp8_matmul.__module__}.{mxfp8_matmul.__name__}, "
-        f"A_type={type(A).__name__}, B_type={type(B).__name__}, "
-        f"D_provided={D is not None}"
-    )
+    if _mxfp8_debug_enabled():
+        _mxfp8_debug(
+            f"entry: layout={layout}, common_kernel="
+            f"{mxfp8_matmul.__module__}.{mxfp8_matmul.__name__}, "
+            f"A_type={type(A).__name__}, B_type={type(B).__name__}, "
+            f"D_provided={D is not None}"
+        )
 
     # Resolve public shapes from actual payload tensors. Never access
     # MXFP8TensorStorage.shape: the storage wrapper has no such attribute.
@@ -1061,14 +1074,15 @@ def _run_mxfp8(
         backend_name=f"MXFP8 {kernel_layout}",
     )
 
-    _mxfp8_debug(
-        f"dispatch layout={layout}: "
-        f"a={tuple(a_flydsl.shape)}, stride={tuple(a_flydsl.stride())}; "
-        f"b={tuple(b_flydsl.shape)}, stride={tuple(b_flydsl.stride())}; "
-        f"a_scale={tuple(a_scale.shape)}; "
-        f"b_scale={tuple(b_scale.shape)}; "
-        f"M={m}, N={n}, K={k}"
-    )
+    if _mxfp8_debug_enabled():
+        _mxfp8_debug(
+            f"dispatch layout={layout}: "
+            f"a={tuple(a_flydsl.shape)}, stride={tuple(a_flydsl.stride())}; "
+            f"b={tuple(b_flydsl.shape)}, stride={tuple(b_flydsl.stride())}; "
+            f"a_scale={tuple(a_scale.shape)}; "
+            f"b_scale={tuple(b_scale.shape)}; "
+            f"M={m}, N={n}, K={k}"
+        )
 
     epilogue, bias_arg = _resolve_epilogue(bias, n, gelu=gelu)
     # GELU_AUX modes emit a pre-activation aux output (M x N, output dtype)
@@ -1483,7 +1497,8 @@ def te_generic_gemm_flydsl(
         )
         return D, None, None, None
 
-    if get_device_compute_capability() == (12, 5) and a_kind != "mxfp8" and b_kind != "mxfp8":
+    on_gfx1250 = get_device_compute_capability() == (12, 5)
+    if on_gfx1250 and a_kind != "mxfp8" and b_kind != "mxfp8":
         raise FlyDSLUnsupportedError(
             f"FlyDSL GEMM on gfx1250 supports MXFP4 and MXFP8 only, got {a_kind} and"
             f" {b_kind} operands"
@@ -1517,7 +1532,7 @@ def te_generic_gemm_flydsl(
                 f"FlyDSL MXFP8 supports FP16, BF16, or FP32 output, got {output_dtype}"
             )
 
-        if get_device_compute_capability() == (12, 5):
+        if on_gfx1250:
             D = _run_mxfp8_gfx1250(
                 A,
                 transa,

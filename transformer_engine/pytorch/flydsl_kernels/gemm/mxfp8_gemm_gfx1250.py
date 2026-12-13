@@ -28,6 +28,7 @@ through TDM multicast. The output is staged in LDS and written by TDM stores; M 
 zero-filled on load and clipped on store.
 """
 
+import contextlib
 import ctypes
 import functools
 import itertools
@@ -829,6 +830,7 @@ def _num_cus(device_index: int) -> int:
     return torch.cuda.get_device_properties(device_index).multi_processor_count
 
 
+@functools.lru_cache(maxsize=4096)
 def plan_gemm(m: int, n: int, k: int, num_cus: int = 256):
     """(tile rows, tile columns, K splits) with the least estimated time for D[m, n] over depth k.
 
@@ -858,20 +860,22 @@ def _cluster_shape(device_index: int, grid_m: int, grid_n: int):
     return (2 if grid_m % 2 == 0 else 1), (2 if grid_n % 2 == 0 else 1)
 
 
-def _ptr(t: torch.Tensor):
-    return flyc.from_c_void_p(fx.Int8, t.data_ptr(), assumed_align=16)
-
-
 _COMPILED = {}
 
 
-def _run(launcher, key, args):
-    """Launch the kernel compiled for key; the first call compiles it, which also launches it."""
+def _run(launcher, key, ptrs, rest):
+    """Launch the kernel compiled for key with device addresses ptrs and the other arguments rest.
+
+    The first call compiles it (flyc.compile also launches it) from FlyDSL pointer arguments; later
+    calls pass the addresses as ints, which the compiled launcher accepts without the ~0.25 us
+    per pointer argument object.
+    """
     compiled = _COMPILED.get(key)
     if compiled is None:
-        _COMPILED[key] = flyc.compile(launcher, *args)
+        args = [flyc.from_c_void_p(fx.Int8, p, assumed_align=16) for p in ptrs]
+        _COMPILED[key] = flyc.compile(launcher, *args, *rest)
     else:
-        compiled(*args)
+        compiled(*ptrs, *rest)
 
 
 def check_mxfp8_gfx1250_shape(m: int, n: int, k: int):
@@ -901,10 +905,10 @@ def mxfp8_matmul_gfx1250(
     """D[M, N] = dequant(a) @ dequant(b)^T on gfx1250.
 
     a is [M, K] (K-contiguous) or, if a_mn_major, [K, M]; likewise b with N. Both E4M3; scales are
-    the GEMM-swizzled E8M0 bytes [K/128][M or N][4]; D is a contiguous [M, N] float32, bfloat16 or
-    float16 tensor. stream is a torch.cuda.Stream (default: the current stream). tiles (rows,
-    columns) and splits (K splits: FP32 partial sums in a workspace, then reduced into D) override
-    the choice of plan_gemm().
+    contiguous uint8 tensors of any shape holding the GEMM-swizzled E8M0 bytes [K/128][M or N][4];
+    D is a contiguous [M, N] float32, bfloat16 or float16 tensor. stream is a torch.cuda.Stream
+    (default: the current stream). tiles (rows, columns) and splits (K splits: FP32 partial sums in
+    a workspace, then reduced into D) override the choice of plan_gemm().
     """
     if a.ndim != 2 or b.ndim != 2 or D.ndim != 2:
         raise ValueError(
@@ -930,14 +934,17 @@ def mxfp8_matmul_gfx1250(
             )
     if max(a.numel(), b.numel(), D.numel() * D.element_size()) >= 2**31:
         raise FlyDSLUnsupportedError("FlyDSL gfx1250 MXFP8 needs operands and output below 2 GiB")
-    if any(t.data_ptr() % 16 for t in (a, b, a_scale, b_scale, D)):
+    d_ptr, a_ptr, b_ptr, sa_ptr, sb_ptr = (t.data_ptr() for t in (D, a, b, a_scale, b_scale))
+    if (d_ptr | a_ptr | b_ptr | sa_ptr | sb_ptr) % 16:
         raise FlyDSLUnsupportedError(
             "FlyDSL gfx1250 MXFP8 needs 16-byte aligned operands, scales and output"
         )
 
     device = a.device.index if a.device.index is not None else torch.cuda.current_device()
-    if stream is None:
-        stream = torch.cuda.current_stream(a.device)
+    # The raw handle: torch.cuda.current_stream() builds a Stream object per call (~1 us).
+    raw_stream = (
+        torch._C._cuda_getCurrentRawStream(device) if stream is None else stream.cuda_stream
+    )
     plan = plan_gemm(m, n, k, _num_cus(device)) if tiles is None or splits is None else None
     tile_m, tile_n = tiles if tiles is not None else plan[:2]
     splits = splits if splits is not None else plan[2]
@@ -951,40 +958,28 @@ def mxfp8_matmul_gfx1250(
     cm, cn = _cluster_shape(device, grid_m, grid_n)
     big_grid = grid_m * grid_n * splits > STAGGER_MIN_WAVES * _num_cus(device)
     stagger = STAGGER_STEP if big_grid else 0
-    out = D
+    out_ptr, out_kind = d_ptr, OUT_KINDS[D.dtype]
     if splits > 1:
         # On the launch stream, so the caching allocator does not reuse it while the kernels run.
-        with torch.cuda.stream(stream):
-            out = torch.empty((splits, m, n), dtype=torch.float32, device=D.device)
-    args = (
-        _ptr(out),
-        _ptr(a),
-        _ptr(b),
-        _ptr(a_scale),
-        _ptr(b_scale),
-        m,
-        n,
-        k,
-        splits,
-        stagger,
-        grid_m,
-        grid_n,
-        stream,
-        bool(a_mn_major),
-        bool(b_mn_major),
-        OUT_KINDS[out.dtype],
-        cm,
-        cn,
-        tile_m,
-        tile_n,
+        with torch.cuda.stream(stream) if stream is not None else contextlib.nullcontext():
+            ws = torch.empty((splits, m, n), dtype=torch.float32, device=D.device)
+        out_ptr, out_kind = ws.data_ptr(), OUT_KINDS[torch.float32]
+    consts = (bool(a_mn_major), bool(b_mn_major), out_kind, cm, cn, tile_m, tile_n)
+    _run(
+        _launch_mxfp8_gemm,
+        (device, *consts),
+        (out_ptr, a_ptr, b_ptr, sa_ptr, sb_ptr),
+        (m, n, k, splits, stagger, grid_m, grid_n, raw_stream, *consts),
     )
-    key = (device, bool(a_mn_major), bool(b_mn_major), OUT_KINDS[out.dtype], cm, cn, tile_m, tile_n)
-    _run(_launch_mxfp8_gemm, key, args)
     if splits > 1:
         groups = m * n // REDUCE_VEC
         grid = -(-groups // REDUCE_THREADS)
-        args = (_ptr(D), _ptr(out), groups, m * n, grid, stream, splits, OUT_KINDS[D.dtype])
-        _run(_launch_splitk_reduce, ("reduce", device, splits, OUT_KINDS[D.dtype]), args)
+        _run(
+            _launch_splitk_reduce,
+            ("reduce", device, splits, OUT_KINDS[D.dtype]),
+            (d_ptr, out_ptr),
+            (groups, m * n, grid, raw_stream, splits, OUT_KINDS[D.dtype]),
+        )
     return D
 
 
