@@ -232,7 +232,7 @@ ROCm TE provides an optional FlyDSL GEMM backend for dense (non-grouped) GEMMs, 
 
 Support matrix:
 
-* **Architecture** -- gfx950 (CDNA4) for all of the above, and gfx1250 for MXFP8: TN, NN and NT GEMMs of E4M3 and/or E5M2 operands with GEMM-swizzled scales and dimensions divisible by 32, including accumulation (alpha/beta) and the forward bias and GELU epilogues, but not output quantization or the backward bias-gradient and GELU-gradient epilogues (MXFP4 GEMMs on gfx1250 always run on FlyDSL). On any other architecture the backend is not selected and TE uses its default GEMM path. gfx942 support is planned for a future release.
+* **Architecture** -- gfx950 (CDNA4) for all of the above, and gfx1250 for MXFP8: TN, NN and NT GEMMs of E4M3 and/or E5M2 operands with dimensions divisible by 32 (compact scales are swizzled for each GEMM, as in the default backend), including accumulation (alpha/beta) and the forward bias and GELU epilogues, but not output quantization or the backward bias-gradient and GELU-gradient epilogues (MXFP4 GEMMs on gfx1250 always run on FlyDSL). On any other architecture the backend is not selected and TE uses its default GEMM path. gfx942 support is planned for a future release.
 * **FlyDSL package** -- requires ``flydsl >= 0.3.0``. FlyDSL is not a declared dependency of TE (similar to flash-attention); install it yourself with ``pip install flydsl``.
 
 The backend is off by default and enabled via an environment variable:

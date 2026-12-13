@@ -807,6 +807,23 @@ _GFX1250_GELU_DTYPES = {
 }
 
 
+def _gemm_swizzled_scale(t, data, scale, columnwise):
+    """``t``'s rowwise or columnwise MXFP8 scales (``scale``, for ``data``) in the GEMM-swizzled
+    layout. Compact scales are swizzled into a new tensor for this GEMM, as TE's C++ GEMM does
+    (swizzle_scales_for_gemm); ``t`` keeps them, since a primary FP8 weight's master-weight cast
+    writes compact scales."""
+    if getattr(t, "_with_gemm_swizzled_scales", False):
+        return scale
+    from ...tensor.storage.mxfp8_tensor_storage import MXFP8TensorStorage
+
+    if columnwise:
+        one = MXFP8TensorStorage(None, None, data, scale, t._fp8_dtype, None, False)
+    else:
+        one = MXFP8TensorStorage(data, scale, None, None, t._fp8_dtype, None, False)
+    tex.swizzle_scales_for_gemm_(one)
+    return one._columnwise_scale_inv if columnwise else one._rowwise_scale_inv
+
+
 def _as_2d_uint8(t, name):
     """``t`` as a 2-D uint8 tensor (TE's MXFP8 payloads are uint8), skipping no-op views."""
     if t.ndim != 2:
@@ -833,9 +850,10 @@ def _run_mxfp8_gfx1250(
 
     Operand selection and ownership follow :func:`_run_mxfp8` (kernel a <- TE B, kernel b <- TE A).
     The kernel reads rowwise payloads as K-contiguous [MN, K] and columnwise payloads, which keep
-    the logical shape, as MN-contiguous [K, MN]; either orientation's scales must be GEMM-swizzled
-    ([K/128][MN][4]). D = gelu?(alpha * A B + beta * D + bias); like TE's C++ GEMM, GELU also
-    returns its input, in ``gelu_dtype`` (TE's bias dtype). Returns ``(D, gelu_input)``.
+    the logical shape, as MN-contiguous [K, MN]; either orientation's scales GEMM-swizzled
+    ([K/128][MN][4]), compact ones swizzled for this call. D = gelu?(alpha * A B + beta * D + bias);
+    like TE's C++ GEMM, GELU also returns its input, in ``gelu_dtype`` (TE's bias dtype). Returns
+    ``(D, gelu_input)``.
     """
     e5m2 = {}
     for name, t in (("A", A), ("B", B)):
@@ -845,10 +863,6 @@ def _run_mxfp8_gfx1250(
                 f"FlyDSL gfx1250 MXFP8 supports E4M3 and E5M2, {name} is {fp8_dtype}"
             )
         e5m2[name] = fp8_dtype == tex.DType.kFloat8E5M2
-        if not getattr(t, "_with_gemm_swizzled_scales", False):
-            raise FlyDSLUnsupportedError(
-                f"FlyDSL gfx1250 MXFP8 needs GEMM-swizzled scales, {name} has compact scales"
-            )
     if bias is not None and bias.numel() == 0:
         bias = None
     if bias is not None and bias.dtype not in _GFX1250_EPILOGUE_DTYPES:
@@ -866,6 +880,8 @@ def _run_mxfp8_gfx1250(
     B_source_colwise = bool(transb)
     A_data, A_scale = _select_mxfp8_data_and_scale(A, will_transpose=A_source_colwise, name="A")
     B_data, B_scale = _select_mxfp8_data_and_scale(B, will_transpose=B_source_colwise, name="B")
+    A_scale = _gemm_swizzled_scale(A, A_data, A_scale, A_source_colwise)
+    B_scale = _gemm_swizzled_scale(B, B_data, B_scale, B_source_colwise)
     a = _as_2d_uint8(B_data, "B MXFP8 payload")
     b = _as_2d_uint8(A_data, "A MXFP8 payload")
     m = a.shape[1] if B_source_colwise else a.shape[0]
@@ -1458,8 +1474,8 @@ def te_generic_gemm_flydsl(
 
     Supported dtypes:
       - MXFP4 E2M1 A/B (gfx1250) with FP16, BF16, or FP32 output
-      - MXFP8 E4M3/E5M2 A/B combinations with FP16, BF16, or FP32 output; on gfx1250 with
-        GEMM-swizzled scales, also accumulation (alpha/beta) and forward bias / GELU epilogues
+      - MXFP8 E4M3/E5M2 A/B combinations with FP16, BF16, or FP32 output; on gfx1250 also
+        accumulation (alpha/beta) and forward bias / GELU epilogues
       - tensor-wise E4M3/E5M2 FP8 A/B combinations with FP16, BF16, or FP32 output
       - BF16 input with FP16, BF16, or FP32 output
       - FP16 input with FP16, BF16, or FP32 output

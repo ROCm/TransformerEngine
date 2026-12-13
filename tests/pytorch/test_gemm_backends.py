@@ -1419,9 +1419,29 @@ def test_flydsl_gfx1250_vs_cpp_mxfp8_epilogue(epilogue):
 
 
 @requires_flydsl_gfx1250_mxfp8_backend
+@pytest.mark.parametrize("layout", LAYOUTS)
+def test_flydsl_gfx1250_mxfp8_compact_scales(layout):
+    """Operands with compact scales (e.g. primary FP8 weights, which are not pre-swizzled) get
+    swizzled scales for each GEMM, as in TE's C++ GEMM: results match those of GEMM-swizzled
+    operands bit for bit, and the operands keep their compact scales."""
+    torch.manual_seed(42)
+    A_f32, B_f32 = create_regular_tensors(544, 864, 800, layout, dtype=torch.float32)
+    A, B = _mxfp8(A_f32, swizzled=False), _mxfp8(B_f32, swizzled=False)
+    scales = [(t._rowwise_scale_inv.clone(), t._columnwise_scale_inv.clone()) for t in (A, B)]
+    A_swz, B_swz = _mxfp8(A_f32, swizzled=True), _mxfp8(B_f32, swizzled=True)
+    expected = flydsl_call_gemm(A_swz, B_swz, layout, out_dtype=torch.float32)
+    for operands in ((A, B_swz), (A_swz, B), (A, B)):
+        assert torch.equal(flydsl_call_gemm(*operands, layout, out_dtype=torch.float32), expected)
+    for t, (rowwise, columnwise) in zip((A, B), scales):
+        assert not t._with_gemm_swizzled_scales
+        assert torch.equal(t._rowwise_scale_inv, rowwise)
+        assert torch.equal(t._columnwise_scale_inv, columnwise)
+
+
+@requires_flydsl_gfx1250_mxfp8_backend
 @pytest.mark.parametrize(
     "config",
-    ["compact_scales", "bias_grad", "gelu_grad", "gelu_accumulate", "quantizer"],
+    ["bias_grad", "gelu_grad", "gelu_accumulate", "quantizer"],
 )
 def test_flydsl_gfx1250_mxfp8_unsupported_raises(config):
     """gfx1250 MXFP8 configs the kernel does not serve raise FlyDSLUnsupportedError (fallback)."""
@@ -1433,8 +1453,7 @@ def test_flydsl_gfx1250_mxfp8_unsupported_raises(config):
     torch.manual_seed(42)
     M, K, N = 512, 512, 512
     A_f32, B_f32 = create_regular_tensors(M, K, N, "TN", dtype=torch.float32)
-    A = _mxfp8(A_f32, swizzled=config != "compact_scales")
-    B = _mxfp8(B_f32, swizzled=config != "compact_scales")
+    A, B = _mxfp8(A_f32, swizzled=True), _mxfp8(B_f32, swizzled=True)
     D, quantizer, kwargs = None, None, {}
     if config == "bias_grad":
         kwargs = dict(bias=torch.randn(N, device="cuda", dtype=torch.bfloat16), grad=True)
@@ -1592,10 +1611,11 @@ def test_flydsl_cu_reservation_graph_capture(monkeypatch):
 @requires_mxfp8_support
 @pytest.mark.parametrize("bias", [False, True], ids=["no_bias", "bias"])
 @pytest.mark.parametrize("fuse_wgrad_accumulation", [False, True], ids=["wgrad", "main_grad"])
-def test_flydsl_gfx1250_mxfp8_linear(bias, fuse_wgrad_accumulation):
+@pytest.mark.parametrize("fp8_weights", [False, True], ids=["bf16_weights", "fp8_weights"])
+def test_flydsl_gfx1250_mxfp8_linear(bias, fuse_wgrad_accumulation, fp8_weights):
     """te.Linear forward and backward under the MXFP8 recipe on FlyDSL (TN fprop with its fused
     bias, NN dgrad, NT wgrad accumulating into main_grad, all run by FlyDSL) match the native C++
-    backend."""
+    backend, also with primary FP8 weights (quantized_model_init), whose scales are compact."""
     import transformer_engine.pytorch as te
     from transformer_engine.common.recipe import MXFP8BlockScaling
 
@@ -1606,13 +1626,14 @@ def test_flydsl_gfx1250_mxfp8_linear(bias, fuse_wgrad_accumulation):
 
     def fwd_bwd():
         torch.manual_seed(7)
-        linear = te.Linear(
-            in_features,
-            out_features,
-            bias=bias,
-            params_dtype=torch.bfloat16,
-            fuse_wgrad_accumulation=fuse_wgrad_accumulation,
-        )
+        with te.quantized_model_init(enabled=fp8_weights, recipe=MXFP8BlockScaling()):
+            linear = te.Linear(
+                in_features,
+                out_features,
+                bias=bias,
+                params_dtype=torch.bfloat16,
+                fuse_wgrad_accumulation=fuse_wgrad_accumulation,
+            )
         if bias:
             with torch.no_grad():
                 linear.bias.normal_()
