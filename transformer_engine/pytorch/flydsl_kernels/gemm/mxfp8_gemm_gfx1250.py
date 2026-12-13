@@ -11,7 +11,7 @@
 D[M, N] = gelu?(alpha * dequant(a) @ dequant(b)^T + beta * D + bias) for the kernel operands a (TE's
 B) and b (TE's A), E4M3 or E5M2, read in TE's MXFP8 storage: rowwise data is K-contiguous ([MN, K]),
 columnwise data keeps the logical shape and is MN-contiguous ([K, MN]); either orientation's scales
-are the gfx1250 GEMM-swizzled E8M0 layout [K/128][MN][4 B].
+are the gfx1250 GEMM-swizzled E8M0 layout [ceil(K/128)][MN][4 B]. M, N and K are multiples of 32.
 
 Epilogues: alpha, beta (D's current tile comes in by TDM load) and bias apply in registers before
 the TDM store. GELU stages its FP32 input in LDS, from where 8-column chunks go out as the GELU
@@ -30,7 +30,8 @@ descriptor stores in the order 0-7, 16-23, 8-15, 24-31, so eight conflict-free d
 a WMMA fragment. The WMMA is v_wmma_scale_f32_16x16x128_f8f6f4 with b as its first operand, so each
 lane holds 8 consecutive output columns. On B0, 2-wide workgroup clusters share a and b tiles
 through TDM multicast. The output is staged in LDS and written by TDM stores; M and N tails are
-zero-filled on load and clipped on store.
+zero-filled on load and clipped on store. A K tail (K % 256) is the last slot fill, loaded through
+descriptors whose K extent ends at K, so the TDM zero-fills the rest of the slot.
 """
 
 import contextlib
@@ -295,7 +296,11 @@ def _launch_mxfp8_gemm(
         bid_x, bid_y, bid_z = fx.block_idx
         # Split-K: workgroup z reduces LDS slot fills [fill0, fill0 + SUPERS) of K into partial sum
         # z of D.
-        fills = i32_k // SLOT_K
+        # K is a multiple of 32; the last fill (the partial one if K % 256) loads with descriptors
+        # whose K extent ends at K, so the TDM zero-fills the rest of the slot.
+        fills = (i32_k + SLOT_K - 1) // SLOT_K
+        k_rem = i32_k % SLOT_K
+        tail_fill = (k_rem != 0).select(fills - 1, fx.Int32(-1))
         split = fx.Int32(bid_z)
         fill0 = fx.Int32(rocdl.readfirstlane(T.i32, fills * split // i32_splits))
         SUPERS = fx.Int32(rocdl.readfirstlane(T.i32, fills * (split + 1) // i32_splits)) - fill0
@@ -354,7 +359,8 @@ def _launch_mxfp8_gemm(
 
             Dwords: dim0 = MN (OOB beyond the tensor reads zero), dim1 = 8 rows (stride 1 row), dim2
             = 2 (16 rows), dim3 = 2 (8 rows), dim4 = 32-row groups; LDS takes them in that order, 16
-            B padded after each row of tile bytes.
+            B padded after each row of tile bytes. Returns the descriptor groups plus the tail
+            fill's group 3, whose dim4 extent holds only the K rows left.
             """
             addr = fx.Int64(fx.ptrtoint(fx.add_offset(base, blk64)))
             lds = fx.Int32(fx.ptrtoint(fx.add_offset(base_ptr, lds_off)))
@@ -389,31 +395,42 @@ def _launch_mxfp8_gemm(
             g3 = Vec.from_elements(
                 [row * 32, fx.Int32(8 << 16), fx.Int32(8 << 16), fx.Int32(0)], fx.Int32
             )
-            return g0, g1, g2, g3
+            g3_tail = Vec.from_elements(
+                [row * 32, (k_rem // 32) << 16, fx.Int32(8 << 16), fx.Int32(0)], fx.Int32
+            )
+            return g0, g1, g2, g3, g3_tail
 
         a_base8, b_base8 = fx.recast_iter(fx.Int8, arg_a), fx.recast_iter(fx.Int8, arg_b)
 
+        def _kmajor_desc(base8, blk64, rows, lds_off, mask, left):
+            g = _gv(base8, blk64 * k64, (rows, SLOT_K), (SLOT_K, 1))
+            d = _desc_2d(g, lds_off, (rows, SLOT_K), i32_k, mask, LDS_PAD, outer_left=left)
+            tail = _desc_2d(
+                g, lds_off, (rows, SLOT_K), i32_k, mask, LDS_PAD, outer_left=left, inner_left=k_rem
+            )
+            return (*d, tail[1], d[3])
+
         def _wave_desc(w):
-            """Wave w's descriptor (a, b, a scales, b scales), per-slot LDS and global strides."""
+            """Wave w's descriptor groups (a, b, a scales, b scales), groups 1 and 3 for the tail
+            fill, and its per-slot LDS and global strides."""
             if const_expr(w == 0):
                 if const_expr(A_MN):
-                    d = _desc_mn(a_base8, blk_m64, m_left, i32_m, PLANAR_A_BASE, a_mask, tile_m)
-                    return (*d, fx.Int32(STAGE_A), i32_m * SLOT_K)
-                g = _gv(a_base8, blk_m64 * k64, (tile_m, SLOT_K), (SLOT_K, 1))
-                d = _desc_2d(
-                    g, PLANAR_A_BASE, (tile_m, SLOT_K), i32_k, a_mask, LDS_PAD, outer_left=m_left
-                )
+                    g0, g1, g2, g3, g3_tail = _desc_mn(
+                        a_base8, blk_m64, m_left, i32_m, PLANAR_A_BASE, a_mask, tile_m
+                    )
+                    return (g0, g1, g2, g3, g1, g3_tail, fx.Int32(STAGE_A), i32_m * SLOT_K)
+                d = _kmajor_desc(a_base8, blk_m64, tile_m, PLANAR_A_BASE, a_mask, m_left)
                 return (*d, fx.Int32(STAGE_A), fx.Int32(SLOT_K))
             if const_expr(w == 1):
                 if const_expr(B_MN):
-                    d = _desc_mn(b_base8, blk_n64, n_left, i32_n, PLANAR_B_BASE, b_mask, tile_n)
-                    return (*d, fx.Int32(STAGE_B), i32_n * SLOT_K)
-                g = _gv(b_base8, blk_n64 * k64, (tile_n, SLOT_K), (SLOT_K, 1))
-                d = _desc_2d(
-                    g, PLANAR_B_BASE, (tile_n, SLOT_K), i32_k, b_mask, LDS_PAD, outer_left=n_left
-                )
+                    g0, g1, g2, g3, g3_tail = _desc_mn(
+                        b_base8, blk_n64, n_left, i32_n, PLANAR_B_BASE, b_mask, tile_n
+                    )
+                    return (g0, g1, g2, g3, g1, g3_tail, fx.Int32(STAGE_B), i32_n * SLOT_K)
+                d = _kmajor_desc(b_base8, blk_n64, tile_n, PLANAR_B_BASE, b_mask, n_left)
                 return (*d, fx.Int32(STAGE_B), fx.Int32(SLOT_K))
-            # Scales: kpair rows of [rows][4 B] each, MN * 4 bytes apart in TE's layout.
+            # Scales: kpair rows of [rows][4 B] each, MN * 4 bytes apart in TE's layout; the tail
+            # fill has one row per 128 K left.
             blk64, sc, base, rows_total, left, mask, tile, stage = (
                 (blk_m64, arg_sa, PLANAR_SA_BASE, i32_m, m_left, a_mask, tile_m, STAGE_SA)
                 if w == 2
@@ -422,36 +439,49 @@ def _launch_mxfp8_gemm(
             shape = (kpair, tile * 4)
             g = _gv(sc, blk64 * 4, shape, (shape[1], 1))
             d = _desc_2d(g, base, shape, rows_total * 4, mask, 0, inner_left=left * 4)
-            return (*d, fx.Int32(stage), rows_total * (4 * kpair))
+            tail = _desc_2d(
+                g,
+                base,
+                shape,
+                rows_total * 4,
+                mask,
+                0,
+                outer_left=(k_rem + 127) // 128,
+                inner_left=left * 4,
+            )
+            return (*d, tail[1], d[3], fx.Int32(stage), rows_total * (4 * kpair))
 
-        d0, d1, d2, d3, d_lds, d_step = zero4, zero8, zero4, zero4, fx.Int32(0), fx.Int32(0)
+        d0, d1, d2, d3, d1_tail, d3_tail = zero4, zero8, zero4, zero4, zero8, zero4
+        d_lds, d_step = fx.Int32(0), fx.Int32(0)
         if wave == 0:
-            d0, d1, d2, d3, d_lds, d_step = _wave_desc(0)
+            d0, d1, d2, d3, d1_tail, d3_tail, d_lds, d_step = _wave_desc(0)
         elif wave == 1:
-            d0, d1, d2, d3, d_lds, d_step = _wave_desc(1)
+            d0, d1, d2, d3, d1_tail, d3_tail, d_lds, d_step = _wave_desc(1)
         elif wave == 2:
-            d0, d1, d2, d3, d_lds, d_step = _wave_desc(2)
+            d0, d1, d2, d3, d1_tail, d3_tail, d_lds, d_step = _wave_desc(2)
         else:
-            d0, d1, d2, d3, d_lds, d_step = _wave_desc(3)
-        tdm_desc = tdm_ops.TDMDescriptor2D(as_ir_value(d0), as_ir_value(d1))
+            d0, d1, d2, d3, d1_tail, d3_tail, d_lds, d_step = _wave_desc(3)
         tdm_base_lds, tdm_base_lo, tdm_base_hi = d0[1], d0[2], d0[3]
 
         def _prepare_tdm(slot, j):
-            """This wave's descriptor for LDS slot `slot` and slot fill `j` (K offset j * 256)."""
-            desc = tdm_ops.update_tensor_descriptor_2d_lds_addr(
-                tdm_desc, tdm_base_lds + d_lds * slot
-            )
-            return tdm_ops.update_tensor_descriptor_2d_addr64(
+            """This wave's descriptor and group 3 for LDS slot `slot` and slot fill `j` (K offset
+            j * 256), with the tail fill's K extents if j is the partial last fill."""
+            tail = j == tail_fill
+            desc = tdm_ops.TDMDescriptor2D(as_ir_value(d0), as_ir_value(tail.select(d1_tail, d1)))
+            desc = tdm_ops.update_tensor_descriptor_2d_lds_addr(desc, tdm_base_lds + d_lds * slot)
+            desc = tdm_ops.update_tensor_descriptor_2d_addr64(
                 desc, tdm_base_lo, tdm_base_hi, j * d_step
             )
+            return desc, tail.select(d3_tail, d3)
 
-        def _issue(desc):
+        def _issue(prepared):
+            desc, g3 = prepared
             _lds_flush()
             rocdl.tensor_load_to_lds(
                 as_ir_value(desc.dgroup0),
                 as_ir_value(desc.dgroup1),
                 as_ir_value(d2),
-                as_ir_value(d3),
+                as_ir_value(g3),
                 as_ir_value(zero8),
             )
 
@@ -967,7 +997,7 @@ def plan_gemm(m: int, n: int, k: int, num_cus: int = 256, max_splits: int = SPLI
     and fixed, by tile shape), plus the split-K reduction. Smaller tiles reuse operands less but
     fill more CUs; split-K fills CUs on small outputs with long K. At most max_splits K splits.
     """
-    fills = k // SLOT_K
+    fills = -(-k // SLOT_K)
     best = None
     for (tile_m, tile_n), (per_fill, fixed) in _TILE_COST.items():
         tiles = -(-m // tile_m) * -(-n // tile_n)
@@ -1009,9 +1039,9 @@ def _run(launcher, key, ptrs, rest):
 
 def check_mxfp8_gfx1250_shape(m: int, n: int, k: int):
     """Raise FlyDSLUnsupportedError unless the kernel supports D[m, n] with reduction depth k."""
-    if k % SLOT_K or k == 0:
+    if k % 32 or k == 0:
         raise FlyDSLUnsupportedError(
-            f"FlyDSL gfx1250 MXFP8 needs K a positive multiple of {SLOT_K}, got K={k}"
+            f"FlyDSL gfx1250 MXFP8 needs K a positive multiple of 32, got K={k}"
         )
     if m % 32 or n % 32 or m == 0 or n == 0:
         raise FlyDSLUnsupportedError(
@@ -1068,9 +1098,9 @@ def mxfp8_matmul_gfx1250(
         raise FlyDSLUnsupportedError("FlyDSL gfx1250 MXFP8 requires contiguous a, b and D")
     check_mxfp8_gfx1250_shape(m, n, k)
     for name, s, rows in (("a", a_scale, m), ("b", b_scale, n)):
-        if s.dtype != torch.uint8 or s.numel() < (k // 128) * rows * 4 or not s.is_contiguous():
+        if s.dtype != torch.uint8 or s.numel() < -(-k // 128) * rows * 4 or not s.is_contiguous():
             raise FlyDSLUnsupportedError(
-                f"FlyDSL gfx1250 MXFP8 {name} scales do not cover [K/128][{rows}][4]"
+                f"FlyDSL gfx1250 MXFP8 {name} scales do not cover [ceil(K/128)][{rows}][4]"
             )
     alpha, beta = float(alpha), float(beta)
     gelu = gelu_input is not None
@@ -1114,9 +1144,10 @@ def mxfp8_matmul_gfx1250(
     splits = splits if splits is not None else plan[2]
     if tile_m not in TILES or tile_n not in TILES:
         raise ValueError(f"FlyDSL gfx1250 MXFP8 tiles must be 128 or 256, got {tile_m}x{tile_n}")
-    if not 1 <= splits <= k // SLOT_K or (splits > 1 and splits * m * n * 4 >= 2**31):
+    if not 1 <= splits <= -(-k // SLOT_K) or (splits > 1 and splits * m * n * 4 >= 2**31):
         raise ValueError(
-            f"FlyDSL gfx1250 MXFP8 splits must be in [1, K / {SLOT_K}] with a workspace below 2 GiB"
+            f"FlyDSL gfx1250 MXFP8 splits must be in [1, ceil(K / {SLOT_K})] with a workspace below"
+            " 2 GiB"
         )
     if splits > 1 and (bias is not None or gelu):
         raise ValueError("FlyDSL gfx1250 MXFP8 bias and GELU run without split-K")

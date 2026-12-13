@@ -199,12 +199,15 @@ FLYDSL_MXFP4_SHAPES = [
     (512, 3200, 512),  # streamed scales with a partial last scale group
 ]
 
-# The gfx1250 MXFP8 kernel handles M / N edges; the contraction dim must be divisible by 256.
+# The gfx1250 MXFP8 kernel handles M / N edges and K tails (all multiples of 32).
 FLYDSL_GFX1250_MXFP8_SHAPES = [
     (512, 512, 512),
     (768, 1024, 1280),  # 3 x 5 output tiles
     (7392, 512, 1024),  # output columns end mid-tile
     (544, 768, 800),  # both output dims end mid-tile
+    (512, 1248, 768),  # K ends 224 into its last 256-K slice
+    (544, 864, 800),  # K tail of 96 (one partial scale row), mid-tile M and N
+    (256, 160, 512),  # K below one 256-K slice
 ]
 
 LAYOUTS = ["TN", "NN", "NT"]
@@ -1288,8 +1291,8 @@ def test_flydsl_gfx1250_vs_cpp_mxfp8(M, K, N, layout):
 @pytest.mark.parametrize("layout", LAYOUTS)
 def test_flydsl_gfx1250_mxfp8_tiles_splits(tiles, splits, out_dtype, layout, monkeypatch):
     """Each output tile shape and split-K (uneven K splits, reduced into each output dtype)
-    matches the FP32 reference, with both output dims ending mid-tile and the K stagger of large
-    grids forced on."""
+    matches the FP32 reference, with both output dims ending mid-tile, a K tail (1184 = 4 * 256 +
+    160) and the K stagger of large grids forced on."""
     from transformer_engine.pytorch.flydsl_kernels.gemm import mxfp8_gemm_gfx1250
 
     monkeypatch.setattr(
@@ -1297,7 +1300,7 @@ def test_flydsl_gfx1250_mxfp8_tiles_splits(tiles, splits, out_dtype, layout, mon
     )
     monkeypatch.setattr(mxfp8_gemm_gfx1250, "STAGGER_MIN_WAVES", 0)
     torch.manual_seed(42)
-    A, B, A_ref, B_ref = create_gfx1250_mxfp8_tensors(544, 1280, 800, layout)
+    A, B, A_ref, B_ref = create_gfx1250_mxfp8_tensors(544, 1184, 800, layout)
     output = flydsl_call_gemm(A, B, layout, out_dtype=out_dtype, use_flydsl=True)
     expected = compute_pytorch_reference(A_ref, B_ref, layout)
     assert_gemm_close(output, expected, atol=5e-3, rtol=1e-2)
@@ -1418,7 +1421,7 @@ def test_flydsl_gfx1250_vs_cpp_mxfp8_epilogue(epilogue):
 @requires_flydsl_gfx1250_mxfp8_backend
 @pytest.mark.parametrize(
     "config",
-    ["compact_scales", "k_not_256", "bias_grad", "gelu_grad", "gelu_accumulate", "quantizer"],
+    ["compact_scales", "bias_grad", "gelu_grad", "gelu_accumulate", "quantizer"],
 )
 def test_flydsl_gfx1250_mxfp8_unsupported_raises(config):
     """gfx1250 MXFP8 configs the kernel does not serve raise FlyDSLUnsupportedError (fallback)."""
@@ -1428,7 +1431,7 @@ def test_flydsl_gfx1250_mxfp8_unsupported_raises(config):
     )
 
     torch.manual_seed(42)
-    M, K, N = (512, 384, 512) if config == "k_not_256" else (512, 512, 512)
+    M, K, N = 512, 512, 512
     A_f32, B_f32 = create_regular_tensors(M, K, N, "TN", dtype=torch.float32)
     A = _mxfp8(A_f32, swizzled=config != "compact_scales")
     B = _mxfp8(B_f32, swizzled=config != "compact_scales")
