@@ -799,6 +799,14 @@ def _flatten_mxfp8_scale(
     return t
 
 
+_GFX1250_EPILOGUE_DTYPES = (torch.float32, torch.bfloat16, torch.float16)
+_GFX1250_GELU_DTYPES = {
+    tex.DType.kFloat32: torch.float32,
+    tex.DType.kBFloat16: torch.bfloat16,
+    tex.DType.kFloat16: torch.float16,
+}
+
+
 def _as_2d_uint8(t, name):
     """``t`` as a 2-D uint8 tensor (TE's MXFP8 payloads are uint8), skipping no-op views."""
     if t.ndim != 2:
@@ -816,28 +824,43 @@ def _run_mxfp8_gfx1250(
     output_dtype: torch.dtype,
     bias=None,
     gelu=False,
+    gelu_dtype=None,
+    alpha=1.0,
+    beta=0.0,
+    workspace=None,
 ):
     """Dispatch gfx1250 MXFP8 TN/NN/NT to the TDM/WMMA kernel on TE's storage as is.
 
     Operand selection and ownership follow :func:`_run_mxfp8` (kernel a <- TE B, kernel b <- TE A).
     The kernel reads rowwise payloads as K-contiguous [MN, K] and columnwise payloads, which keep
     the logical shape, as MN-contiguous [K, MN]; either orientation's scales must be GEMM-swizzled
-    ([K/128][MN][4]).
+    ([K/128][MN][4]). D = gelu?(alpha * A B + beta * D + bias); like TE's C++ GEMM, GELU also
+    returns its input, in ``gelu_dtype`` (TE's bias dtype). Returns ``(D, gelu_input)``.
     """
-    if gelu:
-        raise FlyDSLUnsupportedError("FlyDSL gfx1250 MXFP8 GEMM fused GELU is not implemented")
-    if bias is not None and bias.numel() != 0:
-        raise FlyDSLUnsupportedError("FlyDSL gfx1250 MXFP8 GEMM fused bias is not implemented")
+    e5m2 = {}
     for name, t in (("A", A), ("B", B)):
         fp8_dtype = getattr(t, "_fp8_dtype", None)
-        if fp8_dtype != tex.DType.kFloat8E4M3:
+        if fp8_dtype not in (tex.DType.kFloat8E4M3, tex.DType.kFloat8E5M2):
             raise FlyDSLUnsupportedError(
-                f"FlyDSL gfx1250 MXFP8 supports E4M3 only, {name} is {fp8_dtype}"
+                f"FlyDSL gfx1250 MXFP8 supports E4M3 and E5M2, {name} is {fp8_dtype}"
             )
+        e5m2[name] = fp8_dtype == tex.DType.kFloat8E5M2
         if not getattr(t, "_with_gemm_swizzled_scales", False):
             raise FlyDSLUnsupportedError(
                 f"FlyDSL gfx1250 MXFP8 needs GEMM-swizzled scales, {name} has compact scales"
             )
+    if bias is not None and bias.numel() == 0:
+        bias = None
+    if bias is not None and bias.dtype not in _GFX1250_EPILOGUE_DTYPES:
+        raise FlyDSLUnsupportedError(
+            f"FlyDSL gfx1250 MXFP8 bias must be FP32/BF16/FP16, got {bias.dtype}"
+        )
+    if gelu and gelu_dtype not in _GFX1250_GELU_DTYPES:
+        raise FlyDSLUnsupportedError(
+            f"FlyDSL gfx1250 MXFP8 GELU input must be FP32/BF16/FP16, got {gelu_dtype}"
+        )
+    if beta != 0.0 and D is None:
+        raise FlyDSLUnsupportedError("FlyDSL gfx1250 MXFP8 accumulation needs an output tensor")
 
     A_source_colwise = not bool(transa)
     B_source_colwise = bool(transb)
@@ -862,6 +885,11 @@ def _run_mxfp8_gfx1250(
     D = _validate_or_allocate_output(
         D, shape=output_shape, dtype=output_dtype, device=a.device, backend_name="gfx1250 MXFP8"
     )
+    gelu_input = None
+    if gelu:
+        gelu_input = torch.empty(
+            output_shape, dtype=_GFX1250_GELU_DTYPES[gelu_dtype], device=a.device
+        )
     mxfp8_matmul_gfx1250(
         a,
         B_scale,
@@ -870,8 +898,15 @@ def _run_mxfp8_gfx1250(
         A_scale,
         A_source_colwise,
         D if D.ndim == 2 else D.view(m, n),
+        a_e5m2=e5m2["B"],
+        b_e5m2=e5m2["A"],
+        alpha=alpha,
+        beta=beta,
+        bias=bias.contiguous() if bias is not None else None,
+        gelu_input=gelu_input.view(m, n) if gelu else None,
+        workspace=workspace,
     )
-    return D
+    return D, gelu_input
 
 
 def _run_mxfp8(
@@ -1423,19 +1458,17 @@ def te_generic_gemm_flydsl(
 
     Supported dtypes:
       - MXFP4 E2M1 A/B (gfx1250) with FP16, BF16, or FP32 output
-      - MXFP8 E4M3/E5M2 A/B combinations (gfx950) or E4M3 A/B with GEMM-swizzled scales (gfx1250)
-        with FP16, BF16, or FP32 output
+      - MXFP8 E4M3/E5M2 A/B combinations with FP16, BF16, or FP32 output; on gfx1250 with
+        GEMM-swizzled scales, also accumulation (alpha/beta) and forward bias / GELU epilogues
       - tensor-wise E4M3/E5M2 FP8 A/B combinations with FP16, BF16, or FP32 output
       - BF16 input with FP16, BF16, or FP32 output
       - FP16 input with FP16, BF16, or FP32 output
       - FP32 input with FP32 output
     """
-    # These are hints or unused given the epilogue/dtype guards below: bias_type
-    # is inferred, gelu_in is only for DGELU (rejected), and FlyDSL has no
-    # separate workspace or split-accumulator path.
-    del bias_type
+    # These are hints or unused given the epilogue/dtype guards below: gelu_in is only for
+    # DGELU (rejected), FlyDSL has no split-accumulator path, and only gfx1250 MXFP8 uses
+    # bias_type (GELU input dtype) and the workspace (split-K partial sums).
     del gelu_in
-    del workspace
     del workspaceSize
     del use_split_accumulator
 
@@ -1457,6 +1490,46 @@ def te_generic_gemm_flydsl(
 
     if transa and transb:
         raise FlyDSLUnsupportedError("FlyDSL GEMM does not support transa=True, transb=True (TT)")
+
+    on_gfx1250 = get_device_compute_capability() == (12, 5)
+    if on_gfx1250 and (a_kind == "mxfp8" or b_kind == "mxfp8"):
+        if a_kind != b_kind:
+            raise ValueError("Mixed MXFP8 and non-MXFP8 FlyDSL GEMM inputs are not supported")
+        if quantizer is not None:
+            raise FlyDSLUnsupportedError("FlyDSL GEMM output quantization is not implemented")
+        if grad and bias is not None and bias.numel() != 0:
+            raise FlyDSLUnsupportedError(
+                "FlyDSL GEMM fused bias gradient (BGRADB) is not implemented"
+            )
+        if gelu and grad:
+            raise FlyDSLUnsupportedError(
+                "FlyDSL GEMM fused GELU gradient (DGELU) is not implemented"
+            )
+        output_dtypes = {
+            None: torch.float16,
+            tex.DType.kFloat16: torch.float16,
+            tex.DType.kBFloat16: torch.bfloat16,
+            tex.DType.kFloat32: torch.float32,
+        }
+        if output_dtype not in output_dtypes:
+            raise FlyDSLUnsupportedError(
+                f"FlyDSL MXFP8 supports FP16, BF16, or FP32 output, got {output_dtype}"
+            )
+        D, gelu_input = _run_mxfp8_gfx1250(
+            A,
+            transa,
+            B,
+            transb,
+            D,
+            output_dtype=output_dtypes[output_dtype],
+            bias=bias,
+            gelu=gelu,
+            gelu_dtype=bias_type,
+            alpha=alpha,
+            beta=beta if beta is not None else (1.0 if accumulate else 0.0),
+            workspace=workspace,
+        )
+        return D, None, gelu_input, None
 
     _validate_common_epilogue(
         quantizer=quantizer,
@@ -1497,8 +1570,7 @@ def te_generic_gemm_flydsl(
         )
         return D, None, None, None
 
-    on_gfx1250 = get_device_compute_capability() == (12, 5)
-    if on_gfx1250 and a_kind != "mxfp8" and b_kind != "mxfp8":
+    if on_gfx1250:
         raise FlyDSLUnsupportedError(
             f"FlyDSL GEMM on gfx1250 supports MXFP4 and MXFP8 only, got {a_kind} and"
             f" {b_kind} operands"
@@ -1531,19 +1603,6 @@ def te_generic_gemm_flydsl(
             raise FlyDSLUnsupportedError(
                 f"FlyDSL MXFP8 supports FP16, BF16, or FP32 output, got {output_dtype}"
             )
-
-        if on_gfx1250:
-            D = _run_mxfp8_gfx1250(
-                A,
-                transa,
-                B,
-                transb,
-                D,
-                output_dtype=mxfp8_output_dtypes[output_dtype],
-                bias=bias,
-                gelu=gelu,
-            )
-            return D, None, None, None
 
         D, gelu_input = _run_mxfp8(
             A,

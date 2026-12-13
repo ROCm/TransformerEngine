@@ -1216,23 +1216,26 @@ def test_flydsl_mxfp4_unsupported_shape_raises():
 # the GEMM reads: columnwise for A when transa is False and for B when transb is True.
 
 
-def _mxfp8_e4m3(t, *, swizzled, rowwise=True, columnwise=True):
-    quantizer = MXFP8Quantizer(
-        fp8_dtype=tex.DType.kFloat8E4M3, rowwise=rowwise, columnwise=columnwise
-    )
+E4M3, E5M2 = tex.DType.kFloat8E4M3, tex.DType.kFloat8E5M2
+
+
+def _mxfp8(t, *, swizzled, fp8_dtype=E4M3, rowwise=True, columnwise=True):
+    quantizer = MXFP8Quantizer(fp8_dtype=fp8_dtype, rowwise=rowwise, columnwise=columnwise)
     quantizer.optimize_for_gemm = swizzled
     return quantizer(t)
 
 
-def create_gfx1250_mxfp8_tensors(M, K, N, layout):
-    """GEMM-swizzled E4M3 MXFP8 inputs plus FP32 references of the operand orientations used."""
+def create_gfx1250_mxfp8_tensors(M, K, N, layout, fp8_dtypes=(E4M3, E4M3)):
+    """GEMM-swizzled MXFP8 inputs (A and B in fp8_dtypes) plus FP32 references of the operand
+    orientations used."""
     A_f32, B_f32 = create_regular_tensors(M, K, N, layout, dtype=torch.float32)
     A_col, B_col = layout[0] == "N", layout[1] == "T"
-    A_ref = _mxfp8_e4m3(A_f32, swizzled=False, rowwise=not A_col, columnwise=A_col)
-    B_ref = _mxfp8_e4m3(B_f32, swizzled=False, rowwise=not B_col, columnwise=B_col)
+    a_fmt, b_fmt = fp8_dtypes
+    A_ref = _mxfp8(A_f32, swizzled=False, fp8_dtype=a_fmt, rowwise=not A_col, columnwise=A_col)
+    B_ref = _mxfp8(B_f32, swizzled=False, fp8_dtype=b_fmt, rowwise=not B_col, columnwise=B_col)
     return (
-        _mxfp8_e4m3(A_f32, swizzled=True),
-        _mxfp8_e4m3(B_f32, swizzled=True),
+        _mxfp8(A_f32, swizzled=True, fp8_dtype=a_fmt),
+        _mxfp8(B_f32, swizzled=True, fp8_dtype=b_fmt),
         A_ref.dequantize(dtype=torch.float32),
         B_ref.dequantize(dtype=torch.float32),
     )
@@ -1289,7 +1292,9 @@ def test_flydsl_gfx1250_mxfp8_tiles_splits(tiles, splits, out_dtype, layout, mon
     grids forced on."""
     from transformer_engine.pytorch.flydsl_kernels.gemm import mxfp8_gemm_gfx1250
 
-    monkeypatch.setattr(mxfp8_gemm_gfx1250, "plan_gemm", lambda m, n, k, num_cus: (*tiles, splits))
+    monkeypatch.setattr(
+        mxfp8_gemm_gfx1250, "plan_gemm", lambda m, n, k, num_cus, max_splits: (*tiles, splits)
+    )
     monkeypatch.setattr(mxfp8_gemm_gfx1250, "STAGGER_MIN_WAVES", 0)
     torch.manual_seed(42)
     A, B, A_ref, B_ref = create_gfx1250_mxfp8_tensors(544, 1280, 800, layout)
@@ -1299,7 +1304,122 @@ def test_flydsl_gfx1250_mxfp8_tiles_splits(tiles, splits, out_dtype, layout, mon
 
 
 @requires_flydsl_gfx1250_mxfp8_backend
-@pytest.mark.parametrize("config", ["compact_scales", "k_not_256", "bias", "e5m2"])
+@pytest.mark.parametrize("fp8_dtypes", [(E4M3, E5M2), (E5M2, E4M3), (E5M2, E5M2)])
+@pytest.mark.parametrize("layout", LAYOUTS)
+def test_flydsl_gfx1250_mxfp8_formats(fp8_dtypes, layout):
+    """E5M2 operands, alone or with E4M3, against the FP32 reference and native C++ (HipKittens)."""
+    torch.manual_seed(42)
+    A, B, A_ref, B_ref = create_gfx1250_mxfp8_tensors(544, 1280, 800, layout, fp8_dtypes)
+    output = flydsl_call_gemm(A, B, layout, out_dtype=torch.float32, use_flydsl=True)
+    expected = compute_pytorch_reference(A_ref, B_ref, layout)
+    assert_gemm_close(output, expected, atol=5e-3, rtol=1e-2)
+    cpp_out = flydsl_call_gemm(A, B, layout, out_dtype=torch.float32, use_flydsl=False)
+    assert_gemm_close(output, cpp_out, atol=1e-3, rtol=1e-4)
+
+
+# Epilogues: (alpha, beta, bias dtype, GELU); beta != 0 accumulates into the given output.
+GFX1250_EPILOGUES = {
+    "accumulate": (1.0, 1.0, None, False),
+    "alpha_beta": (0.5, -0.25, None, False),
+    "bias_bf16": (1.0, 0.0, torch.bfloat16, False),
+    "bias_fp32_accumulate": (1.0, 1.0, torch.float32, False),
+    "gelu": (1.0, 0.0, None, True),
+    "gelu_bias_alpha": (0.5, 0.0, torch.bfloat16, True),
+}
+
+
+def _gfx1250_epilogue_gemm(A, B, layout, out_dtype, epilogue, d_init, bias, use_flydsl):
+    """general_gemm with one of GFX1250_EPILOGUES; returns (output, gelu_input)."""
+    alpha, beta, _, gelu = GFX1250_EPILOGUES[epilogue]
+    _set_backend(use_flydsl, "FLYDSL")
+    (output, bias_grad, gelu_input, _), fell_back = _run_capturing_fallback(
+        lambda: general_gemm(
+            A=A,
+            B=B,
+            out_dtype=out_dtype,
+            layout=layout,
+            out=d_init.clone() if beta else None,
+            alpha=alpha,
+            beta=beta if beta else None,
+            accumulate=beta != 0,
+            bias=bias,
+            gelu=gelu,
+        )
+    )
+    _assert_flydsl_ran(use_flydsl, fell_back)
+    assert bias_grad is None
+    assert (gelu_input is not None) == gelu
+    return output, gelu_input
+
+
+@requires_flydsl_gfx1250_mxfp8_backend
+@pytest.mark.parametrize("epilogue", list(GFX1250_EPILOGUES))
+@pytest.mark.parametrize("splits", [None, 3], ids=["auto", "split3"])
+@pytest.mark.parametrize("out_dtype", [torch.float32, torch.bfloat16], ids=["fp32", "bf16"])
+@pytest.mark.parametrize("layout", LAYOUTS)
+def test_flydsl_gfx1250_mxfp8_epilogue(epilogue, splits, out_dtype, layout, monkeypatch):
+    """D = gelu?(alpha * A B + beta * D + bias) against the FP32 reference: accumulation, also
+    through the split-K reduction, alpha, BF16 and FP32 bias, and GELU with its saved input."""
+    from transformer_engine.pytorch.flydsl_kernels.gemm import mxfp8_gemm_gfx1250
+
+    alpha, beta, bias_dtype, gelu = GFX1250_EPILOGUES[epilogue]
+    if splits is not None:
+        if bias_dtype is not None or gelu:
+            pytest.skip("bias and GELU run without split-K")
+        monkeypatch.setattr(
+            mxfp8_gemm_gfx1250, "plan_gemm", lambda m, n, k, num_cus, max_splits: (128, 128, splits)
+        )
+    torch.manual_seed(42)
+    A, B, A_ref, B_ref = create_gfx1250_mxfp8_tensors(544, 1280, 800, layout)
+    expected = alpha * compute_pytorch_reference(A_ref, B_ref, layout)
+    d_init = torch.randn(expected.shape, dtype=out_dtype, device="cuda")
+    bias = None
+    if bias_dtype is not None:
+        bias = torch.randn(expected.shape[-1], dtype=bias_dtype, device="cuda")
+        expected = expected + bias.float()
+    if beta:
+        expected = expected + beta * d_init.float()
+    output, gelu_input = _gfx1250_epilogue_gemm(
+        A, B, layout, out_dtype, epilogue, d_init, bias, use_flydsl=True
+    )
+    assert output.dtype == out_dtype
+    if gelu:
+        # Like TE's C++ GEMM, the GELU input comes in the bias dtype (BF16 without bias).
+        assert gelu_input.dtype == (bias_dtype or torch.bfloat16)
+        assert_gemm_close(gelu_input, expected, atol=5e-3, rtol=1e-2)
+        expected = gelu_tanh_ref(expected)
+    assert_gemm_close(output, expected, atol=5e-3, rtol=1e-2)
+
+
+@requires_flydsl_gfx1250_mxfp8_backend
+@pytest.mark.parametrize("epilogue", list(GFX1250_EPILOGUES))
+def test_flydsl_gfx1250_vs_cpp_mxfp8_epilogue(epilogue):
+    """TN epilogues (the layout HipKittens' GELU epilogues take) match native C++."""
+    torch.manual_seed(42)
+    _, _, bias_dtype, gelu = GFX1250_EPILOGUES[epilogue]
+    # HipKittens' bias epilogue takes the output dtype (or BF16 with FP32 output).
+    out_dtype = torch.float32 if bias_dtype == torch.float32 else torch.bfloat16
+    A, B, A_ref, B_ref = create_gfx1250_mxfp8_tensors(544, 1280, 800, "TN")
+    shape = compute_pytorch_reference(A_ref, B_ref, "TN").shape
+    d_init = torch.randn(shape, dtype=out_dtype, device="cuda")
+    bias = None
+    if bias_dtype is not None:
+        bias = torch.randn(shape[-1], dtype=bias_dtype, device="cuda")
+    results = [
+        _gfx1250_epilogue_gemm(A, B, "TN", out_dtype, epilogue, d_init, bias, use_flydsl)
+        for use_flydsl in (True, False)
+    ]
+    assert_gemm_close(results[0][0], results[1][0], atol=5e-3, rtol=1e-2)
+    if gelu:
+        assert results[0][1].dtype == results[1][1].dtype
+        assert_gemm_close(results[0][1], results[1][1], atol=5e-3, rtol=1e-2)
+
+
+@requires_flydsl_gfx1250_mxfp8_backend
+@pytest.mark.parametrize(
+    "config",
+    ["compact_scales", "k_not_256", "bias_grad", "gelu_grad", "gelu_accumulate", "quantizer"],
+)
 def test_flydsl_gfx1250_mxfp8_unsupported_raises(config):
     """gfx1250 MXFP8 configs the kernel does not serve raise FlyDSLUnsupportedError (fallback)."""
     from transformer_engine.pytorch.flydsl_kernels.gemm import (
@@ -1310,22 +1430,30 @@ def test_flydsl_gfx1250_mxfp8_unsupported_raises(config):
     torch.manual_seed(42)
     M, K, N = (512, 384, 512) if config == "k_not_256" else (512, 512, 512)
     A_f32, B_f32 = create_regular_tensors(M, K, N, "TN", dtype=torch.float32)
-    A = _mxfp8_e4m3(A_f32, swizzled=config != "compact_scales")
-    B = _mxfp8_e4m3(B_f32, swizzled=config != "compact_scales")
-    if config == "e5m2":
-        quantizer = MXFP8Quantizer(fp8_dtype=tex.DType.kFloat8E5M2, rowwise=True, columnwise=True)
-        quantizer.optimize_for_gemm = True
-        B = quantizer(B_f32)
-    bias = torch.randn(M, device="cuda", dtype=torch.bfloat16) if config == "bias" else None
+    A = _mxfp8(A_f32, swizzled=config != "compact_scales")
+    B = _mxfp8(B_f32, swizzled=config != "compact_scales")
+    D, quantizer, kwargs = None, None, {}
+    if config == "bias_grad":
+        kwargs = dict(bias=torch.randn(N, device="cuda", dtype=torch.bfloat16), grad=True)
+    elif config == "gelu_grad":
+        kwargs = dict(gelu=True, grad=True)
+    elif config == "gelu_accumulate":
+        D = torch.zeros(M, N, device="cuda", dtype=torch.bfloat16)
+        kwargs = dict(gelu=True, accumulate=True, beta=1.0, bias_type=tex.DType.kBFloat16)
+    elif config == "quantizer":
+        quantizer = MXFP8Quantizer(fp8_dtype=E4M3, rowwise=True, columnwise=True)
     with pytest.raises(FlyDSLUnsupportedError):
-        te_generic_gemm_flydsl(A, True, B, False, None, None, tex.DType.kBFloat16, bias=bias)
+        te_generic_gemm_flydsl(A, True, B, False, D, quantizer, tex.DType.kBFloat16, **kwargs)
 
 
 @requires_flydsl_gfx1250_mxfp8_backend
 @requires_mxfp8_support
-def test_flydsl_gfx1250_mxfp8_linear():
-    """te.Linear forward and backward under the MXFP8 recipe on FlyDSL (TN fprop, NN dgrad,
-    NT wgrad, all run by FlyDSL) match the native C++ backend."""
+@pytest.mark.parametrize("bias", [False, True], ids=["no_bias", "bias"])
+@pytest.mark.parametrize("fuse_wgrad_accumulation", [False, True], ids=["wgrad", "main_grad"])
+def test_flydsl_gfx1250_mxfp8_linear(bias, fuse_wgrad_accumulation):
+    """te.Linear forward and backward under the MXFP8 recipe on FlyDSL (TN fprop with its fused
+    bias, NN dgrad, NT wgrad accumulating into main_grad, all run by FlyDSL) match the native C++
+    backend."""
     import transformer_engine.pytorch as te
     from transformer_engine.common.recipe import MXFP8BlockScaling
 
@@ -1336,12 +1464,26 @@ def test_flydsl_gfx1250_mxfp8_linear():
 
     def fwd_bwd():
         torch.manual_seed(7)
-        linear = te.Linear(in_features, out_features, bias=False, params_dtype=torch.bfloat16)
+        linear = te.Linear(
+            in_features,
+            out_features,
+            bias=bias,
+            params_dtype=torch.bfloat16,
+            fuse_wgrad_accumulation=fuse_wgrad_accumulation,
+        )
+        if bias:
+            with torch.no_grad():
+                linear.bias.normal_()
+        if fuse_wgrad_accumulation:
+            linear.weight.main_grad = torch.full(
+                linear.weight.shape, 0.5, device="cuda", dtype=torch.float32
+            )
         x = x0.clone().requires_grad_(True)
         with te.autocast(enabled=True, recipe=MXFP8BlockScaling()):
             y = linear(x)
         y.backward(dy)
-        return y.detach(), x.grad, linear.weight.grad
+        wgrad = linear.weight.main_grad if fuse_wgrad_accumulation else linear.weight.grad
+        return (y.detach(), x.grad, wgrad) + ((linear.bias.grad,) if bias else ())
 
     results = {}
     for use_flydsl in (True, False):

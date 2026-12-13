@@ -8,10 +8,15 @@
 
 """FlyDSL MXFP8 TN/NN/NT GEMM for gfx1250.
 
-D[M, N] = dequant(a) @ dequant(b)^T for the kernel operands a (TE's B) and b (TE's A), read in TE's
-MXFP8 storage: rowwise data is K-contiguous ([MN, K]), columnwise data keeps the logical shape and
-is MN-contiguous ([K, MN]); either orientation's scales are the gfx1250 GEMM-swizzled E8M0 layout
-[K/128][MN][4 B].
+D[M, N] = gelu?(alpha * dequant(a) @ dequant(b)^T + beta * D + bias) for the kernel operands a (TE's
+B) and b (TE's A), E4M3 or E5M2, read in TE's MXFP8 storage: rowwise data is K-contiguous ([MN, K]),
+columnwise data keeps the logical shape and is MN-contiguous ([K, MN]); either orientation's scales
+are the gfx1250 GEMM-swizzled E8M0 layout [K/128][MN][4 B].
+
+Epilogues: alpha, beta (D's current tile comes in by TDM load) and bias apply in registers before
+the TDM store. GELU stages its FP32 input in LDS, from where 8-column chunks go out as the GELU
+input and, through GELU, as D. With split-K, the reduction applies alpha and beta; bias and GELU
+run without split-K.
 
 plan_gemm() picks output tiles of 256 or 128 rows by 256 or 128 columns and splits K up to 8 ways
 from a fitted cost model: smaller tiles and split-K fill the GPU on small outputs. Split-K writes
@@ -40,7 +45,7 @@ import flydsl.expr as fx
 from flydsl._mlir import ir
 from flydsl._mlir.dialects import llvm as _llvm
 from flydsl._mlir.dialects import rocdl as _rocdl_ops
-from flydsl.expr import const_expr, gpu, range_constexpr, rocdl
+from flydsl.expr import const_expr, gpu, math, range_constexpr, rocdl
 from flydsl.expr.rocdl import cluster, tdm_ops
 from flydsl.expr.typing import Constexpr, T, as_ir_value
 from flydsl.expr.typing import Vector as Vec
@@ -70,7 +75,9 @@ def _num_slots(tile_m, tile_n, a_mn, b_mn):
     return max(n for n in range(2, preferred + 1) if n * per_slot <= LDS_BYTES)
 
 
-OUT_KINDS = {torch.float32: 0, torch.bfloat16: 1, torch.float16: 2}
+OUT_KINDS = {torch.float32: 0, torch.bfloat16: 1, torch.float16: 2}  # also bias and GELU input
+_ELEMS = (fx.Float32, fx.BFloat16, fx.Float16)  # by OUT_KINDS value
+_FP8_ELEMS = (fx.Float8E4M3FN, fx.Float8E5M2)  # operand formats: 0 = E4M3, 1 = E5M2
 CLUSTER_SYNC_REVS = 8
 SPLITS = (1, 2, 3, 4, 6, 8)  # K splits the planner considers
 # HipKittens' K stagger, on grids of more than STAGGER_MIN_WAVES workgroups per CU: each cluster row
@@ -179,6 +186,15 @@ def _mcast_masks(local_x, local_y, cluster_m, cluster_n):
     return a_mask.ir_value(), b_mask.ir_value()
 
 
+def _gelu_tanh(x):
+    """tanh-approximation GELU (PyTorch approximate='tanh'), through exp of a non-positive argument:
+    0.5 x (1 + tanh(y)), y = sqrt(2/pi) (x + 0.044715 x^3)."""
+    y = fx.Float32(0.7978845608) * (x + fx.Float32(0.044715) * x * x * x)
+    e = math.exp(fx.Float32(-2.0) * fx.Float32(y).maximumf(fx.Float32(0.0) - y))
+    num = (y > fx.Float32(0.0)).select(fx.Float32(2.0), fx.Float32(2.0) * e)
+    return fx.Float32(0.5) * x * (num / (fx.Float32(1.0) + e))
+
+
 @flyc.jit
 def _launch_mxfp8_gemm(
     arg_c: fx.Pointer,
@@ -186,11 +202,15 @@ def _launch_mxfp8_gemm(
     arg_b: fx.Pointer,
     arg_sa: fx.Pointer,
     arg_sb: fx.Pointer,
+    arg_bias: fx.Pointer,
+    arg_aux: fx.Pointer,
     i32_m: fx.Int32,
     i32_n: fx.Int32,
     i32_k: fx.Int32,
     i32_splits: fx.Int32,
     i32_stagger: fx.Int32,
+    f32_alpha: fx.Float32,
+    f32_beta: fx.Float32,
     grid_m: fx.Int32,
     grid_n: fx.Int32,
     stream: fx.Stream,
@@ -201,6 +221,12 @@ def _launch_mxfp8_gemm(
     CLUSTER_N: Constexpr[int],
     TILE_M: Constexpr[int],
     TILE_N: Constexpr[int],
+    A_FMT: Constexpr[int],
+    B_FMT: Constexpr[int],
+    EPI_ALPHA: Constexpr[bool],
+    EPI_BETA: Constexpr[bool],
+    BIAS_KIND: Constexpr[int],
+    AUX_KIND: Constexpr[int],
 ):
     tile_m, tile_n = TILE_M, TILE_N
     kpair, num_slots = KPAIR, _num_slots(TILE_M, TILE_N, A_MN, B_MN)
@@ -215,9 +241,12 @@ def _launch_mxfp8_gemm(
     n_acc = wmma_m_rep * wmma_n_rep
     num_waves = m_warp * n_warp
     block = num_waves * WAVE
-    out_elem = (fx.Float32, fx.BFloat16, fx.Float16)[OUT_KIND]
+    out_elem = _ELEMS[OUT_KIND]
     out_bytes = 4 if OUT_KIND == 0 else 2
     C_LDS_ROW = tile_n + 8
+    # Epilogue: D = gelu?(alpha * acc + beta * D + bias); GELU also writes its input to aux.
+    has_bias, has_gelu = BIAS_KIND >= 0, AUX_KIND >= 0
+    G_LDS_ROW = tile_n + 4  # FP32 GELU-input staging row
     # LDS row bytes and rows per slot: K-contiguous tiles hold tile rows of 256 K, MN-contiguous
     # ones 256 K rows.
     ROW_A, ROW_B = (tile_m + LDS_PAD if A_MN else K_ROW), (tile_n + LDS_PAD if B_MN else K_ROW)
@@ -229,10 +258,17 @@ def _launch_mxfp8_gemm(
     PLANAR_SA_BASE = PLANAR_A_BASE + num_slots * STAGE_A
     PLANAR_SB_BASE = PLANAR_SA_BASE + num_slots * STAGE_SA
     PLANAR_END = PLANAR_SB_BASE + num_slots * STAGE_SB
-    ARENA = max(PLANAR_END, tile_m * C_LDS_ROW * out_bytes)
+    ARENA = max(PLANAR_END, tile_m * (G_LDS_ROW * 4 if has_gelu else C_LDS_ROW * out_bytes))
+    kinds = ("f32", "bf16", "f16")
+    epi_name = (
+        ("_alpha" if EPI_ALPHA else "")
+        + ("_beta" if EPI_BETA else "")
+        + (f"_bias{kinds[BIAS_KIND]}" if has_bias else "")
+        + (f"_gelu{kinds[AUX_KIND]}" if has_gelu else "")
+    )
     kernel_name = (
         f"te_flydsl_mxfp8_gemm_gfx1250_{'N' if B_MN else 'T'}{'T' if A_MN else 'N'}"
-        f"_{('f32', 'bf16', 'f16')[OUT_KIND]}"
+        f"_{'e5' if A_FMT else 'e4'}{'e5' if B_FMT else 'e4'}_{kinds[OUT_KIND]}{epi_name}"
         f"_t{tile_m}x{tile_n}_cm{CLUSTER_M}_cn{CLUSTER_N}"
     )
 
@@ -243,11 +279,15 @@ def _launch_mxfp8_gemm(
         arg_b: fx.Pointer,
         arg_sa: fx.Pointer,
         arg_sb: fx.Pointer,
+        arg_bias: fx.Pointer,
+        arg_aux: fx.Pointer,
         i32_m: fx.Int32,
         i32_n: fx.Int32,
         i32_k: fx.Int32,
         i32_splits: fx.Int32,
         i32_stagger: fx.Int32,
+        f32_alpha: fx.Float32,
+        f32_beta: fx.Float32,
     ):
         m64, n64, k64 = fx.Int64(i32_m), fx.Int64(i32_n), fx.Int64(i32_k)
 
@@ -426,8 +466,8 @@ def _launch_mxfp8_gemm(
                         WMMA_M,
                         WMMA_N,
                         WMMA_K,
-                        fx.Float8E4M3FN,
-                        fx.Float8E4M3FN,
+                        _FP8_ELEMS[B_FMT],
+                        _FP8_ELEMS[A_FMT],
                         fx.Float32,
                         opsel_a=sb_sel,
                         opsel_b=sa_sel,
@@ -708,38 +748,104 @@ def _launch_mxfp8_gemm(
             if g < drain_s * kpair:
                 _compute_stage(g, None, num_slots - 2 - g // kpair, g < UNROLL - 1)
         accs = [c_frags[idx].load() for idx in range_constexpr(n_acc)]
+        if const_expr(EPI_ALPHA):
+            accs = [acc * f32_alpha for acc in accs]
+        bias8 = [None] * wmma_n_rep
+        if const_expr(has_bias):
+            # The bias of each lane's 8 columns; columns past N (clipped on store) load in bounds.
+            bias_p = fx.recast_iter(_ELEMS[BIAS_KIND], arg_bias)
+            for wn in range_constexpr(wmma_n_rep):
+                col = blk_n + wnb + wn * 16 + kgrp * 8
+                col = (col < i32_n - 8).select(col, i32_n - 8)
+                b8 = fx.ptr_load(
+                    fx.add_offset(bias_p, fx.Int64(col)), Vec.make_type(8, _ELEMS[BIAS_KIND])
+                )
+                bias8[wn] = b8.to(fx.Float32)
+
+        def _frag_addr(wm, wn, row_elems, elem_bytes):
+            row_rel = wmb + wm * 16 + lane16
+            col_rel = wnb + wn * 16 + kgrp * 8
+            return base_ptr + (row_rel * row_elems + col_rel) * elem_bytes
 
         _fence(0, use_cluster)
-        for wm in range_constexpr(wmma_m_rep):
-            row_rel = wmb + wm * 16 + lane16
-            for wn in range_constexpr(wmma_n_rep):
-                col_rel = wnb + wn * 16 + kgrp * 8
-                h = accs[wm * wmma_n_rep + wn].to(out_elem)
-                fx.ptr_store(
-                    h.bitcast(fx.Int8), base_ptr + (row_rel * C_LDS_ROW + col_rel) * out_bytes
-                )
-        gpu.barrier()
-        # The TDM store clips rows past M and columns past N (the view's extents), as well as the
-        # LDS pad.
         n_valid = (n_left < tile_n).select(n_left, fx.Int32(tile_n))
-        C_TILE = (tile_m, C_LDS_ROW)
         c_off = fx.Int64(split) * m64 * n64 + blk_m64 * n64 + blk_n64
-        gtC = _gv(fx.recast_iter(out_elem, arg_c), c_off, (m_left, n_valid), (n64, 1))
-        atomC, coordC = fx.rocdl.cdna5.make_tiled_tdm_atom(
-            fx.rocdl.TensorStore(),
-            gtC,
-            fx.make_layout(C_TILE, (C_LDS_ROW, 1)),
-            C_TILE,
-            num_warps=num_waves,
-        )
-        blkC = fx.zipped_divide(coordC, C_TILE)[None, (0, None)]
-        sC = _view(
-            fx.recast_iter(out_elem, base_ptr), (C_TILE, 1), ((C_LDS_ROW, 1), tile_m * C_LDS_ROW)
-        )
-        tCs, tCg = fx.rocdl.cdna5.tdm_partition(atomC, wave, fx.make_layout(num_waves, 1), sC, blkC)
-        _lds_flush()
-        fx.copy(atomC, tCs[None, 0], tCg[None, 0])
-        rocdl.s_wait_tensorcnt(0)
+        if const_expr(has_gelu):
+            # GELU: stage the FP32 GELU input, then 8-column chunks of it (one column per thread)
+            # go out as aux and, through GELU, as D.
+            for wm in range_constexpr(wmma_m_rep):
+                for wn in range_constexpr(wmma_n_rep):
+                    v = accs[wm * wmma_n_rep + wn]
+                    if const_expr(has_bias):
+                        v = v + bias8[wn]
+                    fx.ptr_store(v.bitcast(fx.Int8), _frag_addr(wm, wn, G_LDS_ROW, 4))
+            gpu.barrier()
+            chunks_row = tile_n // 8
+            rows_step = block // chunks_row
+            g_col = (tid % chunks_row) * 8
+            m_valid = (m_left < tile_m).select(m_left, fx.Int32(tile_m))
+            aux_p = fx.recast_iter(_ELEMS[AUX_KIND], arg_aux)
+            out_p = fx.recast_iter(out_elem, arg_c)
+
+            def _gelu_chunk(row):
+                v = fx.ptr_load(
+                    base_ptr + (row * G_LDS_ROW + g_col) * 4, Vec.make_type(32, fx.Int8)
+                ).bitcast(fx.Float32)
+                g = c_off + fx.Int64(row) * n64 + fx.Int64(g_col)
+                fx.ptr_store(v.to(_ELEMS[AUX_KIND]), fx.add_offset(aux_p, g))
+                d = Vec.from_elements([_gelu_tanh(v[i]) for i in range_constexpr(8)], fx.Float32)
+                fx.ptr_store(d.to(out_elem), fx.add_offset(out_p, g))
+
+            def _gelu_rows(n_pass):
+                for p in range(n_pass):
+                    _gelu_chunk(tid // chunks_row + fx.Int32(p) * rows_step)
+
+            # M and N are multiples of 32: every thread has the same rows, all of a column or none.
+            if g_col < n_valid:
+                _gelu_rows(m_valid // rows_step)
+        else:
+            # The TDM copies clip rows past M and columns past N (the view's extents), as well as
+            # the LDS pad.
+            C_TILE = (tile_m, C_LDS_ROW)
+            gtC = _gv(fx.recast_iter(out_elem, arg_c), c_off, (m_left, n_valid), (n64, 1))
+            sC = _view(
+                fx.recast_iter(out_elem, base_ptr),
+                (C_TILE, 1),
+                ((C_LDS_ROW, 1), tile_m * C_LDS_ROW),
+            )
+
+            def _tdm_c(op):
+                atom, coord = fx.rocdl.cdna5.make_tiled_tdm_atom(
+                    op, gtC, fx.make_layout(C_TILE, (C_LDS_ROW, 1)), C_TILE, num_warps=num_waves
+                )
+                blk = fx.zipped_divide(coord, C_TILE)[None, (0, None)]
+                ts, tg = fx.rocdl.cdna5.tdm_partition(
+                    atom, wave, fx.make_layout(num_waves, 1), sC, blk
+                )
+                return atom, ts[None, 0], tg[None, 0]
+
+            if const_expr(EPI_BETA):
+                # D's current tile comes into the staging tile, where each lane updates its values.
+                atomL, tLs, tLg = _tdm_c(fx.rocdl.TensorLoad())
+                _lds_flush()
+                fx.copy(atomL, tLg, tLs)
+                rocdl.s_wait_tensorcnt(0)
+                gpu.barrier()
+            for wm in range_constexpr(wmma_m_rep):
+                for wn in range_constexpr(wmma_n_rep):
+                    v = accs[wm * wmma_n_rep + wn]
+                    addr = _frag_addr(wm, wn, C_LDS_ROW, out_bytes)
+                    if const_expr(EPI_BETA):
+                        old = fx.ptr_load(addr, Vec.make_type(8 * out_bytes, fx.Int8))
+                        v = v + old.bitcast(out_elem).to(fx.Float32) * f32_beta
+                    if const_expr(has_bias):
+                        v = v + bias8[wn]
+                    fx.ptr_store(v.to(out_elem).bitcast(fx.Int8), addr)
+            gpu.barrier()
+            atomC, tCs, tCg = _tdm_c(fx.rocdl.TensorStore())
+            _lds_flush()
+            fx.copy(atomC, tCs, tCg)
+            rocdl.s_wait_tensorcnt(0)
 
     kernel(
         arg_c,
@@ -747,11 +853,15 @@ def _launch_mxfp8_gemm(
         arg_b,
         arg_sa,
         arg_sb,
+        arg_bias,
+        arg_aux,
         i32_m,
         i32_n,
         i32_k,
         i32_splits,
         i32_stagger,
+        f32_alpha,
+        f32_beta,
         value_attrs={"rocdl.cluster_dims": f"{CLUSTER_M},{CLUSTER_N},1" if use_cluster else None},
     ).launch(
         grid=(grid_m, grid_n, i32_splits),
@@ -777,33 +887,52 @@ def _launch_splitk_reduce(
     arg_ws: fx.Pointer,
     i32_groups: fx.Int32,
     i32_mn: fx.Int32,
+    f32_alpha: fx.Float32,
+    f32_beta: fx.Float32,
     grid_x: fx.Int32,
     stream: fx.Stream,
     SPLITS_: Constexpr[int],
     OUT_KIND: Constexpr[int],
+    EPI_ALPHA: Constexpr[bool],
+    EPI_BETA: Constexpr[bool],
 ):
-    """D = sum of the SPLITS_ FP32 partial sums [SPLITS_][M * N] in ws, 8 outputs per thread."""
-    out_elem = (fx.Float32, fx.BFloat16, fx.Float16)[OUT_KIND]
+    """D = alpha * (sum of the SPLITS_ FP32 partial sums [SPLITS_][M * N] in ws) + beta * D, 8
+    outputs per thread."""
+    out_elem = _ELEMS[OUT_KIND]
     vec_f32 = Vec.make_type(REDUCE_VEC, fx.Float32)
 
     @flyc.kernel(
         name=(
             f"te_flydsl_mxfp8_gemm_gfx1250_splitk_reduce_s{SPLITS_}"
-            f"_{('f32', 'bf16', 'f16')[OUT_KIND]}"
+            f"_{('f32', 'bf16', 'f16')[OUT_KIND]}{'_alpha' if EPI_ALPHA else ''}"
+            f"{'_beta' if EPI_BETA else ''}"
         ),
         known_block_size=[REDUCE_THREADS, 1, 1],
     )
-    def kernel(arg_d: fx.Pointer, arg_ws: fx.Pointer, i32_groups: fx.Int32, i32_mn: fx.Int32):
+    def kernel(
+        arg_d: fx.Pointer,
+        arg_ws: fx.Pointer,
+        i32_groups: fx.Int32,
+        i32_mn: fx.Int32,
+        f32_alpha: fx.Float32,
+        f32_beta: fx.Float32,
+    ):
         group = fx.Int32(fx.block_idx.x) * REDUCE_THREADS + fx.Int32(fx.thread_idx.x)
         if group < i32_groups:
             ws = fx.recast_iter(fx.Float32, arg_ws)
+            d = fx.recast_iter(out_elem, arg_d)
             off = fx.Int64(group) * REDUCE_VEC
             acc = fx.ptr_load(fx.add_offset(ws, off), vec_f32)
             for z in range_constexpr(1, SPLITS_):
                 acc = acc + fx.ptr_load(fx.add_offset(ws, off + fx.Int64(i32_mn) * z), vec_f32)
-            fx.ptr_store(acc.to(out_elem), fx.add_offset(fx.recast_iter(out_elem, arg_d), off))
+            if const_expr(EPI_ALPHA):
+                acc = acc * f32_alpha
+            if const_expr(EPI_BETA):
+                old = fx.ptr_load(fx.add_offset(d, off), Vec.make_type(REDUCE_VEC, out_elem))
+                acc = acc + old.to(fx.Float32) * f32_beta
+            fx.ptr_store(acc.to(out_elem), fx.add_offset(d, off))
 
-    kernel(arg_d, arg_ws, i32_groups, i32_mn).launch(
+    kernel(arg_d, arg_ws, i32_groups, i32_mn, f32_alpha, f32_beta).launch(
         grid=(grid_x, 1, 1), block=(REDUCE_THREADS, 1, 1), stream=stream
     )
 
@@ -831,19 +960,19 @@ def _num_cus(device_index: int) -> int:
 
 
 @functools.lru_cache(maxsize=4096)
-def plan_gemm(m: int, n: int, k: int, num_cus: int = 256):
+def plan_gemm(m: int, n: int, k: int, num_cus: int = 256, max_splits: int = SPLITS[-1]):
     """(tile rows, tile columns, K splits) with the least estimated time for D[m, n] over depth k.
 
     The estimate is rounds of workgroups over the CUs times a workgroup's time (per 256-K slot fill
     and fixed, by tile shape), plus the split-K reduction. Smaller tiles reuse operands less but
-    fill more CUs; split-K fills CUs on small outputs with long K.
+    fill more CUs; split-K fills CUs on small outputs with long K. At most max_splits K splits.
     """
     fills = k // SLOT_K
     best = None
     for (tile_m, tile_n), (per_fill, fixed) in _TILE_COST.items():
         tiles = -(-m // tile_m) * -(-n // tile_n)
         for splits in SPLITS:
-            if splits > fills or (splits > 1 and splits * m * n * 4 >= 2**31):
+            if splits > min(fills, max_splits) or (splits > 1 and splits * m * n * 4 >= 2**31):
                 break
             est = -(-tiles * splits // num_cus) * (-(-fills // splits) * per_fill + fixed)
             if splits > 1:
@@ -901,14 +1030,25 @@ def mxfp8_matmul_gfx1250(
     stream=None,
     tiles=None,
     splits=None,
+    *,
+    a_e5m2: bool = False,
+    b_e5m2: bool = False,
+    alpha: float = 1.0,
+    beta: float = 0.0,
+    bias=None,
+    gelu_input=None,
+    workspace=None,
 ):
-    """D[M, N] = dequant(a) @ dequant(b)^T on gfx1250.
+    """D[M, N] = gelu?(alpha * dequant(a) @ dequant(b)^T + beta * D + bias) on gfx1250.
 
-    a is [M, K] (K-contiguous) or, if a_mn_major, [K, M]; likewise b with N. Both E4M3; scales are
-    contiguous uint8 tensors of any shape holding the GEMM-swizzled E8M0 bytes [K/128][M or N][4];
-    D is a contiguous [M, N] float32, bfloat16 or float16 tensor. stream is a torch.cuda.Stream
-    (default: the current stream). tiles (rows, columns) and splits (K splits: FP32 partial sums in
-    a workspace, then reduced into D) override the choice of plan_gemm().
+    a is [M, K] (K-contiguous) or, if a_mn_major, [K, M]; likewise b with N. Each is E4M3, or E5M2
+    with a_e5m2 / b_e5m2. Scales are contiguous uint8 tensors of any shape holding the
+    GEMM-swizzled E8M0 bytes [K/128][M or N][4]. D is a contiguous [M, N] float32, bfloat16 or
+    float16 tensor, also read if beta is nonzero. bias (N values) and gelu_input (M x N) are
+    contiguous float32, bfloat16 or float16 tensors; gelu_input receives GELU's input and applies
+    GELU (tanh approximation) to D, which needs beta == 0. workspace (uint8) holds split-K partial
+    sums when large enough. stream is a torch.cuda.Stream (default: the current stream). tiles
+    (rows, columns) and splits (K splits) override plan_gemm(); bias and GELU run without split-K.
     """
     if a.ndim != 2 or b.ndim != 2 or D.ndim != 2:
         raise ValueError(
@@ -932,12 +1072,27 @@ def mxfp8_matmul_gfx1250(
             raise FlyDSLUnsupportedError(
                 f"FlyDSL gfx1250 MXFP8 {name} scales do not cover [K/128][{rows}][4]"
             )
-    if max(a.numel(), b.numel(), D.numel() * D.element_size()) >= 2**31:
-        raise FlyDSLUnsupportedError("FlyDSL gfx1250 MXFP8 needs operands and output below 2 GiB")
+    alpha, beta = float(alpha), float(beta)
+    gelu = gelu_input is not None
+    if gelu and beta != 0.0:
+        raise FlyDSLUnsupportedError("FlyDSL gfx1250 MXFP8 GELU needs beta == 0")
+    for name, t, numel in (("bias", bias, n), ("gelu_input", gelu_input, m * n)):
+        if t is not None and (
+            t.dtype not in OUT_KINDS or t.numel() != numel or not t.is_contiguous()
+        ):
+            raise FlyDSLUnsupportedError(
+                f"FlyDSL gfx1250 MXFP8 {name} must be a contiguous FP32, BF16 or FP16 tensor of"
+                f" {numel} elements"
+            )
+    big = (a.numel(), b.numel(), D.numel() * D.element_size())
+    if max(big) >= 2**31 or (gelu and gelu_input.numel() * gelu_input.element_size() >= 2**31):
+        raise FlyDSLUnsupportedError("FlyDSL gfx1250 MXFP8 needs operands and outputs below 2 GiB")
     d_ptr, a_ptr, b_ptr, sa_ptr, sb_ptr = (t.data_ptr() for t in (D, a, b, a_scale, b_scale))
-    if (d_ptr | a_ptr | b_ptr | sa_ptr | sb_ptr) % 16:
+    bias_ptr = bias.data_ptr() if bias is not None else d_ptr  # unused without bias / GELU
+    aux_ptr = gelu_input.data_ptr() if gelu else d_ptr
+    if (d_ptr | a_ptr | b_ptr | sa_ptr | sb_ptr | bias_ptr | aux_ptr) % 16:
         raise FlyDSLUnsupportedError(
-            "FlyDSL gfx1250 MXFP8 needs 16-byte aligned operands, scales and output"
+            "FlyDSL gfx1250 MXFP8 needs 16-byte aligned operands, scales, bias and outputs"
         )
 
     device = a.device.index if a.device.index is not None else torch.cuda.current_device()
@@ -945,7 +1100,16 @@ def mxfp8_matmul_gfx1250(
     raw_stream = (
         torch._C._cuda_getCurrentRawStream(device) if stream is None else stream.cuda_stream
     )
-    plan = plan_gemm(m, n, k, _num_cus(device)) if tiles is None or splits is None else None
+    ws_bytes = workspace.numel() * workspace.element_size() if workspace is not None else 0
+    max_splits = SPLITS[-1]
+    if bias is not None or gelu:
+        max_splits = 1
+    elif workspace is not None:
+        # Like HipKittens: as many partial sums as the workspace holds.
+        max_splits = max(1, min(max_splits, ws_bytes // (m * n * 4)))
+    plan = None
+    if tiles is None or splits is None:
+        plan = plan_gemm(m, n, k, _num_cus(device), max_splits)
     tile_m, tile_n = tiles if tiles is not None else plan[:2]
     splits = splits if splits is not None else plan[2]
     if tile_m not in TILES or tile_n not in TILES:
@@ -954,31 +1118,48 @@ def mxfp8_matmul_gfx1250(
         raise ValueError(
             f"FlyDSL gfx1250 MXFP8 splits must be in [1, K / {SLOT_K}] with a workspace below 2 GiB"
         )
+    if splits > 1 and (bias is not None or gelu):
+        raise ValueError("FlyDSL gfx1250 MXFP8 bias and GELU run without split-K")
     grid_m, grid_n = -(-m // tile_m), -(-n // tile_n)
     cm, cn = _cluster_shape(device, grid_m, grid_n)
     big_grid = grid_m * grid_n * splits > STAGGER_MIN_WAVES * _num_cus(device)
     stagger = STAGGER_STEP if big_grid else 0
+    epi_alpha, epi_beta = alpha != 1.0, beta != 0.0
     out_ptr, out_kind = d_ptr, OUT_KINDS[D.dtype]
+    gemm_epi = (
+        epi_alpha,
+        epi_beta,
+        OUT_KINDS[bias.dtype] if bias is not None else -1,
+        OUT_KINDS[gelu_input.dtype] if gelu else -1,
+    )
     if splits > 1:
-        # On the launch stream, so the caching allocator does not reuse it while the kernels run.
-        with torch.cuda.stream(stream) if stream is not None else contextlib.nullcontext():
-            ws = torch.empty((splits, m, n), dtype=torch.float32, device=D.device)
-        out_ptr, out_kind = ws.data_ptr(), OUT_KINDS[torch.float32]
+        # FP32 partial sums: the reduction applies alpha and beta.
+        gemm_epi, out_kind = (False, False, -1, -1), OUT_KINDS[torch.float32]
+        if ws_bytes >= splits * m * n * 4 and workspace.data_ptr() % 16 == 0:
+            out_ptr = workspace.data_ptr()
+        else:
+            # On the launch stream, so the caching allocator does not reuse it while the kernels
+            # run.
+            with torch.cuda.stream(stream) if stream is not None else contextlib.nullcontext():
+                ws = torch.empty((splits, m, n), dtype=torch.float32, device=D.device)
+            out_ptr = ws.data_ptr()
     consts = (bool(a_mn_major), bool(b_mn_major), out_kind, cm, cn, tile_m, tile_n)
+    consts += (int(bool(a_e5m2)), int(bool(b_e5m2)), *gemm_epi)
     _run(
         _launch_mxfp8_gemm,
         (device, *consts),
-        (out_ptr, a_ptr, b_ptr, sa_ptr, sb_ptr),
-        (m, n, k, splits, stagger, grid_m, grid_n, raw_stream, *consts),
+        (out_ptr, a_ptr, b_ptr, sa_ptr, sb_ptr, bias_ptr, aux_ptr),
+        (m, n, k, splits, stagger, alpha, beta, grid_m, grid_n, raw_stream, *consts),
     )
     if splits > 1:
         groups = m * n // REDUCE_VEC
         grid = -(-groups // REDUCE_THREADS)
+        red = (splits, OUT_KINDS[D.dtype], epi_alpha, epi_beta)
         _run(
             _launch_splitk_reduce,
-            ("reduce", device, splits, OUT_KINDS[D.dtype]),
+            ("reduce", device, *red),
             (d_ptr, out_ptr),
-            (groups, m * n, grid, raw_stream, splits, OUT_KINDS[D.dtype]),
+            (groups, m * n, alpha, beta, grid, raw_stream, *red),
         )
     return D
 
