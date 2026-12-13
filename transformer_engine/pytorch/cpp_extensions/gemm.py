@@ -1271,7 +1271,7 @@ def general_gemm(
     elif not _is_nvfp4_row_scaled_tensor(A) and not _is_nvfp4_row_scaled_tensor(B):
         use_gemm_flydsl = (
             IS_HIP_EXTENSION
-            and get_device_compute_capability() == (9, 5)
+            and get_device_compute_capability() in ((9, 5), (12, 5))
             and gemm_backend == "flydsl"
         )
         result = _try_flydsl_gemm(*args, **kwargs) if use_gemm_flydsl else None

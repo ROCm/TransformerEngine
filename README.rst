@@ -232,12 +232,12 @@ ROCm TE provides an optional FlyDSL GEMM backend for dense (non-grouped) GEMMs, 
 
 Support matrix:
 
-* **Architecture** -- gfx950 (CDNA4) is the targeted architecture for now. On any other architecture the backend is not selected and TE uses its default GEMM path. gfx942 support is planned for a future release.
+* **Architecture** -- gfx950 (CDNA4) for all of the above, and gfx1250 for MXFP8: TN, NN and NT E4M3 GEMMs with GEMM-swizzled scales and a contraction dimension divisible by 256, without fused bias or GELU (MXFP4 GEMMs on gfx1250 always run on FlyDSL). On any other architecture the backend is not selected and TE uses its default GEMM path. gfx942 support is planned for a future release.
 * **FlyDSL package** -- requires ``flydsl >= 0.3.0``. FlyDSL is not a declared dependency of TE (similar to flash-attention); install it yourself with ``pip install flydsl``.
 
 The backend is off by default and enabled via an environment variable:
 
-* ``NVTE_GEMM_BACKEND=FLYDSL`` -- dispatch dense GEMMs through FlyDSL when running on gfx950. Requires ``flydsl`` to be installed. (Leave ``NVTE_GEMM_BACKEND`` unset for the default C++/hipBLASLt backend, or set it to ``TRITON`` for the Triton GEMM backend.)
+* ``NVTE_GEMM_BACKEND=FLYDSL`` -- dispatch dense GEMMs through FlyDSL when running on gfx950, and MXFP8 GEMMs on gfx1250. Requires ``flydsl`` to be installed. (Leave ``NVTE_GEMM_BACKEND`` unset for the default C++/hipBLASLt backend, or set it to ``TRITON`` for the Triton GEMM backend.)
 * ``NVTE_FLYDSL_GEMM_WARN_FALLBACK=1`` -- emit a warning whenever a GEMM that FlyDSL cannot serve (unsupported shape/config) falls back to the default backend. Off by default.
 
 If ``NVTE_GEMM_BACKEND=FLYDSL`` is set but ``flydsl`` is missing or older than ``0.3.0``, TE warns once and falls back to the default GEMM backend. Configurations FlyDSL does not support (e.g. shapes that are not tile-aligned) also fall back transparently.

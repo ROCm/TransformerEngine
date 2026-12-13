@@ -84,7 +84,8 @@ workload). Weights are not rotated.
 - HipKittens needs gfx950 and N and K divisible by 256; MXFP8 and MXFP4 GEMMs need
   32-aligned dimensions (hipBLASLt MXFP8 on gfx950 needs K divisible by 128; FlyDSL MXFP4
   needs each GEMM's output dims divisible by 256 and K divisible by 128). Unaligned shapes
-  are skipped.
+  are skipped. FlyDSL MXFP8 on gfx1250 falls back (so the case is skipped) unless every
+  GEMM of the case has its contraction dim divisible by 256.
 - Known backend bugs on specific shapes are marked xfail (failing configs) or skipped
   (configs that hang); the reasons are in the benchmark files.
 

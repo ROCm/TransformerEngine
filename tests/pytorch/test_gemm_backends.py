@@ -14,8 +14,9 @@ Each family self-gates on backend *availability*:
 - The ``test_triton_*`` family runs when ``pytorch-triton-rocm`` is importable
   (the Triton GEMM path has no arch gate, so it runs on gfx942 and gfx950).
 - The ``test_flydsl_*`` family runs when the version-gated ``flydsl`` package is
-  importable and the device is gfx950; the ``test_flydsl_*_mxfp4`` tests run on
-  gfx1250 instead (the only arch the FlyDSL MXFP4 path currently supports).
+  importable and the device is gfx950; the ``test_flydsl_*_mxfp4`` and
+  ``test_flydsl_gfx1250_*`` tests run on gfx1250 instead (the only arch the FlyDSL
+  MXFP4 path currently supports, and the gfx1250 MXFP8 path).
 
 Triton coverage: fp32 / fp16 / bf16 / same-format FP8 / mixed FP8 (skipped for a
 compiler bug) / MXFP8 across TN / NN / NT, plus bias / bias-grad epilogues and a
@@ -34,7 +35,11 @@ config: fp32 / fp16 / bf16, same- and mixed-format tensor-wise FP8, same- and
 mixed-format MXFP8, TN / NN / NT, batched multidim FP8, the fused forward BIAS
 epilogue, and the fused GELU_AUX / GELU_AUX_BIAS epilogues. BGRADB and DGELU are
 not implemented on any FlyDSL path yet. MXFP4 (gfx1250) covers TN / NN / NT
-with FP32 / BF16 / FP16 output against a torch.matmul reference only. FlyDSL kernels require tile-aligned
+with FP32 / BF16 / FP16 output against a torch.matmul reference only. MXFP8 on
+gfx1250 (E4M3, GEMM-swizzled scales) covers TN / NN / NT with M / N edges and FP32 /
+BF16 / FP16 output against both references, every output tile shape with split-K and
+the K stagger, the configurations it hands back to the C++ backend, and te.Linear
+forward and backward. FlyDSL kernels require tile-aligned
 launch dimensions, so its shapes are aligned to the 256x256x128 kernel contract
 rather than reusing the odd-sized Triton edge-mask cases.
 """
@@ -108,6 +113,12 @@ _flydsl_mxfp4_available = _CAP == (12, 5) and _flydsl_gemm_importable()
 requires_flydsl_mxfp4_backend = pytest.mark.skipif(
     not _flydsl_mxfp4_available,
     reason="FlyDSL MXFP4 GEMM tests require a supported flydsl version on gfx1250",
+)
+
+# FlyDSL MXFP8 on gfx1250 shares that condition.
+requires_flydsl_gfx1250_mxfp8_backend = pytest.mark.skipif(
+    not _flydsl_mxfp4_available,
+    reason="FlyDSL gfx1250 MXFP8 GEMM tests require a supported flydsl version on gfx1250",
 )
 
 if _flydsl_available or _flydsl_mxfp4_available:
@@ -186,6 +197,14 @@ FLYDSL_MXFP4_SHAPES = [
     (512, 640, 512),  # odd K tile count
     (512, 4096, 512),  # K > 2048: scales streamed in the K loop
     (512, 3200, 512),  # streamed scales with a partial last scale group
+]
+
+# The gfx1250 MXFP8 kernel handles M / N edges; the contraction dim must be divisible by 256.
+FLYDSL_GFX1250_MXFP8_SHAPES = [
+    (512, 512, 512),
+    (768, 1024, 1280),  # 3 x 5 output tiles
+    (7392, 512, 1024),  # output columns end mid-tile
+    (544, 768, 800),  # both output dims end mid-tile
 ]
 
 LAYOUTS = ["TN", "NN", "NT"]
@@ -1188,6 +1207,149 @@ def test_flydsl_mxfp4_unsupported_shape_raises():
     A_mxfp4, B_mxfp4, _, _ = create_mxfp4_tensors(128, 512, 256, "TN")
     with pytest.raises(FlyDSLUnsupportedError):
         te_generic_gemm_flydsl(A_mxfp4, True, B_mxfp4, False, None, None, tex.DType.kBFloat16)
+
+
+# --- FlyDSL MXFP8 on gfx1250 --------------------------------------------------
+#
+# The gfx1250 kernel reads TE's MXFP8 storage as is (rowwise data K-contiguous, columnwise data
+# MN-contiguous) with GEMM-swizzled scales. References dequantize each operand in the orientation
+# the GEMM reads: columnwise for A when transa is False and for B when transb is True.
+
+
+def _mxfp8_e4m3(t, *, swizzled, rowwise=True, columnwise=True):
+    quantizer = MXFP8Quantizer(
+        fp8_dtype=tex.DType.kFloat8E4M3, rowwise=rowwise, columnwise=columnwise
+    )
+    quantizer.optimize_for_gemm = swizzled
+    return quantizer(t)
+
+
+def create_gfx1250_mxfp8_tensors(M, K, N, layout):
+    """GEMM-swizzled E4M3 MXFP8 inputs plus FP32 references of the operand orientations used."""
+    A_f32, B_f32 = create_regular_tensors(M, K, N, layout, dtype=torch.float32)
+    A_col, B_col = layout[0] == "N", layout[1] == "T"
+    A_ref = _mxfp8_e4m3(A_f32, swizzled=False, rowwise=not A_col, columnwise=A_col)
+    B_ref = _mxfp8_e4m3(B_f32, swizzled=False, rowwise=not B_col, columnwise=B_col)
+    return (
+        _mxfp8_e4m3(A_f32, swizzled=True),
+        _mxfp8_e4m3(B_f32, swizzled=True),
+        A_ref.dequantize(dtype=torch.float32),
+        B_ref.dequantize(dtype=torch.float32),
+    )
+
+
+@requires_flydsl_gfx1250_mxfp8_backend
+@pytest.mark.parametrize("M, K, N", FLYDSL_GFX1250_MXFP8_SHAPES)
+@pytest.mark.parametrize("layout", LAYOUTS)
+@pytest.mark.parametrize(
+    "out_dtype", [torch.float32, torch.bfloat16, torch.float16], ids=["fp32", "bf16", "fp16"]
+)
+def test_flydsl_gfx1250_vs_pytorch_mxfp8(M, K, N, layout, out_dtype):
+    """Test gfx1250 MXFP8 FlyDSL GEMMs against an FP32 PyTorch reference."""
+    torch.manual_seed(42)
+    A, B, A_ref, B_ref = create_gfx1250_mxfp8_tensors(M, K, N, layout)
+    output = flydsl_call_gemm(A, B, layout, out_dtype=out_dtype, use_flydsl=True)
+    expected = compute_pytorch_reference(A_ref, B_ref, layout)
+    assert output.dtype == out_dtype
+    # The FP8 WMMA's internal sums are not exact FP32 (HipKittens matches FlyDSL bit for bit), so
+    # FP32 output uses the MXFP8 tolerance of test_flydsl_vs_pytorch_mxfp8.
+    assert_gemm_close(output, expected, atol=5e-3, rtol=1e-2)
+
+
+@requires_flydsl_gfx1250_mxfp8_backend
+@pytest.mark.parametrize("M, K, N", FLYDSL_GFX1250_MXFP8_SHAPES)
+@pytest.mark.parametrize("layout", LAYOUTS)
+def test_flydsl_gfx1250_vs_cpp_mxfp8(M, K, N, layout):
+    """Test gfx1250 MXFP8 FlyDSL GEMMs against native C++ (HipKittens)."""
+    torch.manual_seed(42)
+    A, B, _, _ = create_gfx1250_mxfp8_tensors(M, K, N, layout)
+    flydsl_out = flydsl_call_gemm(A, B, layout, out_dtype=torch.float32, use_flydsl=True)
+    cpp_out = flydsl_call_gemm(A, B, layout, out_dtype=torch.float32, use_flydsl=False)
+    assert_gemm_close(flydsl_out, cpp_out, atol=1e-3, rtol=1e-4)
+
+
+@requires_flydsl_gfx1250_mxfp8_backend
+@pytest.mark.parametrize(
+    "tiles, splits, out_dtype",
+    [
+        ((128, 128), 1, torch.float32),
+        ((256, 128), 1, torch.float32),
+        ((128, 256), 1, torch.float32),
+        ((256, 256), 1, torch.float32),
+        ((256, 128), 2, torch.float32),
+        ((128, 128), 3, torch.bfloat16),
+        ((256, 256), 3, torch.float16),
+    ],
+    ids=lambda v: str(v).replace("torch.", "").replace(", ", "x"),
+)
+@pytest.mark.parametrize("layout", LAYOUTS)
+def test_flydsl_gfx1250_mxfp8_tiles_splits(tiles, splits, out_dtype, layout, monkeypatch):
+    """Each output tile shape and split-K (uneven K splits, reduced into each output dtype)
+    matches the FP32 reference, with both output dims ending mid-tile and the K stagger of large
+    grids forced on."""
+    from transformer_engine.pytorch.flydsl_kernels.gemm import mxfp8_gemm_gfx1250
+
+    monkeypatch.setattr(mxfp8_gemm_gfx1250, "plan_gemm", lambda m, n, k, num_cus: (*tiles, splits))
+    monkeypatch.setattr(mxfp8_gemm_gfx1250, "STAGGER_MIN_WAVES", 0)
+    torch.manual_seed(42)
+    A, B, A_ref, B_ref = create_gfx1250_mxfp8_tensors(544, 1280, 800, layout)
+    output = flydsl_call_gemm(A, B, layout, out_dtype=out_dtype, use_flydsl=True)
+    expected = compute_pytorch_reference(A_ref, B_ref, layout)
+    assert_gemm_close(output, expected, atol=5e-3, rtol=1e-2)
+
+
+@requires_flydsl_gfx1250_mxfp8_backend
+@pytest.mark.parametrize("config", ["compact_scales", "k_not_256", "bias", "e5m2"])
+def test_flydsl_gfx1250_mxfp8_unsupported_raises(config):
+    """gfx1250 MXFP8 configs the kernel does not serve raise FlyDSLUnsupportedError (fallback)."""
+    from transformer_engine.pytorch.flydsl_kernels.gemm import (
+        FlyDSLUnsupportedError,
+        te_generic_gemm_flydsl,
+    )
+
+    torch.manual_seed(42)
+    M, K, N = (512, 384, 512) if config == "k_not_256" else (512, 512, 512)
+    A_f32, B_f32 = create_regular_tensors(M, K, N, "TN", dtype=torch.float32)
+    A = _mxfp8_e4m3(A_f32, swizzled=config != "compact_scales")
+    B = _mxfp8_e4m3(B_f32, swizzled=config != "compact_scales")
+    if config == "e5m2":
+        quantizer = MXFP8Quantizer(fp8_dtype=tex.DType.kFloat8E5M2, rowwise=True, columnwise=True)
+        quantizer.optimize_for_gemm = True
+        B = quantizer(B_f32)
+    bias = torch.randn(M, device="cuda", dtype=torch.bfloat16) if config == "bias" else None
+    with pytest.raises(FlyDSLUnsupportedError):
+        te_generic_gemm_flydsl(A, True, B, False, None, None, tex.DType.kBFloat16, bias=bias)
+
+
+@requires_flydsl_gfx1250_mxfp8_backend
+@requires_mxfp8_support
+def test_flydsl_gfx1250_mxfp8_linear():
+    """te.Linear forward and backward under the MXFP8 recipe on FlyDSL (TN fprop, NN dgrad,
+    NT wgrad, all run by FlyDSL) match the native C++ backend."""
+    import transformer_engine.pytorch as te
+    from transformer_engine.common.recipe import MXFP8BlockScaling
+
+    torch.manual_seed(42)
+    in_features, out_features = 1024, 768
+    x0 = torch.randn(2, 512, in_features, device="cuda", dtype=torch.bfloat16)
+    dy = torch.randn(2, 512, out_features, device="cuda", dtype=torch.bfloat16)
+
+    def fwd_bwd():
+        torch.manual_seed(7)
+        linear = te.Linear(in_features, out_features, bias=False, params_dtype=torch.bfloat16)
+        x = x0.clone().requires_grad_(True)
+        with te.autocast(enabled=True, recipe=MXFP8BlockScaling()):
+            y = linear(x)
+        y.backward(dy)
+        return y.detach(), x.grad, linear.weight.grad
+
+    results = {}
+    for use_flydsl in (True, False):
+        _set_backend(use_flydsl, "FLYDSL")
+        results[use_flydsl], fell_back = _run_capturing_fallback(fwd_bwd)
+        _assert_flydsl_ran(use_flydsl, fell_back)
+    for flydsl_t, cpp_t in zip(results[True], results[False]):
+        assert_gemm_close(flydsl_t, cpp_t, atol=5e-3, rtol=1e-2)
 
 
 # --- Approach 2: FlyDSL vs native C++ ``generic_gemm`` reference --------------

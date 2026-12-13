@@ -15,7 +15,9 @@ from .half_prec_gemm import bf16_matmul, fp16_matmul
 from .fp32_gemm import fp32_matmul
 from .fp8_gemm import fp8_matmul
 from .mxfp8_gemm import mxfp8_matmul
+from .mxfp8_gemm_gfx1250 import mxfp8_matmul_gfx1250
 from .mxfp4_gemm import mxfp4_matmul
+from ...utils import get_device_compute_capability
 
 # TODO: Some backend-independent GEMM wrapper utilities overlap with the
 # Triton GEMM backend (PR#667), including operand classification, logical
@@ -792,6 +794,74 @@ def _flatten_mxfp8_scale(
     return t
 
 
+def _run_mxfp8_gfx1250(
+    A,
+    transa,
+    B,
+    transb,
+    D,
+    *,
+    output_dtype: torch.dtype,
+    bias=None,
+    gelu=False,
+):
+    """Dispatch gfx1250 MXFP8 TN/NN/NT to the TDM/WMMA kernel on TE's storage as is.
+
+    Operand selection and ownership follow :func:`_run_mxfp8` (kernel a <- TE B, kernel b <- TE A).
+    The kernel reads rowwise payloads as K-contiguous [MN, K] and columnwise payloads, which keep
+    the logical shape, as MN-contiguous [K, MN]; either orientation's scales must be GEMM-swizzled
+    ([K/128][MN][4]).
+    """
+    if gelu:
+        raise FlyDSLUnsupportedError("FlyDSL gfx1250 MXFP8 GEMM fused GELU is not implemented")
+    if bias is not None and bias.numel() != 0:
+        raise FlyDSLUnsupportedError("FlyDSL gfx1250 MXFP8 GEMM fused bias is not implemented")
+    for name, t in (("A", A), ("B", B)):
+        fp8_dtype = getattr(t, "_fp8_dtype", None)
+        if fp8_dtype != tex.DType.kFloat8E4M3:
+            raise FlyDSLUnsupportedError(
+                f"FlyDSL gfx1250 MXFP8 supports E4M3 only, {name} is {fp8_dtype}"
+            )
+        if not getattr(t, "_with_gemm_swizzled_scales", False):
+            raise FlyDSLUnsupportedError(
+                f"FlyDSL gfx1250 MXFP8 needs GEMM-swizzled scales, {name} has compact scales"
+            )
+
+    A_source_colwise = not bool(transa)
+    B_source_colwise = bool(transb)
+    A_data, A_scale = _select_mxfp8_data_and_scale(A, will_transpose=A_source_colwise, name="A")
+    B_data, B_scale = _select_mxfp8_data_and_scale(B, will_transpose=B_source_colwise, name="B")
+    a = _flatten_rowwise(B_data, "B MXFP8 payload").view(torch.uint8)
+    b = _flatten_rowwise(A_data, "A MXFP8 payload").view(torch.uint8)
+    m = a.shape[1] if B_source_colwise else a.shape[0]
+    n = b.shape[1] if A_source_colwise else b.shape[0]
+
+    if D is not None:
+        output_shape = torch.Size(D.shape)
+    else:
+        output_shape = _get_gemm_output_shape(
+            _mxfp8_logical_shape(A, "A"), transa, _mxfp8_logical_shape(B, "B"), transb
+        )
+    if _product(output_shape) != m * n:
+        raise FlyDSLUnsupportedError(
+            f"FlyDSL gfx1250 MXFP8 logical output shape {tuple(output_shape)} does not match "
+            f"kernel output {(m, n)}"
+        )
+    D = _validate_or_allocate_output(
+        D, shape=output_shape, dtype=output_dtype, device=a.device, backend_name="gfx1250 MXFP8"
+    )
+    mxfp8_matmul_gfx1250(
+        a,
+        B_scale.reshape(-1),
+        B_source_colwise,
+        b,
+        A_scale.reshape(-1),
+        A_source_colwise,
+        D.view(m, n),
+    )
+    return D
+
+
 def _run_mxfp8(
     A,
     transa,
@@ -1339,7 +1409,8 @@ def te_generic_gemm_flydsl(
 
     Supported dtypes:
       - MXFP4 E2M1 A/B (gfx1250) with FP16, BF16, or FP32 output
-      - MXFP8 E4M3/E5M2 A/B combinations with FP16, BF16, or FP32 output
+      - MXFP8 E4M3/E5M2 A/B combinations (gfx950) or E4M3 A/B with GEMM-swizzled scales (gfx1250)
+        with FP16, BF16, or FP32 output
       - tensor-wise E4M3/E5M2 FP8 A/B combinations with FP16, BF16, or FP32 output
       - BF16 input with FP16, BF16, or FP32 output
       - FP16 input with FP16, BF16, or FP32 output
@@ -1412,6 +1483,12 @@ def te_generic_gemm_flydsl(
         )
         return D, None, None, None
 
+    if get_device_compute_capability() == (12, 5) and a_kind != "mxfp8" and b_kind != "mxfp8":
+        raise FlyDSLUnsupportedError(
+            f"FlyDSL GEMM on gfx1250 supports MXFP4 and MXFP8 only, got {a_kind} and"
+            f" {b_kind} operands"
+        )
+
     if a_kind == "mxfp8" or b_kind == "mxfp8":
         # Validate both are MXFP8
         if a_kind != b_kind:
@@ -1439,6 +1516,19 @@ def te_generic_gemm_flydsl(
             raise FlyDSLUnsupportedError(
                 f"FlyDSL MXFP8 supports FP16, BF16, or FP32 output, got {output_dtype}"
             )
+
+        if get_device_compute_capability() == (12, 5):
+            D = _run_mxfp8_gfx1250(
+                A,
+                transa,
+                B,
+                transb,
+                D,
+                output_dtype=mxfp8_output_dtypes[output_dtype],
+                bias=bias,
+                gelu=gelu,
+            )
+            return D, None, None, None
 
         D, gelu_input = _run_mxfp8(
             A,
