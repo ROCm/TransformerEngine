@@ -2,10 +2,12 @@
 # Copyright (c) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # License for AMD contributions = MIT. See LICENSE for more information
 
-# Run small-shape tests on gfx1250 (B0 stepping) emulated on the CPU by rocjitsu
+# Run small-shape tests on gfx1250 emulated on the CPU by rocjitsu
 # (https://github.com/ROCm/rocm-systems/tree/develop/emulation/rocjitsu), so no GPU is needed.
 # `ci/run_queue.sh --queue emu` runs the items side by side; run directly, this script runs
 # them one after another.
+# Usage: rocjitsu.sh [b0|a0]. b0 (default) emulates the B0 stepping and runs gfx1250 code; a0 emulates
+# the A0 stepping, which ROCr reports as gfx1250-strict, and runs gfx1250-strict code.
 
 # CI installs only TE's PyTorch extension, although the image also has JAX
 export NVTE_FRAMEWORK=pytorch
@@ -16,10 +18,26 @@ DIR=`dirname $0`
 
 TEST_DIR=${TE_PATH}tests/pytorch
 
+STEPPING=${1:-b0}
+case $STEPPING in
+    b0)
+        ROCJITSU_ARCH=gfx1250
+        _cpp_build_dir=${TE_PATH}build/rocjitsu_cpp_tests
+        ;;
+    a0)
+        ROCJITSU_ARCH=gfx1250-strict
+        _cpp_build_dir=${TE_PATH}build/rocjitsu_cpp_tests_a0
+        ;;
+    *)
+        script_error "Unknown gfx1250 stepping $STEPPING"
+        exit 1
+        ;;
+esac
+
 # rocm-systems commit to build rocjitsu from; bump deliberately.
 : ${ROCJITSU_REF:=2673851a7dcc2ad76827fcc01b94412912fe7c8c}
 : ${ROCJITSU_HOME:=${TE_PATH}build/rocjitsu}
-: ${ROCJITSU_CPP_BUILD_DIR:=${TE_PATH}build/rocjitsu_cpp_tests}
+: ${ROCJITSU_CPP_BUILD_DIR:=$_cpp_build_dir}
 # Emulator threads per test process, gtest shards per C++ test group, timeout per process in seconds
 : ${ROCJITSU_CPU_BUDGET:=4}
 : ${ROCJITSU_SHARDS:=4}
@@ -27,6 +45,8 @@ TEST_DIR=${TE_PATH}tests/pytorch
 
 ROCJITSU=$ROCJITSU_HOME/build/tools/rocjitsu/rocjitsu
 B0_CONFIG=$ROCJITSU_HOME/gfx1250_mi455x.json
+# A0 is the B0 device with ASIC revision 0
+test $STEPPING = b0 && CONFIG=$B0_CONFIG || CONFIG=$ROCJITSU_HOME/gfx1250_mi455x_a0.json
 TEST_OPERATOR=$ROCJITSU_CPP_BUILD_DIR/operator/test_operator
 TEST_UTIL=$ROCJITSU_CPP_BUILD_DIR/util/test_util
 
@@ -86,12 +106,20 @@ build_rocjitsu() {
     echo "$ROCJITSU_REF" > "$ROCJITSU_HOME/ref"
 }
 
+# The A0 config is the B0 one with ASIC revision 0, from which ROCr reports the agent as gfx1250-strict
+write_a0_config() {
+    sed 's/"revision_id": 1,/"revision_id": 0,/' "$B0_CONFIG" > "$CONFIG" && grep -q '"revision_id": 0,' "$CONFIG"
+    rc=$?
+    test $rc -eq 0 || script_error "Failed to write the A0 rocjitsu config $CONFIG"
+    return $rc
+}
+
 build_cpp_tests() {
     mkdir -p "$ROCJITSU_CPP_BUILD_DIR"
     _log=$ROCJITSU_CPP_BUILD_DIR/te_ci_build.log
     (cd ${TE_PATH}tests/cpp &&
-        NVTE_ROCM_ARCH=gfx1250 cmake -GNinja -B"$ROCJITSU_CPP_BUILD_DIR" . &&
-        NVTE_ROCM_ARCH=gfx1250 cmake --build "$ROCJITSU_CPP_BUILD_DIR"
+        NVTE_ROCM_ARCH=$ROCJITSU_ARCH cmake -GNinja -B"$ROCJITSU_CPP_BUILD_DIR" . &&
+        NVTE_ROCM_ARCH=$ROCJITSU_ARCH cmake --build "$ROCJITSU_CPP_BUILD_DIR"
     ) > "$_log" 2>&1
     rc=$?
     if [ $rc -ne 0 ]; then
@@ -123,7 +151,7 @@ gtest_run() {
     fi
     out=`mktemp`
     GTEST_SHARD_INDEX=$2 GTEST_TOTAL_SHARDS=$3 \
-        timeout -k 60 $ROCJITSU_TIMEOUT "$ROCJITSU" --config "$B0_CONFIG" --cpu-thread-budget $ROCJITSU_CPU_BUDGET -- \
+        timeout -k 60 $ROCJITSU_TIMEOUT "$ROCJITSU" --config "$CONFIG" --cpu-thread-budget $ROCJITSU_CPU_BUDGET -- \
         "$4" --gtest_filter="$5" --gtest_brief=1 --gtest_color=no $junitxml 2>&1 | tee "$out"
     rc=${PIPESTATUS[0]}
     if [ $rc -ne 0 ]; then
@@ -148,7 +176,7 @@ cpp() {
     check_level $1 || return
     local shards=${4:-$ROCJITSU_SHARDS} test_binary=${5:-$TEST_OPERATOR} shard tag
     for shard in `seq 0 $((shards - 1))`; do
-        tag=cpp_$2.b0.$shard
+        tag=cpp_$2.$STEPPING.$shard
         check_test_filter $tag || continue
         if [ -n "$TE_CI_LIST_ITEMS" ]; then
             echo "TE_CI_ITEM $tag"
@@ -160,8 +188,8 @@ cpp() {
 
 # A pytest file on the emulated GPU. args: level test_file [pytest args...]
 py() {
-    TEST_LAUNCHER="timeout -k 60 $ROCJITSU_TIMEOUT $ROCJITSU --config $B0_CONFIG --cpu-thread-budget $ROCJITSU_CPU_BUDGET --" \
-        pytest_run b0 "" "$@"
+    TEST_LAUNCHER="timeout -k 60 $ROCJITSU_TIMEOUT $ROCJITSU --config $CONFIG --cpu-thread-budget $ROCJITSU_CPU_BUDGET --" \
+        pytest_run $STEPPING "" "$@"
 }
 
 run_test_config() {
@@ -189,6 +217,11 @@ run_test_config() {
     cpp 1 norm "OperatorTest/NormTestSuite.*"
     # TDM norm smoke test, also of FP8 with the transpose; the norm group's shapes take other kernels
     cpp 1 norm_tdm "RocmTdm/Norm*" 1
+    if [ $STEPPING = a0 ]; then
+        # The image's hipBLASLt and PyTorch carry no gfx1250-strict code: HipKittens GEMMs only, no pytest
+        cpp 1 gemm "OperatorTest/GEMMTestSuite.*xHK" 2
+        return
+    fi
     cpp 1 gemm "OperatorTest/GEMMTestSuite.*:OperatorTestFP8/FP8GEMMTestSuite.*"
     py 1 nvfp4/test_nvfp4_quantize_exact.py -k "not 1024 and not 2048 and not 8192"
     py 1 nvfp4/test_nvfp4_group_quantize.py -k "not 8192 and not 16384"
@@ -205,6 +238,8 @@ fi
 unset HIP_VISIBLE_DEVICES ROCR_VISIBLE_DEVICES CUDA_VISIBLE_DEVICES
 # Keep ROCr from loading its gfx1250 B0-to-A0 hotswap hook (opt-out in older releases such as the image's).
 export HSA_HOTSWAP_DISABLE=1 HSA_HOTSWAP_ENABLE=0
+# Report an A0 agent as gfx1250-strict, the default of current ROCr releases
+export HSA_DISABLE_GFX12_STRICT=0
 # The tests' CPU reference code (OpenMP, PyTorch) would otherwise start a thread per CPU in every item.
 : ${OMP_NUM_THREADS:=$ROCJITSU_CPU_BUDGET}
 export OMP_NUM_THREADS
@@ -213,6 +248,9 @@ export OMP_NUM_THREADS
 if check_setup_needed; then
     install_prerequisites
     build_rocjitsu || exit $?
+    if [ $STEPPING = a0 ]; then
+        write_a0_config || exit $?
+    fi
     build_cpp_tests || exit $?
     test -n "$TE_CI_SETUP_ONLY" && exit 0
 fi

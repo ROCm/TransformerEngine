@@ -29,14 +29,16 @@ import sys
 # of gating wrongly.
 SGPU_SUITES = ("examples", "torch", "jax", "core")
 MGPU_SUITES = ("torch-mgpu", "jax-mgpu")
-EMU_SUITES = ("gfx1250-emu",)
+EMU_SUITES = ("gfx1250-emu", "gfx1250-strict-emu")
 EVERYTHING = frozenset(SGPU_SUITES + MGPU_SUITES + EMU_SUITES)
 NOTHING = frozenset()
 
 TORCH = frozenset({"torch", "torch-mgpu"})
 JAX = frozenset({"jax", "jax-mgpu"})
-# ci/rocjitsu.sh runs C++ tests and a few PyTorch tests on an emulated gfx1250
+# ci/rocjitsu.sh runs C++ tests on emulated gfx1250 B0 and A0 (gfx1250-strict), and a few PyTorch
+# tests on B0 only
 EMU = frozenset(EMU_SUITES)
+EMU_TORCH = frozenset({"gfx1250-emu"})
 
 # (pattern, suites, why). First match wins, so a specific pattern must come
 # before the general one it carves out of. In a pattern, "**" matches across
@@ -90,10 +92,14 @@ RULES = [
     ("tests/pytorch/distributed/**", frozenset({"torch-mgpu"}), "PyTorch mGPU tests"),
     ("tests/pytorch/attention/*with_cp*", frozenset({"torch-mgpu"}), "PyTorch mGPU tests"),
     # The PyTorch tests ci/rocjitsu.sh runs, and the files they load from tests/pytorch
-    ("tests/pytorch/conftest.py", TORCH | EMU, "PyTorch test configuration"),
-    ("tests/pytorch/utils.py", TORCH | EMU, "PyTorch test helpers, used by an emulated test"),
-    ("tests/pytorch/nvfp4/**", TORCH | EMU, "PyTorch tests, also run on emulated gfx1250"),
-    ("tests/pytorch/attention/test_attention.py", TORCH | EMU, "PyTorch tests, one also emulated"),
+    ("tests/pytorch/conftest.py", TORCH | EMU_TORCH, "PyTorch test configuration"),
+    ("tests/pytorch/utils.py", TORCH | EMU_TORCH, "PyTorch test helpers, used by an emulated test"),
+    ("tests/pytorch/nvfp4/**", TORCH | EMU_TORCH, "PyTorch tests, also run on emulated gfx1250"),
+    (
+        "tests/pytorch/attention/test_attention.py",
+        TORCH | EMU_TORCH,
+        "PyTorch tests, one also emulated",
+    ),
     ("tests/pytorch/**", TORCH, "PyTorch tests and helpers"),
     ("tests/jax/test_distributed_*.py", frozenset({"jax-mgpu"}), "JAX mGPU tests"),
     ("tests/jax/**", JAX, "JAX tests and helpers"),
@@ -104,7 +110,7 @@ RULES = [
     ("examples/**", NOTHING, "not run by CI"),
     # Framework bindings. The examples suite runs the PyTorch and JAX MNIST and
     # encoder examples, so it follows either framework.
-    ("transformer_engine/pytorch/**", TORCH | EMU | {"examples"}, "PyTorch bindings"),
+    ("transformer_engine/pytorch/**", TORCH | EMU_TORCH | {"examples"}, "PyTorch bindings"),
     ("transformer_engine/debug/**", TORCH | {"examples"}, "PyTorch-only debug tools"),
     ("transformer_engine/jax/**", JAX | {"examples"}, "JAX bindings"),
     # Suite scripts

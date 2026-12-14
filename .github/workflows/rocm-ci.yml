@@ -168,6 +168,8 @@ jobs:
     with:
       use_ccache: true
       save_ccache: ${{ github.event_name != 'pull_request' }}
+      # gfx1250-strict only for the emulated A0 suite (gfx1250-strict-emu)
+      rocm_arch: gfx942,gfx950,gfx1250,gfx1250-strict
 
   sgpu_tests:
     name: sGPU Tests (${{ matrix.arch_label }})
@@ -552,8 +554,8 @@ jobs:
         if: always()
         run: docker rm -f te-runner || true
 
-  # gfx1250 emulated on the CPU by rocjitsu (ci/rocjitsu.sh), so this needs no GPU: it runs
-  # on the runner named by the repository variable TE_CPU_TEST_RUNNER, as one queue
+  # gfx1250 B0 and A0 (gfx1250-strict) emulated on the CPU by rocjitsu (ci/rocjitsu.sh), so this
+  # needs no GPU: it runs on the runner named by the repository variable TE_CPU_TEST_RUNNER, as one queue
   # (ci/run_queue.sh --queue emu) with an item per CPU slot.
   emu_tests:
     name: Emulated gfx1250 Tests
@@ -683,7 +685,10 @@ jobs:
         run: |
           echo "Results from attempt ${ATTEMPT} of this run." >> "$GITHUB_STEP_SUMMARY"
           command -v python3 >/dev/null 2>&1 || { echo "python3 not available; skipping report"; exit 0; }
-          python3 ci/junit_report.py "$TE_CI_DATA_DIR/test-results/gfx1250-emu" --title "Emulated gfx1250 (rocjitsu)"
+          for suite in gfx1250-emu gfx1250-strict-emu; do
+            [[ "${{ needs.scope.outputs.emu_suites }}" == *"$suite"* ]] || continue
+            python3 ci/junit_report.py "$TE_CI_DATA_DIR/test-results/$suite" --title "Emulated $suite (rocjitsu)"
+          done
           if [ -f "$TE_CI_DATA_DIR/test-results/logs/report/schedule.md" ]; then
             cat "$TE_CI_DATA_DIR/test-results/logs/report/schedule.md" >> "$GITHUB_STEP_SUMMARY"
           else

@@ -5,7 +5,7 @@ There are 5 executable scripts here:
 * `core.sh` - build and run tests/cpp unit tests
 * `jax.sh` - install prerequisites and run tests/jax framework integration tests
 * `pytorch.sh` - install prerequisites and run tests/pytorch framework integration tests
-* `rocjitsu.sh` - run a small-shape subset of tests/cpp and tests/pytorch on gfx1250 (MI455X) emulated on the CPU, see [below](#gfx1250-emulation)
+* `rocjitsu.sh` - run a small-shape subset of tests/cpp and tests/pytorch on gfx1250 (MI455X) emulated on the CPU, and of tests/cpp on gfx1250-strict (A0), see [below](#gfx1250-emulation)
 * `run_queue.sh` - run the scripts above as one work queue spread across the GPUs of the box; this is what CI runs
 
 The scripts return 0 in case of test success, and other values for testing errors. Logging is performed on standard output and error streams.
@@ -71,6 +71,7 @@ Pull requests run only the suites their changed paths can affect, by the rules i
 Emulation is three to five orders of magnitude slower than hardware, so test cases with large shapes are excluded (`LARGE_SHAPES` in the script). It cannot reveal timing-dependent hazards or hardware errata and says nothing about performance.
 * Each work item runs one emulator process: a shard of a C++ test group (`ROCJITSU_SHARDS` per group, default 4; TDM smoke tests such as `cpp_tdm` are one item each) or a pytest file. Tags are `cpp_<group>.b0.<shard>` and `<test_name>.b0`, after the emulated B0 stepping. All items are level 1, so every `TEST_LEVEL` runs them.
 * The groups run with TDM, except `cpp_mxfp8_notdm`, which runs the MXFP8 2D-scaling, GEMM-swizzled-scale, dequantize and multi-quantize tests with `NVTE_USE_TDM=0` to cover the generic kernels.
+* `rocjitsu.sh a0` (suite `gfx1250-strict-emu`) emulates the A0 stepping instead: the B0 device with ASIC revision 0, which ROCr reports as gfx1250-strict, so it runs the gfx1250-strict code objects of the CI wheel and of tests/cpp, built into `build/rocjitsu_cpp_tests_a0`. Its tags end in `.a0`. The CI image's hipBLASLt and PyTorch carry no gfx1250-strict code, so it runs the C++ groups with the HipKittens GEMM cases only (`*xHK`) and no pytest files.
 * `ROCJITSU_CPU_BUDGET` sets the emulator threads per process (default 4), and `OMP_NUM_THREADS` unless that is set; `ROCJITSU_TIMEOUT` sets the timeout per process in seconds (default 3600). A process can take up to about 4 GB of memory.
 
 ```sh
