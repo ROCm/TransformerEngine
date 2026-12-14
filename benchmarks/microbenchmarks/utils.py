@@ -382,9 +382,10 @@ def _kernel_times_ms(fn, warmup=100, iters=100, method=None, prepare=None, block
 # Tensile kernel names spell out every tuning parameter (~900 chars): keep them up to the
 # tile and matrix-instruction sizes, plus a checksum of the full name.
 _TENSILE_NAME_RE = re.compile(r"^(Cijk_.*?_MT\d+x\d+x\d+_MI\d+x\d+x\d+)_")
-# GEMM kernels of all backends, matched on the short name: hipBLASLt (Tensile Cijk_*, rocRoller
-# RR_GEMM_*), Triton, CK, HipKittens (micro_tk: blockwise FP8), FlyDSL and AITER.
-_GEMM_KERNEL_RE = re.compile(r"^Cijk_|gemm|matmul|gmm|wgrad|micro_tk", re.IGNORECASE)
+# GEMM kernels of all backends, matched on the short name: hipBLASLt (Tensile Cijk_*, its
+# hand-written Custom_Cijk_*, rocRoller RR_GEMM_*), Triton, CK, HipKittens (micro_tk: blockwise
+# FP8), FlyDSL and AITER.
+_GEMM_KERNEL_RE = re.compile(r"^(?:Custom_)?Cijk_|gemm|matmul|gmm|wgrad|micro_tk", re.IGNORECASE)
 # CK launches a kernel class through ck_tile::kentry<...>; its first sequence<M, N, K> is the block
 # tile. The profiler leaves some names mangled (sequenceIJLi<M>ELi<N>ELi<K>E).
 _CK_TILE_RE = re.compile(r"sequence<(\d+), (\d+), (\d+)>|8sequenceIJLi(\d+)ELi(\d+)ELi(\d+)E")
