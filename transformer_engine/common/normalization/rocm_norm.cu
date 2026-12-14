@@ -109,8 +109,8 @@ Fp8TransposeKernel fp8_transpose_kernel(const bool rms, const DType itype, const
   return kernel;
 }
 
-// Raises the dynamic LDS limit of kernel on the current device to at least smem. The limit never
-// drops: plans of all sizes share the kernel, and a cached plan may launch it with more LDS later.
+// Sets the dynamic LDS limit of kernel on the current device to the largest smem requested so far:
+// plans of all sizes share the kernel and may launch it later, with more LDS or on another device.
 void raise_dynamic_lds(const void *const kernel, const size_t smem) {
   static std::mutex &mutex = *new std::mutex;
   static auto &limits = *new std::map<std::pair<const void *, int>, size_t>;
