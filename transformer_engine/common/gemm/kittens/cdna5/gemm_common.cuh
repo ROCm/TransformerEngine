@@ -7,9 +7,11 @@
 
 #include "hip/hip_runtime.h"
 #include <algorithm>
-#include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
+#include <stdexcept>
+#include <string>
 #include <type_traits>
 #include <utility>
 #include "kittens.cuh"
@@ -36,6 +38,7 @@ constexpr int THREADS           = 128;
 constexpr int REDUCE_THREADS    = 256;
 constexpr int REDUCE_MAX_BLOCKS = 65536;
 constexpr int MAX_SPLITS        = 8;
+constexpr int SPLIT_CLUSTER     = MAX_SPLITS;
 constexpr int WS_ALIGN          = 256;
 constexpr int NUM_XCDS          = 8;
 constexpr int XCD_CHUNK         = 32;
@@ -43,11 +46,48 @@ constexpr int WGM               = 8;
 constexpr int STAGGER_U         = 64;
 constexpr int STAGGER_STEP      = 2;
 constexpr int CU_LDS_BYTES      = 320 * 1024;
+constexpr int MAX_TILE          = 256;
+constexpr int STAGE_PAD         = 16;
+constexpr int FRAG_ELEMS        = 16 * 16;
+
+#ifdef __gfx1250_strict__
+constexpr bool STRICT_ISA = true;
+#define KITTENS_CLUSTER_DIMS(X, Y, Z)
+#else
+constexpr bool STRICT_ISA = false;
+#define KITTENS_CLUSTER_DIMS(X, Y, Z) __cluster_dims__((X), (Y), (Z))
+#endif
 
 constexpr int STAGGER_KEY_N_MIN_K = 8192;
 
 __host__ __device__ __forceinline__ int stagger_shift(int key, int k_iters) {
     return k_iters < 3 ? 0 : key % STAGGER_U * STAGGER_STEP % (k_iters - 1);
+}
+
+template <typename StT>
+constexpr int stage_stride(int rows) {
+    return rows * int(sizeof(StT)) + STAGE_PAD;
+}
+
+template <typename StT>
+constexpr int stage_bytes(int rows, int cols) {
+    return cols * stage_stride<StT>(rows);
+}
+
+template <typename T>
+constexpr bool tile_offsets_fit_u32(int M) {
+    return M < int((uint64_t(1) << 32) / (MAX_TILE * sizeof(T)));
+}
+
+template <typename F>
+__host__ __device__ __forceinline__ decltype(auto) with_out_type(int dtype, F &&f) {
+    if (dtype == KITTENS_FLOAT32) {
+        return f(float{});
+    }
+    if (dtype == KITTENS_FLOAT16) {
+        return f(_Float16{});
+    }
+    return f(__bf16{});
 }
 
 template <int N, typename F>
@@ -60,6 +100,11 @@ __device__ __forceinline__ void static_for(F &&f) {
 template <typename T>
 __device__ __forceinline__ __attribute__((address_space(3))) T *lds_ptr(uint32_t addr) {
     return reinterpret_cast<__attribute__((address_space(3))) T *>(static_cast<uintptr_t>(addr));
+}
+
+template <typename T>
+__device__ __forceinline__ T *global_ptr(uint64_t addr) {
+    return (T *)reinterpret_cast<T __attribute__((address_space(1))) *>(addr);
 }
 
 template <typename T>
@@ -125,10 +170,8 @@ struct TileCoord {
     int z;
 };
 
-__device__ __forceinline__ TileCoord tile_of(int wg, int gx, int gy, int gz) {
+__device__ __forceinline__ int xcd_order(int wg, int nwg) {
     constexpr int BLOCK = NUM_XCDS * XCD_CHUNK;
-    const int plane = gx * gy;
-    const int nwg   = plane * gz;
     const int full  = nwg / BLOCK * BLOCK;
     const int xcd   = wg % NUM_XCDS;
     int id;
@@ -139,12 +182,21 @@ __device__ __forceinline__ TileCoord tile_of(int wg, int gx, int gy, int gz) {
         const int lo   = rest % NUM_XCDS;
         id = full + xcd * (rest / NUM_XCDS) + (xcd < lo ? xcd : lo) + (wg - full) / NUM_XCDS;
     }
+    return id;
+}
+
+__device__ __forceinline__ TileCoord tile_at(int id, int gx, int gy) {
+    const int plane = gx * gy;
     const int p     = id % plane;
     const int group = WGM * gx;
     const int n0    = p / group * WGM;
     const int r     = p % group;
     const int w     = gy - n0 < WGM ? gy - n0 : WGM;
     return TileCoord{r / w, n0 + r % w, id / plane};
+}
+
+__device__ __forceinline__ TileCoord tile_of(int wg, int gx, int gy, int gz) {
+    return tile_at(xcd_order(wg, gx * gy * gz), gx, gy);
 }
 
 __device__ __forceinline__ TileCoord workgroup_tile() {
@@ -443,7 +495,7 @@ __device__ __forceinline__ v8f frag8(const RT &t) {
 template <int FM, int FN, typename ACC>
 __device__ __forceinline__ void store_partials(float *ws, const ACC &acc, int row0, int col0, int M, bool edge,
                                                int m_rem, int n_rem) {
-    const bool small = M < (1 << 22);
+    const bool small = tile_offsets_fit_u32<float>(M);
 #pragma unroll
     for (int i = 0; i < FM; i++) {
 #pragma unroll
@@ -458,6 +510,66 @@ __device__ __forceinline__ void store_partials(float *ws, const ACC &acc, int ro
     }
 }
 
+template <int FM, int FN>
+__device__ __forceinline__ float *slice_frags(float *ws, size_t slice) {
+    return ws + (slice * (THREADS / 32) + warpid_uniform()) * (FM * FN * FRAG_ELEMS) + kittens::laneid() * 8;
+}
+
+template <int FM, int FN, typename ACC>
+__device__ __forceinline__ void store_slice(float *dst, const ACC &acc) {
+#pragma unroll
+    for (int i = 0; i < FM; i++) {
+#pragma unroll
+        for (int j = 0; j < FN; j++) {
+            *reinterpret_cast<v8f *>(dst + (i * FN + j) * FRAG_ELEMS) = frag8(acc.tiles[i][j]);
+        }
+    }
+}
+
+template <int FM, int FN, typename ACC>
+__device__ __forceinline__ void add_slice(ACC &acc, const float *src) {
+    constexpr int BATCH = FM * FN < 32 ? FM * FN : 32;
+    static_for<FM * FN / BATCH>([&](auto B) {
+        constexpr int f0 = decltype(B)::value * BATCH;
+        v8f part[BATCH];
+#pragma unroll
+        for (int f = 0; f < BATCH; f++) {
+            part[f] = *reinterpret_cast<const v8f *>(src + (f0 + f) * FRAG_ELEMS);
+        }
+#pragma unroll
+        for (int f = 0; f < BATCH; f++) {
+            *reinterpret_cast<v8f *>(acc.tiles[(f0 + f) / FN][(f0 + f) % FN].data) += part[f];
+        }
+        kittens::sched::compiler_fence();
+    });
+}
+
+__device__ __forceinline__ void cluster_rendezvous() {
+    kittens::sync::sync();
+    if (warpid_uniform() == 0) {
+        kittens::cluster::arrive();
+    }
+    kittens::cluster::wait();
+}
+
+template <int FM, int FN, typename ACC>
+__device__ __forceinline__ bool reduce_slices(float *ws, int slice, int splits, ACC &acc) {
+    if (slice > 0) {
+        store_slice<FM, FN>(slice_frags<FM, FN>(ws, slice - 1), acc);
+        kittens::sync::wait_store<0>();
+    }
+    kittens::sched::compiler_fence();
+    cluster_rendezvous();
+    kittens::sched::compiler_fence();
+    if (slice > 0) {
+        return false;
+    }
+    for (int z = 1; z < splits; z++) {
+        add_slice<FM, FN>(acc, slice_frags<FM, FN>(ws, z - 1));
+    }
+    return true;
+}
+
 template <int FM, int FN, int BR, typename StT, typename ACC>
 __device__ __forceinline__ void stage_acc(uint32_t lds, const ACC &acc, int row0, int col0, float alpha, bool scale) {
     auto stage = [&](auto SCALE) {
@@ -465,7 +577,7 @@ __device__ __forceinline__ void stage_acc(uint32_t lds, const ACC &acc, int row0
         for (int i = 0; i < FM; i++) {
 #pragma unroll
             for (int j = 0; j < FN; j++) {
-                const uint32_t addr = lds + (col0 + 16 * j) * (BR * sizeof(StT) + 16) + (row0 + 16 * i) * sizeof(StT);
+                const uint32_t addr = lds + (col0 + 16 * j) * stage_stride<StT>(BR) + (row0 + 16 * i) * sizeof(StT);
                 v8f v = frag8(acc.tiles[i][j]);
                 if constexpr (decltype(SCALE)::value) {
                     v = v * alpha;
@@ -489,7 +601,7 @@ __device__ __forceinline__ void gemm_epilogue(uint32_t lds0, OutT *__restrict__ 
     constexpr bool PLAIN    = !std::is_same_v<StT, float>;
     constexpr bool HAS_BIAS = EPILOGUE == GemmEpilogue::BIAS || EPILOGUE == GemmEpilogue::GELU_AUX_BIAS;
     constexpr bool HAS_GELU = EPILOGUE == GemmEpilogue::GELU_AUX || EPILOGUE == GemmEpilogue::GELU_AUX_BIAS;
-    constexpr int STRIDE      = BLOCK_ROW * sizeof(StT) + 16;
+    constexpr int STRIDE      = stage_stride<StT>(BLOCK_ROW);
     constexpr int ROW_CHUNKS  = BLOCK_ROW / 8;
     constexpr int UNROLL      = HAS_GELU || EPILOGUE == GemmEpilogue::DGELU || EDGE ? 1 : 4;
     constexpr int NUM_THREADS = EPI_THREADS;
@@ -541,16 +653,21 @@ __device__ __forceinline__ void gemm_epilogue(uint32_t lds0, OutT *__restrict__ 
     }
 }
 
-template <int STRIDE, typename OutT>
+template <int STRIDE, int BR = 256, typename OutT>
 __device__ __forceinline__ void w4_copy_out(uint32_t lds0, OutT *d, int M, int m_tile, int n_tile) {
     constexpr int ROW_CHUNKS = 32;
     constexpr int CPI        = THREADS / ROW_CHUNKS;
     constexpr int NB         = 8;
     constexpr int BATCHES    = 256 / CPI / NB;
-    static_assert(sizeof(OutT) == 2 && BATCHES * NB * CPI == 256);
+    static_assert(sizeof(OutT) == 2 && BATCHES * NB * CPI == 256 && BR % 8 == 0 && BR <= 8 * ROW_CHUNKS);
     const int m8 = threadIdx.x % ROW_CHUNKS;
     const int c0 = threadIdx.x / ROW_CHUNKS;
-    char *base = reinterpret_cast<char *>(d + (size_t(n_tile) * 256 * M + size_t(m_tile) * 256));
+    if constexpr (BR < 8 * ROW_CHUNKS) {
+        if (m8 >= BR / 8) {
+            return;
+        }
+    }
+    char *base = reinterpret_cast<char *>(d + (size_t(n_tile) * 256 * M + size_t(m_tile) * BR));
     const uint32_t off0 = (uint32_t(c0) * uint32_t(M) + uint32_t(m8) * 8) * 2;
     const uint32_t step = uint32_t(CPI) * uint32_t(M) * 2;
     const uint32_t src0 = lds0 + c0 * STRIDE + m8 * 16;
@@ -589,10 +706,10 @@ __device__ __forceinline__ void staged_epilogue(uint32_t lds0, const ACC &acc, i
             lds0, d, bias, aux, alpha, beta, M, N, m_tile, n_tile);
         return;
     }
-    if constexpr (BR == 256 && BC == 256 && EPILOGUE == GemmEpilogue::DEFAULT && !ACCUMULATE &&
-                  std::is_same_v<StT, OutT> && sizeof(OutT) == 2) {
-        if (M < (1 << 23)) {
-            w4_copy_out<BR * sizeof(StT) + 16>(lds0, d, M, m_tile, n_tile);
+    if constexpr (BC == 256 && EPILOGUE == GemmEpilogue::DEFAULT && !ACCUMULATE && std::is_same_v<StT, OutT> &&
+                  sizeof(OutT) == 2) {
+        if (tile_offsets_fit_u32<OutT>(M)) {
+            w4_copy_out<stage_stride<StT>(BR), BR>(lds0, d, M, m_tile, n_tile);
             return;
         }
     }
@@ -628,30 +745,33 @@ splitk_reduce_kernel(const float *__restrict__ ws, OutT *__restrict__ D, float a
     }
 }
 
-template <typename... KArgs, typename... Args>
-static void launch_kernel(void (*kernel)(KArgs...), dim3 grid, int lds, hipStream_t stream, Args &&...args) {
-    hipFuncSetAttribute(reinterpret_cast<const void *>(kernel), hipFuncAttributeMaxDynamicSharedMemorySize, lds);
-    hipLaunchKernelGGL(kernel, grid, dim3(THREADS), lds, stream, std::forward<Args>(args)...);
+static void check_hip(hipError_t status, const char *call) {
+    if (status != hipSuccess) {
+        throw std::runtime_error(std::string("HipKittens GEMM: ") + call + " failed: " + hipGetErrorString(status));
+    }
+}
+
+template <typename... KArgs>
+static void launch_kernel(void (*kernel)(KArgs...), dim3 grid, int threads, int lds, hipStream_t stream,
+                          std::type_identity_t<KArgs>... args) {
+    const void *fn = reinterpret_cast<const void *>(kernel);
+    void *argv[]   = {const_cast<void *>(static_cast<const void *>(&args))...};
+    if (lds > 0) {
+        check_hip(hipFuncSetAttribute(fn, hipFuncAttributeMaxDynamicSharedMemorySize, lds), "hipFuncSetAttribute");
+    }
+    check_hip(hipLaunchKernel(fn, grid, dim3(threads), argv, lds, stream), "hipLaunchKernel");
 }
 
 template <typename Args>
 static void launch_reduce(const Args &args, const void *workspace, int splits) {
-    auto launch = [&](auto out) {
+    with_out_type(args.out_dtype, [&](auto out) {
         using OutT          = decltype(out);
         const size_t mn     = size_t(args.M) * args.N;
         const size_t blocks = std::min<size_t>((mn / 8 + REDUCE_THREADS - 1) / REDUCE_THREADS, REDUCE_MAX_BLOCKS);
         const auto kernel = args.beta != 0.f ? splitk_reduce_kernel<OutT, true> : splitk_reduce_kernel<OutT, false>;
-        hipLaunchKernelGGL(kernel, dim3(blocks), dim3(REDUCE_THREADS), 0, args.stream,
-                           static_cast<const float *>(workspace), static_cast<OutT *>(args.C), args.alpha, args.beta,
-                           mn, splits);
-    };
-    if (args.out_dtype == KITTENS_FLOAT32) {
-        launch(float{});
-    } else if (args.out_dtype == KITTENS_FLOAT16) {
-        launch(_Float16{});
-    } else {
-        launch(__bf16{});
-    }
+        launch_kernel(kernel, dim3(blocks), REDUCE_THREADS, 0, args.stream, static_cast<const float *>(workspace),
+                      static_cast<OutT *>(args.C), args.alpha, args.beta, mn, splits);
+    });
 }
 
 template <typename... P>
@@ -672,8 +792,11 @@ template <typename Args>
 static bool plan_gemm(const Args &args, GemmPlan *plan) {
     const bool bias = args.bias != nullptr;
     const bool aux  = args.aux_gelu != nullptr;
-    if ((bias && aux && args.bias_dtype != args.aux_dtype) || (args.grad && bias && aux)) {
-        return false;
+    if (bias && aux && args.bias_dtype != args.aux_dtype) {
+        return kittens_decline(args, "bias and GELU aux dtypes differ");
+    }
+    if (args.grad && bias && aux) {
+        return kittens_decline(args, "grad epilogue with both bias and GELU aux");
     }
     GemmEpilogue epilogue = GemmEpilogue::DEFAULT;
     if (args.grad) {
@@ -690,58 +813,72 @@ static bool plan_gemm(const Args &args, GemmPlan *plan) {
     return true;
 }
 
-struct TileModel {
+static bool strict_device() {
+    return transformer_engine::cuda::sm_arch_name().find("-strict") != std::string::npos;
+}
+
+static bool reduced_cus(int cu_count) {
+    return cu_count < transformer_engine::cuda::sm_count();
+}
+
+struct TileShape {
     int bm;
     int bn;
-    int occ;
-    int max_split;
-    double tc;
-    double tb;
-    double f;
+    int wgs_per_cu;
+    int min_k_per_split = 0;
+    bool fill_cus       = false;
 };
-struct TileCosts {
-    double f2;
-    double sa;
-    double sb;
-    int split_round_kb;
+struct SplitRule {
+    int min_k_per_split;
+    int launch_k;
+    int reduce_k_per_cu;
+    int cluster = 0;
 };
 
-template <size_t NT, size_t NS>
-static void plan_tile(const TileModel (&tiles)[NT], const int (&splits)[NS], const TileCosts &k, int block_k,
-                      int M, int N, int K, int cu_count, GemmPlan *plan) {
-    const int cu         = std::max(cu_count, 1);
-    const int nb         = kittens::ceil_div(K, block_k);
-    const size_t part    = size_t(M) * N * sizeof(float);
-    const int max_splits = M % 8 == 0 ? int(std::min<size_t>(plan->workspace_size / part, MAX_SPLITS)) : 1;
-    double best = 0;
-    for (const TileModel &c : tiles) {
-        for (int s : splits) {
-            if (s > c.max_split || (s > 1 && (s > K / block_k || s > max_splits))) {
-                continue;
+constexpr SplitRule NO_SPLIT = {std::numeric_limits<int>::max(), 0, 0};
+
+template <size_t NT>
+static void plan_tile(const TileShape (&tiles)[NT], const SplitRule &rule, int M, int N, int K, int cu_count,
+                      GemmPlan *plan) {
+    const int cu      = std::max(cu_count, 1);
+    const size_t part = size_t(M) * N * sizeof(float);
+    auto slots = [&](const TileShape &c) { return int64_t(cu) * c.wgs_per_cu; };
+    auto wgs   = [&](const TileShape &c) { return int64_t(kittens::ceil_div(M, c.bm)) * kittens::ceil_div(N, c.bn); };
+    int64_t filled = 0;
+    int splits     = 1;
+    bool roomy     = false;
+    for (const TileShape &c : tiles) {
+        const int min_k  = std::max(rule.min_k_per_split, c.min_k_per_split);
+        const size_t fit = std::min<size_t>(plan->workspace_size / part, K / min_k);
+        int64_t s        = M % 8 == 0 ? std::min<int64_t>({cu / wgs(c), int64_t(fit), MAX_SPLITS}) : 1;
+        if (rule.cluster > 0) {
+            const size_t slice = size_t(wgs(c)) * c.bm * c.bn * sizeof(float);
+            while (s > 1 && (rule.cluster % s != 0 || (s - 1) * slice > plan->workspace_size)) {
+                s--;
             }
-            const double wgs = double(kittens::ceil_div(M, c.bm)) * kittens::ceil_div(N, c.bn) * s;
-            const int kb     = kittens::ceil_div(nb, s);
-            if (s > 1 && wgs > double(c.occ) * cu && kb < k.split_round_kb) {
-                continue;
-            }
-            auto wg_time = [&](double act, double share) {
-                return kb * std::max(share * c.tc, c.tb * act) + share * c.f;
-            };
-            const double slots  = double(cu) * c.occ;
-            const double rounds = std::ceil(wgs / slots);
-            const double last   = wgs - (rounds - 1) * slots;
-            const double full   = c.occ == 2 ? wg_time(2.0, 2.0 * k.f2) : wg_time(1.0, 1.0);
-            const double tail   = last > cu ? wg_time(last / cu, 2.0 * k.f2) : wg_time(last / cu, 1.0);
-            double time = (rounds - 1) * full + tail;
-            if (s > 1) {
-                time += k.sa * s * double(M) * N / cu + k.sb;
-            }
-            if (best == 0 || time < best) {
-                best         = time;
-                plan->bm     = c.bm;
-                plan->bn     = c.bn;
-                plan->splits = s;
-            }
+        }
+        const bool wide = rule.cluster > 0 && s > 1 && K / s >= 2 * rule.min_k_per_split;
+        if (s > 1 && (wgs(c) * s > filled || (wgs(c) * s == filled && wide && !roomy))) {
+            filled   = wgs(c) * s;
+            roomy    = wide;
+            splits   = int(s);
+            plan->bm = c.bm;
+            plan->bn = c.bn;
+        }
+    }
+    const int64_t cu_area  = int64_t(cu) * tiles[0].bm * tiles[0].bn;
+    const int64_t reduce_k = rule.launch_k + rule.reduce_k_per_cu * splits * int64_t(M) * N / cu_area;
+    if (splits > 1 && K - kittens::ceil_div(K, splits) >= reduce_k) {
+        plan->splits = splits;
+        return;
+    }
+    plan->bm     = tiles[0].bm;
+    plan->bn     = tiles[0].bn;
+    plan->splits = 1;
+    for (const TileShape &c : tiles) {
+        if (c.bm == c.bn || c.fill_cus ? wgs(c) <= slots(c) : wgs(c) < slots(c)) {
+            plan->bm = c.bm;
+            plan->bn = c.bn;
         }
     }
 }

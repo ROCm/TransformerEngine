@@ -1997,11 +1997,18 @@ static bool grouped_mxfp8_wgrad(const void *const *A_array, const void *const *B
 class MXFP8GemmCdna4 final : public MXFP8GemmBackend {
  public:
     bool gemm(const MXFP8GemmArgs &args) override {
+        if (args.alpha != 1.0f) {
+            return kittens_decline(args, "alpha != 1 is not implemented on gfx950");
+        }
+        if (args.grad && (args.bias != nullptr || args.aux_gelu != nullptr)) {
+            return kittens_decline(args, "grad epilogues (bias-grad, DGELU) are not implemented on gfx950");
+        }
         return mxfp8_gemm(args.A, args.B, args.C, args.scale_A, args.scale_B,
                           args.M, args.N, args.K, args.transa, args.transb,
                           args.a_dtype, args.b_dtype, args.bias, args.bias_dtype,
                           args.aux_gelu, args.out_dtype, args.aux_dtype, args.beta,
-                          args.workspace, args.workspace_size, args.stream);
+                          args.workspace, args.workspace_size, args.stream) ||
+               kittens_decline(args, "shape, layout or workspace size not supported on gfx950");
     }
 
     bool grouped_gemm(const MXFP8GroupedGemmArgs &args) override {

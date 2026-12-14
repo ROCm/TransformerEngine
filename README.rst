@@ -362,11 +362,20 @@ When built with USE_HIPKITTENS_GEMM (default ON), TE has HipKittens kernels for 
 GEMMs that the HipKittens kernels do not support run on hipBLASLt.
 To select the backend, use NVTE_ROCM_USE_HIPBLASLT environment variable which can take the following values:
 
-* 0 - use HipKittens where supported;
-* 1 - use hipBLASLt. hipBLASLt does not support MXFP8 GEMMs with bias, and on gfx1250 also not MXFP8 GEMMs that accumulate into their output in NN or NT layout, such as wgrad with fused accumulation into main_grad.
+* 0 - use HipKittens where supported (default);
+* 1 - use hipBLASLt. hipBLASLt does not support MXFP8 GEMMs with bias, and on gfx1250 also not MXFP8 GEMMs that accumulate into their output in NN or NT layout (such as wgrad with fused accumulation into main_grad), nor BF16 and FP16 GEMMs with a fused GELU (forward TN) or dGELU (backward NN) epilogue.
 
-The default is 0 for MXFP8 GEMMs and 1 for BF16 and FP16 GEMMs. On gfx1250, GEMMs that hipBLASLt does not support use HipKittens even with 1.
+On gfx1250, GEMMs that hipBLASLt does not support use HipKittens even with 1. A GEMM that neither backend supports raises an error that names the GEMM and the limitation of each backend.
 NVTE_ROCM_USE_HIPBLASLT_MXFP8 is deprecated; NVTE_ROCM_USE_HIPBLASLT_MXFP8=1 is equivalent to NVTE_ROCM_USE_HIPBLASLT=1.
+With NVTE_LOG_GEMM_CONFIG=1, TE prints one ``[GEMM] backend=hipkittens|hipblaslt`` line per dense GEMM, with the kernel that HipKittens launched (tile, split-K count, persistent, multicast) or the reason why the GEMM runs on hipBLASLt.
+
+The gfx1250 HipKittens kernels support the TN, NN and NT layouts with alpha and with accumulation into the output, for these combinations:
+
+* BF16 and FP16 (both operands of the same type): output of the input type or FP32. Forward bias in every layout (together with accumulation only in TN with an output of the input type); GELU with optional bias in TN, dGELU in NN and bias gradient in NT. The GELU and dGELU epilogues do not support accumulation or FP32 output.
+* MXFP8: output BF16, FP16 or FP32 (K a multiple of 32, M and N of 16). Forward bias in every layout (with accumulation only in TN); GELU with optional bias in TN without accumulation. No backward (grad) epilogues.
+
+On gfx1250 every MXFP8 GEMM, on either backend, requires both operands to carry scales pre-swizzled for the GEMM.
+The HipKittens kernels require 16-byte aligned data pointers. A GEMM that is given fewer CUs than the device has (math_sm_count) does not use the split-K and multicast kernels. Split-K is used only if it fits the workspace passed to the GEMM, so the kernel choice (and the rounding of the result) can depend on the workspace size.
 hipBLASLt algorithm selection (TE_HIPBLASLT_ALGO_LOAD and TE_HIPBLASLT_ALGO_SAVE) only applies to GEMMs that run on hipBLASLt.
 
 MXFP4 GEMM support on ROCm (gfx95x only)

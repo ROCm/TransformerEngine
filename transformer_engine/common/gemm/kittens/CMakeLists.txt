@@ -96,13 +96,20 @@ else()
     set(_rocm_version "")
     if(EXISTS "${ROCM_PATH}/.info/version")
         file(READ "${ROCM_PATH}/.info/version" _rocm_version)
-        string(REGEX MATCH "^[0-9]+\\.[0-9]+" _rocm_version "${_rocm_version}")
+    else()
+        find_package(rocm-core QUIET PATHS "${ROCM_PATH}" NO_DEFAULT_PATH)
+        set(_rocm_version "${rocm-core_VERSION}")
     endif()
+    string(REGEX MATCH "^[0-9]+\\.[0-9]+" _rocm_version "${_rocm_version}")
     if(_rocm_version VERSION_EQUAL 10.3)
         list(APPEND _cdna5_source_flags cdna5/mxfp8_gemm.cpp
              "-mllvm -amdgpu-enable-pre-ra-optimizations=0")
         message(STATUS "HipKittens: ROCm ${_rocm_version}, building cdna5/mxfp8_gemm.cpp without "
                        "pre-RA optimizations (they make its gfx1250-strict kernels spill VGPRs)")
+    elseif(NOT _rocm_version AND "gfx1250-strict" IN_LIST _kittens_enabled_archs)
+        message(WARNING "HipKittens: ROCm version not found under ${ROCM_PATH}; cdna5/mxfp8_gemm.cpp "
+                        "is built with pre-RA optimizations, which make its gfx1250-strict kernels "
+                        "spill VGPRs on ROCm 10.3")
     endif()
 
     kittens_add_arch(TAG cdna5 GFX gfx1250 gfx1250-strict

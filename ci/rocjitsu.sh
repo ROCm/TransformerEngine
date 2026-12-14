@@ -33,6 +33,9 @@ TEST_UTIL=$ROCJITSU_CPP_BUILD_DIR/util/test_util
 # Shapes that take minutes per test case under emulation, as they appear in gtest names.
 LARGE_SHAPES="*8192X7168*:*2048X12288*:*256X65536*:*65536X*:*4096X13312*:*1024X16384*:*X768X6144X*"
 LARGE_SHAPES="$LARGE_SHAPES:*X16384X1616*:*32X1481X677*:*2304x768x4096*:*768x3072x4096*:*768x768x4096*"
+LARGE_SHAPES="$LARGE_SHAPES:*4096x16384x4096*:*4112x512x4112*:*2064x16416x768*:*4096x8224x2048*"
+# HipKittens GEMM cases are named after the kernel path, not the shape
+LARGE_SHAPES="$LARGE_SHAPES:OperatorTestHK/*Large:OperatorTestHK/HkEpilogueGEMMTestSuite.*/SplitKAlphaAccumulate"
 
 install_prerequisites() {
     # The CI image carries no gfx1250 device code for the ROCm libraries and PyTorch.
@@ -177,6 +180,13 @@ run_test_config() {
     FP8="OperatorTest/CTTestSuite.*:OperatorTest/CastTestSuite.*:OperatorTest/CTDBias*:OperatorTest/CastDBias*"
     FP8="$FP8:OperatorTest/CTCSTestSuite.*:OperatorTest/CastCSTestSuite.*:OperatorTest/MultiCastTranspose*"
     FP8="$FP8:OperatorTest/TTestSuite.*:OperatorTest/TTestSuiteND.*"
+    # HipKittens gfx1250 GEMMs beyond the GEMMTestSuite *xHK cases of the gemm group: MXFP8, the
+    # epilogues, split-K, multicast, the persistent kernel and every tile, on small shapes.
+    HK_GEMM="OperatorTestMXFP8/DqGEMMTestSuite.*xHK:OperatorTestHK/HkEpilogueGEMMTestSuite.Testbf16xbf16/*"
+    HK_GEMM="$HK_GEMM:OperatorTestHK/HkMxfp8GEMMTestSuite.*:OperatorTestHK/HkDeclineGEMMTestSuite.*"
+    # FP16 shares the BF16 kernels: the epilogues and one case per kernel variant are enough
+    HK_FP16="OperatorTestHK/HkEpilogueGEMMTestSuite.Testfp16xfp16"
+    HK_GEMM="$HK_GEMM:$HK_FP16/BiasGradAccumulateFp32:$HK_FP16/AlphaDGelu:$HK_FP16/SplitK2:$HK_FP16/Persistent"
 
     # TDM load/store smoke test; the operator groups run the TDM kernels
     cpp 1 tdm "RocmTdmTest/*" 1 "$TEST_UTIL"
@@ -190,6 +200,7 @@ run_test_config() {
     # TDM norm smoke test, also of FP8 with the transpose; the norm group's shapes take other kernels
     cpp 1 norm_tdm "RocmTdm/Norm*" 1
     cpp 1 gemm "OperatorTest/GEMMTestSuite.*:OperatorTestFP8/FP8GEMMTestSuite.*"
+    cpp 1 hk_gemm "$HK_GEMM" 2
     py 1 nvfp4/test_nvfp4_quantize_exact.py -k "not 1024 and not 2048 and not 8192"
     py 1 nvfp4/test_nvfp4_group_quantize.py -k "not 8192 and not 16384"
     py 1 attention/test_attention.py -k rocjitsu_smoke_test

@@ -52,8 +52,8 @@ BENCHMARK_LABEL = "GEMM"
 RECIPES = build_recipes()
 
 # Env recipes to force a dense-GEMM kernel backend (None unsets the var). Per the
-# dispatch: bf16 defaults to hipBLASLt; Triton is NVTE_GEMM_BACKEND=TRITON (PR #676,
-# unified selector) or the legacy NVTE_USE_GEMM_TRITON=1 toggle (PR #667), resolved
+# dispatch: bf16 defaults to hipBLASLt (HipKittens on gfx1250); Triton is NVTE_GEMM_BACKEND=TRITON
+# (PR #676, unified selector) or the legacy NVTE_USE_GEMM_TRITON=1 toggle (PR #667), resolved
 # per build by _triton_gemm_env. mxfp8 defaults to HipKittens; NVTE_ROCM_USE_HIPBLASLT
 # (rocm_gemm.cu) selects hipBLASLt (1) or HipKittens (0) for mxfp8 and, on gfx1250, bf16
 # (legacy NVTE_ROCM_USE_HIPBLASLT_MXFP8=1 forces hipBLASLt). fp8 has a single backend.

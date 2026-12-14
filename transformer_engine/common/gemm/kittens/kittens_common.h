@@ -100,7 +100,16 @@ inline void kittens_blockwise_fp8_gemm(
     backend->run(args);
 }
 
-struct MXFP8GemmArgs {
+struct KittensGemmInfo {
+    const char *decline = nullptr;
+    int tile_m          = 0;
+    int tile_n          = 0;
+    int splits          = 1;
+    bool persistent     = false;
+    bool multicast      = false;
+};
+
+struct DenseGemmArgs {
     const void *A;
     const void *B;
     void *C;
@@ -119,7 +128,16 @@ struct MXFP8GemmArgs {
     void *workspace;
     size_t workspace_size;
     hipStream_t stream;
+    KittensGemmInfo *info;
 };
+
+using MXFP8GemmArgs = DenseGemmArgs;
+using Bf16GemmArgs  = DenseGemmArgs;
+
+inline bool kittens_decline(const DenseGemmArgs &args, const char *reason) {
+    args.info->decline = reason;
+    return false;
+}
 
 struct MXFP8GroupedGemmArgs {
     const void *const *A_array;
@@ -158,8 +176,8 @@ class MXFP8GemmBackend {
  public:
     virtual ~MXFP8GemmBackend() = default;
     virtual bool gemm(const MXFP8GemmArgs &args) = 0;
-    virtual bool grouped_gemm(const MXFP8GroupedGemmArgs &args) = 0;
-    virtual bool grouped_wgrad(const MXFP8WgradArgs &args) = 0;
+    virtual bool grouped_gemm(const MXFP8GroupedGemmArgs &) { return false; }
+    virtual bool grouped_wgrad(const MXFP8WgradArgs &) { return false; }
 
     static MXFP8GemmBackend *get() {
         return get_for_arch(transformer_engine::cuda::sm_arch());
@@ -183,16 +201,20 @@ inline bool kittens_mxfp8_gemm(
     void *aux_gelu, int out_dtype, int aux_dtype,
     bool grad, float alpha, float beta, int cu_count,
     void *workspace, size_t workspace_size,
-    hipStream_t stream) {
+    hipStream_t stream, KittensGemmInfo *info = nullptr) {
+    KittensGemmInfo local;
+    info  = info != nullptr ? info : &local;
+    *info = KittensGemmInfo{};
     MXFP8GemmBackend *backend = MXFP8GemmBackend::get();
     if (backend == nullptr) {
+        info->decline = "no HipKittens MXFP8 GEMM backend for this GPU arch";
         return false;
     }
 
     MXFP8GemmArgs args{
         A, B, C, scale_A, scale_B, M, N, K, transa, transb,
         a_dtype, b_dtype, bias, bias_dtype, aux_gelu, out_dtype, aux_dtype,
-        grad, alpha, beta, cu_count, workspace, workspace_size, stream};
+        grad, alpha, beta, cu_count, workspace, workspace_size, stream, info};
     return backend->gemm(args);
 }
 
@@ -233,25 +255,6 @@ inline bool kittens_grouped_mxfp8_wgrad(
     return backend->grouped_wgrad(args);
 }
 
-struct Bf16GemmArgs {
-    const void *A;
-    const void *B;
-    void *C;
-    int M, N, K;
-    bool transa, transb;
-    int a_dtype, b_dtype;
-    const void *bias;
-    int bias_dtype;
-    void *aux_gelu;
-    int out_dtype, aux_dtype;
-    bool grad;
-    float alpha, beta;
-    int cu_count;
-    void *workspace;
-    size_t workspace_size;
-    hipStream_t stream;
-};
-
 class Bf16GemmBackend {
  public:
     virtual ~Bf16GemmBackend() = default;
@@ -277,15 +280,19 @@ inline bool kittens_bf16_gemm(
     void *aux_gelu, int out_dtype, int aux_dtype,
     bool grad, float alpha, float beta, int cu_count,
     void *workspace, size_t workspace_size,
-    hipStream_t stream) {
+    hipStream_t stream, KittensGemmInfo *info = nullptr) {
+    KittensGemmInfo local;
+    info  = info != nullptr ? info : &local;
+    *info = KittensGemmInfo{};
     Bf16GemmBackend *backend = Bf16GemmBackend::get();
     if (backend == nullptr) {
+        info->decline = "no HipKittens BF16/FP16 GEMM backend for this GPU arch";
         return false;
     }
 
     Bf16GemmArgs args{
-        A, B, C, M, N, K, transa, transb, a_dtype, b_dtype,
+        A, B, C, nullptr, nullptr, M, N, K, transa, transb, a_dtype, b_dtype,
         bias, bias_dtype, aux_gelu, out_dtype, aux_dtype,
-        grad, alpha, beta, cu_count, workspace, workspace_size, stream};
+        grad, alpha, beta, cu_count, workspace, workspace_size, stream, info};
     return backend->gemm(args);
 }
