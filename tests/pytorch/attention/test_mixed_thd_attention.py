@@ -53,6 +53,12 @@ def _make_policies(policy_specs):
     ]
 
 
+def _require_flash_attention():
+    fa_utils = dpa_module.FlashAttentionUtils
+    if not (fa_utils.is_installed or fa_utils.v3_is_installed or fa_utils.v4_is_installed):
+        pytest.skip("FlashAttention is not installed.")
+
+
 @pytest.mark.parametrize("module_type", ("multihead_attention", "transformer_layer"))
 def test_thd_attention_policies_plumbed_through_attention_layers(module_type):
     """MHA and TransformerLayer should pass mixed THD policies to DPA."""
@@ -486,6 +492,7 @@ def test_thd_mask_type_runtime_dispatch_uses_backend_selection(monkeypatch):
 
 def test_thd_mask_type_runtime_dispatch_caches_backend_selection(monkeypatch):
     """Repeated mixed-policy forwards should reuse backend-selection results."""
+    _require_flash_attention()
     monkeypatch.setenv("NVTE_FLASH_ATTN", "1")
     monkeypatch.setenv("NVTE_FUSED_ATTN", "0")
     monkeypatch.setenv("NVTE_UNFUSED_ATTN", "0")
@@ -654,6 +661,7 @@ def test_thd_mask_type_runtime_dispatch_can_force_grouped(monkeypatch, uniform_p
 
 def test_thd_mask_type_grouped_override_matches_auto_dispatch():
     """The shared DPA runner must produce matching automatic and grouped results."""
+    _require_flash_attention()
     policies = _make_policies((("padding", (0, 2), (-1, -1)), ("padding_causal", (1, 3), (-1, 0))))
     common_forward_kwargs = {
         "attention_mask": None,

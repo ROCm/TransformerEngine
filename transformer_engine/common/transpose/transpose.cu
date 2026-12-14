@@ -202,10 +202,10 @@ __global__ void __launch_bounds__(block_size)
 }
 
 #ifdef __HIP_PLATFORM_AMD__
-// Transposes with the gfx1250 Tensor Data Mover where it applies.
-bool try_transpose_tdm(const Tensor &input, const Tensor &noop, Tensor *output, cudaStream_t stream) {
-  const size_t row_length = input.data.shape[1];
-  const size_t num_rows = input.data.shape[0];
+// Transposes input, as the num_rows x row_length matrix it flattens to, with the gfx1250 Tensor Data
+// Mover where it applies.
+bool try_transpose_tdm(const Tensor &input, const Tensor &noop, Tensor *output,
+                       const size_t num_rows, const size_t row_length, cudaStream_t stream) {
   const size_t type_size = typeToSize(input.data.dtype);
   if (type_size > 4 || num_rows % 16 != 0 ||
       !dispatch::common::use_tdm(num_rows, row_length, {input.data.dptr, output->data.dptr})) {
@@ -263,7 +263,7 @@ void transpose(const Tensor &input, const Tensor &noop, Tensor *output_, cudaStr
   }
 
 #ifdef __HIP_PLATFORM_AMD__
-  if (try_transpose_tdm(input, noop, &output, stream)) {
+  if (try_transpose_tdm(input, noop, &output, num_rows, row_length, stream)) {
     return;
   }
 #endif  // #ifdef __HIP_PLATFORM_AMD__

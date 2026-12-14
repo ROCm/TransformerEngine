@@ -139,6 +139,18 @@ void preShuffleScaleBuffer_gfx1250(const ScaleType *src,
   NVTE_CHECK_CUDA(hipGetLastError());
 }
 
+template <typename Kernel>
+struct Gfx1250OnlyKernel : Kernel {
+  template <typename... Args>
+  CK_TILE_DEVICE void operator()(Args... args) const {
+#if defined(__gfx1250__) || defined(__gfx1250_strict__)
+    Kernel{}(args...);
+#else
+    ((void)args, ...);
+#endif
+  }
+};
+
 template <typename MXFP8GemmConfig,
           typename AType,
           typename BType,
@@ -272,7 +284,7 @@ bool invoke_mx_grouped_gemm(const std::vector<mx_grouped_gemm_kargs> &descs,
                                      ctx.stream));
       ck_tile::ignore = ck_tile::launch_kernel(
         stream_cfg, ck_tile::make_kernel<MXFP8GemmConfig::kBlockPerCu>(
-                      Kernel{}, grids, blocks, 0,
+                      Gfx1250OnlyKernel<Kernel>{}, grids, blocks, 0,
                       ck_tile::cast_pointer_to_constant_address_space(ctx.workspace),
                       kargs.size()));
       return true;

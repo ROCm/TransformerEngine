@@ -176,7 +176,7 @@ run_test_config() {
     MXFP8_NOTDM="$MXFP8_NOTDM:OperatorTest/DequantizeMXFP8*:OperatorTest/MultiQuantizeMXFP8TestSuite.*"
     FP8="OperatorTest/CTTestSuite.*:OperatorTest/CastTestSuite.*:OperatorTest/CTDBias*:OperatorTest/CastDBias*"
     FP8="$FP8:OperatorTest/CTCSTestSuite.*:OperatorTest/CastCSTestSuite.*:OperatorTest/MultiCastTranspose*"
-    FP8="$FP8:OperatorTest/TTestSuite.*"
+    FP8="$FP8:OperatorTest/TTestSuite.*:OperatorTest/TTestSuiteND.*"
 
     # TDM load/store smoke test; the operator groups run the TDM kernels
     cpp 1 tdm "RocmTdmTest/*" 1 "$TEST_UTIL"
@@ -187,8 +187,8 @@ run_test_config() {
     cpp 1 mxfp4 "*MXFP4*"
     cpp 1 fp8 "$FP8"
     cpp 1 norm "OperatorTest/NormTestSuite.*"
-    # TDM norm smoke test; the norm group's shapes take the other kernels
-    cpp 1 norm_tdm "RocmTdm/NormTestSuite.*" 1
+    # TDM norm smoke test, also of FP8 with the transpose; the norm group's shapes take other kernels
+    cpp 1 norm_tdm "RocmTdm/Norm*" 1
     cpp 1 gemm "OperatorTest/GEMMTestSuite.*:OperatorTestFP8/FP8GEMMTestSuite.*"
     py 1 nvfp4/test_nvfp4_quantize_exact.py -k "not 1024 and not 2048 and not 8192"
     py 1 nvfp4/test_nvfp4_group_quantize.py -k "not 8192 and not 16384"

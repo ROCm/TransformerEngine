@@ -124,8 +124,10 @@ std::vector<py::object> layernorm_fwd(py::handle input, py::handle weight, Maybe
       impl = Impl::FULLY_FUSED;
     }
 #ifdef USE_ROCM
-    // The gfx1250 kernel quantizes as it normalizes
-    if (out.is_none() &&
+    // The gfx1250 kernel quantizes 1D blocks as it normalizes
+    auto mxfp8_quantizer_cpp = dynamic_cast<MXFP8Quantizer *>(quantizer_cpp.get());
+    NVTE_CHECK(mxfp8_quantizer_cpp != nullptr, "Could not cast to MXFP8 quantizer");
+    if (out.is_none() && !mxfp8_quantizer_cpp->with_2d_quantization &&
         nvte_norm_fwd_mxfp8_fused_supported(input_nvte.data(), weight_nvte.data())) {
       impl = Impl::FULLY_FUSED;
     }
@@ -396,8 +398,8 @@ std::vector<py::object> rmsnorm_fwd(const py::handle &input, const py::handle &w
 #endif
     }
 #ifdef USE_ROCM
-    // The gfx1250 kernel quantizes as it normalizes
-    if (out.is_none() &&
+    // The gfx1250 kernel quantizes 1D blocks as it normalizes
+    if (out.is_none() && !mxfp8_quantizer_cpp->with_2d_quantization &&
         nvte_norm_fwd_mxfp8_fused_supported(input_nvte.data(), weight_nvte.data())) {
       impl = Impl::FULLY_FUSED;
     }
