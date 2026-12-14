@@ -36,6 +36,7 @@ constexpr int THREADS           = 128;
 constexpr int REDUCE_THREADS    = 256;
 constexpr int REDUCE_MAX_BLOCKS = 65536;
 constexpr int MAX_SPLITS        = 8;
+constexpr int SPLIT_CLUSTER     = MAX_SPLITS;
 constexpr int WS_ALIGN          = 256;
 constexpr int NUM_XCDS          = 8;
 constexpr int XCD_CHUNK         = 32;
@@ -125,10 +126,8 @@ struct TileCoord {
     int z;
 };
 
-__device__ __forceinline__ TileCoord tile_of(int wg, int gx, int gy, int gz) {
+__device__ __forceinline__ int xcd_order(int wg, int nwg) {
     constexpr int BLOCK = NUM_XCDS * XCD_CHUNK;
-    const int plane = gx * gy;
-    const int nwg   = plane * gz;
     const int full  = nwg / BLOCK * BLOCK;
     const int xcd   = wg % NUM_XCDS;
     int id;
@@ -139,12 +138,21 @@ __device__ __forceinline__ TileCoord tile_of(int wg, int gx, int gy, int gz) {
         const int lo   = rest % NUM_XCDS;
         id = full + xcd * (rest / NUM_XCDS) + (xcd < lo ? xcd : lo) + (wg - full) / NUM_XCDS;
     }
+    return id;
+}
+
+__device__ __forceinline__ TileCoord tile_at(int id, int gx, int gy) {
+    const int plane = gx * gy;
     const int p     = id % plane;
     const int group = WGM * gx;
     const int n0    = p / group * WGM;
     const int r     = p % group;
     const int w     = gy - n0 < WGM ? gy - n0 : WGM;
     return TileCoord{r / w, n0 + r % w, id / plane};
+}
+
+__device__ __forceinline__ TileCoord tile_of(int wg, int gx, int gy, int gz) {
+    return tile_at(xcd_order(wg, gx * gy * gz), gx, gy);
 }
 
 __device__ __forceinline__ TileCoord workgroup_tile() {
@@ -458,6 +466,67 @@ __device__ __forceinline__ void store_partials(float *ws, const ACC &acc, int ro
     }
 }
 
+template <int FM, int FN>
+__device__ __forceinline__ float *slice_frags(float *ws, size_t slice) {
+    constexpr int FRAG = 16 * 16;
+    return ws + (slice * (THREADS / 32) + warpid_uniform()) * (FM * FN * FRAG) + kittens::laneid() * 8;
+}
+
+template <int FM, int FN, typename ACC>
+__device__ __forceinline__ void store_slice(float *dst, const ACC &acc) {
+#pragma unroll
+    for (int i = 0; i < FM; i++) {
+#pragma unroll
+        for (int j = 0; j < FN; j++) {
+            *reinterpret_cast<v8f *>(dst + (i * FN + j) * 256) = frag8(acc.tiles[i][j]);
+        }
+    }
+}
+
+template <int FM, int FN, typename ACC>
+__device__ __forceinline__ void add_slice(ACC &acc, const float *src) {
+    constexpr int BATCH = FM * FN < 32 ? FM * FN : 32;
+    static_for<FM * FN / BATCH>([&](auto B) {
+        constexpr int f0 = decltype(B)::value * BATCH;
+        v8f part[BATCH];
+#pragma unroll
+        for (int f = 0; f < BATCH; f++) {
+            part[f] = *reinterpret_cast<const v8f *>(src + (f0 + f) * 256);
+        }
+#pragma unroll
+        for (int f = 0; f < BATCH; f++) {
+            *reinterpret_cast<v8f *>(acc.tiles[(f0 + f) / FN][(f0 + f) % FN].data) += part[f];
+        }
+        kittens::sched::compiler_fence();
+    });
+}
+
+__device__ __forceinline__ void cluster_rendezvous() {
+    kittens::sync::sync();
+    if (warpid_uniform() == 0) {
+        kittens::cluster::arrive();
+    }
+    kittens::cluster::wait();
+}
+
+template <int FM, int FN, typename ACC>
+__device__ __forceinline__ bool reduce_slices(float *ws, int slice, int splits, ACC &acc) {
+    if (slice > 0) {
+        store_slice<FM, FN>(slice_frags<FM, FN>(ws, slice - 1), acc);
+        kittens::sync::wait_store<0>();
+    }
+    kittens::sched::compiler_fence();
+    cluster_rendezvous();
+    kittens::sched::compiler_fence();
+    if (slice > 0) {
+        return false;
+    }
+    for (int z = 1; z < splits; z++) {
+        add_slice<FM, FN>(acc, slice_frags<FM, FN>(ws, z - 1));
+    }
+    return true;
+}
+
 template <int FM, int FN, int BR, typename StT, typename ACC>
 __device__ __forceinline__ void stage_acc(uint32_t lds, const ACC &acc, int row0, int col0, float alpha, bool scale) {
     auto stage = [&](auto SCALE) {
@@ -541,16 +610,21 @@ __device__ __forceinline__ void gemm_epilogue(uint32_t lds0, OutT *__restrict__ 
     }
 }
 
-template <int STRIDE, typename OutT>
+template <int STRIDE, int BR = 256, typename OutT>
 __device__ __forceinline__ void w4_copy_out(uint32_t lds0, OutT *d, int M, int m_tile, int n_tile) {
     constexpr int ROW_CHUNKS = 32;
     constexpr int CPI        = THREADS / ROW_CHUNKS;
     constexpr int NB         = 8;
     constexpr int BATCHES    = 256 / CPI / NB;
-    static_assert(sizeof(OutT) == 2 && BATCHES * NB * CPI == 256);
+    static_assert(sizeof(OutT) == 2 && BATCHES * NB * CPI == 256 && BR % 8 == 0 && BR <= 8 * ROW_CHUNKS);
     const int m8 = threadIdx.x % ROW_CHUNKS;
     const int c0 = threadIdx.x / ROW_CHUNKS;
-    char *base = reinterpret_cast<char *>(d + (size_t(n_tile) * 256 * M + size_t(m_tile) * 256));
+    if constexpr (BR < 8 * ROW_CHUNKS) {
+        if (m8 >= BR / 8) {
+            return;
+        }
+    }
+    char *base = reinterpret_cast<char *>(d + (size_t(n_tile) * 256 * M + size_t(m_tile) * BR));
     const uint32_t off0 = (uint32_t(c0) * uint32_t(M) + uint32_t(m8) * 8) * 2;
     const uint32_t step = uint32_t(CPI) * uint32_t(M) * 2;
     const uint32_t src0 = lds0 + c0 * STRIDE + m8 * 16;
@@ -589,10 +663,10 @@ __device__ __forceinline__ void staged_epilogue(uint32_t lds0, const ACC &acc, i
             lds0, d, bias, aux, alpha, beta, M, N, m_tile, n_tile);
         return;
     }
-    if constexpr (BR == 256 && BC == 256 && EPILOGUE == GemmEpilogue::DEFAULT && !ACCUMULATE &&
-                  std::is_same_v<StT, OutT> && sizeof(OutT) == 2) {
+    if constexpr (BC == 256 && EPILOGUE == GemmEpilogue::DEFAULT && !ACCUMULATE && std::is_same_v<StT, OutT> &&
+                  sizeof(OutT) == 2) {
         if (M < (1 << 23)) {
-            w4_copy_out<BR * sizeof(StT) + 16>(lds0, d, M, m_tile, n_tile);
+            w4_copy_out<BR * sizeof(StT) + 16, BR>(lds0, d, M, m_tile, n_tile);
             return;
         }
     }
@@ -690,58 +764,66 @@ static bool plan_gemm(const Args &args, GemmPlan *plan) {
     return true;
 }
 
-struct TileModel {
+static bool strict_device() {
+    return transformer_engine::cuda::sm_arch_name().find("-strict") != std::string::npos;
+}
+
+struct TileShape {
     int bm;
     int bn;
-    int occ;
-    int max_split;
-    double tc;
-    double tb;
-    double f;
+    int wgs_per_cu;
+    int min_k_per_split = 0;
+    bool fill_cus       = false;
 };
-struct TileCosts {
-    double f2;
-    double sa;
-    double sb;
-    int split_round_kb;
+struct SplitRule {
+    int min_k_per_split;
+    int launch_k;
+    int reduce_k_per_cu;
+    int cluster = 0;
 };
 
-template <size_t NT, size_t NS>
-static void plan_tile(const TileModel (&tiles)[NT], const int (&splits)[NS], const TileCosts &k, int block_k,
-                      int M, int N, int K, int cu_count, GemmPlan *plan) {
-    const int cu         = std::max(cu_count, 1);
-    const int nb         = kittens::ceil_div(K, block_k);
-    const size_t part    = size_t(M) * N * sizeof(float);
-    const int max_splits = M % 8 == 0 ? int(std::min<size_t>(plan->workspace_size / part, MAX_SPLITS)) : 1;
-    double best = 0;
-    for (const TileModel &c : tiles) {
-        for (int s : splits) {
-            if (s > c.max_split || (s > 1 && (s > K / block_k || s > max_splits))) {
-                continue;
+template <size_t NT>
+static void plan_tile(const TileShape (&tiles)[NT], const SplitRule &rule, int M, int N, int K, int cu_count,
+                      GemmPlan *plan) {
+    const int cu      = std::max(cu_count, 1);
+    const size_t part = size_t(M) * N * sizeof(float);
+    auto slots = [&](const TileShape &c) { return int64_t(cu) * c.wgs_per_cu; };
+    auto wgs   = [&](const TileShape &c) { return int64_t(kittens::ceil_div(M, c.bm)) * kittens::ceil_div(N, c.bn); };
+    int64_t filled = 0;
+    int splits     = 1;
+    bool roomy     = false;
+    for (const TileShape &c : tiles) {
+        const int min_k  = std::max(rule.min_k_per_split, c.min_k_per_split);
+        const size_t fit = std::min<size_t>(plan->workspace_size / part, K / min_k);
+        int64_t s        = M % 8 == 0 ? std::min<int64_t>({cu / wgs(c), int64_t(fit), MAX_SPLITS}) : 1;
+        if (rule.cluster > 0) {
+            const size_t slice = size_t(wgs(c)) * c.bm * c.bn * sizeof(float);
+            while (s > 1 && (rule.cluster % s != 0 || (s - 1) * slice > plan->workspace_size)) {
+                s--;
             }
-            const double wgs = double(kittens::ceil_div(M, c.bm)) * kittens::ceil_div(N, c.bn) * s;
-            const int kb     = kittens::ceil_div(nb, s);
-            if (s > 1 && wgs > double(c.occ) * cu && kb < k.split_round_kb) {
-                continue;
-            }
-            auto wg_time = [&](double act, double share) {
-                return kb * std::max(share * c.tc, c.tb * act) + share * c.f;
-            };
-            const double slots  = double(cu) * c.occ;
-            const double rounds = std::ceil(wgs / slots);
-            const double last   = wgs - (rounds - 1) * slots;
-            const double full   = c.occ == 2 ? wg_time(2.0, 2.0 * k.f2) : wg_time(1.0, 1.0);
-            const double tail   = last > cu ? wg_time(last / cu, 2.0 * k.f2) : wg_time(last / cu, 1.0);
-            double time = (rounds - 1) * full + tail;
-            if (s > 1) {
-                time += k.sa * s * double(M) * N / cu + k.sb;
-            }
-            if (best == 0 || time < best) {
-                best         = time;
-                plan->bm     = c.bm;
-                plan->bn     = c.bn;
-                plan->splits = s;
-            }
+        }
+        const bool wide = rule.cluster > 0 && s > 1 && K / s >= 2 * rule.min_k_per_split;
+        if (s > 1 && (wgs(c) * s > filled || (wgs(c) * s == filled && wide && !roomy))) {
+            filled   = wgs(c) * s;
+            roomy    = wide;
+            splits   = int(s);
+            plan->bm = c.bm;
+            plan->bn = c.bn;
+        }
+    }
+    const int64_t cu_area  = int64_t(cu) * tiles[0].bm * tiles[0].bn;
+    const int64_t reduce_k = rule.launch_k + rule.reduce_k_per_cu * splits * int64_t(M) * N / cu_area;
+    if (splits > 1 && K - kittens::ceil_div(K, splits) >= reduce_k) {
+        plan->splits = splits;
+        return;
+    }
+    plan->bm     = tiles[0].bm;
+    plan->bn     = tiles[0].bn;
+    plan->splits = 1;
+    for (const TileShape &c : tiles) {
+        if (c.bm == c.bn || c.fill_cus ? wgs(c) <= slots(c) : wgs(c) < slots(c)) {
+            plan->bm = c.bm;
+            plan->bn = c.bn;
         }
     }
 }

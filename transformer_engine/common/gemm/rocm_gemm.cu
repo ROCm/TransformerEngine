@@ -2396,13 +2396,13 @@ void warn_legacy_hipblaslt_env() {
             "release. Please migrate to NVTE_ROCM_USE_HIPBLASLT, which applies to all GEMMs.");
 }
 
-bool use_hipblaslt(bool hipblaslt_default) {
+bool use_hipblaslt() {
   const char *legacy = std::getenv("NVTE_ROCM_USE_HIPBLASLT_MXFP8");
   if (legacy != nullptr) {
     static std::once_flag warned;
     std::call_once(warned, warn_legacy_hipblaslt_env);
   }
-  return getenv<bool>("NVTE_ROCM_USE_HIPBLASLT", hipblaslt_default) ||
+  return getenv<bool>("NVTE_ROCM_USE_HIPBLASLT", false) ||
          (legacy != nullptr && strcmp(legacy, "1") == 0);
 }
 
@@ -2427,7 +2427,7 @@ bool try_kittens_gemm(const Tensor *inputA, cublasOperation_t transa, const Tens
       gfx1250 &&
       ((is_mxfp8 && (inputBias->data.dptr != nullptr || (beta != 0.0f && !tn_layout))) ||
        (is_16bit && outputPreGelu->data.dptr != nullptr && ((!grad && tn_layout) || (grad && nn_layout))));
-  if (!supported || (!hipblaslt_unsupported && use_hipblaslt(is_16bit))) {
+  if (!supported || (!hipblaslt_unsupported && use_hipblaslt())) {
     return false;
   }
   if (is_mxfp8 && gfx1250 &&
