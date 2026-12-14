@@ -805,6 +805,22 @@ inline void multi_quantize_mxfp8(const std::vector<Tensor *> &input_list,
     return;
   }
 
+  // The generic batched kernel writes compact scales, the single-tensor quantize also pre-swizzled
+  // ones. Like the batched kernel, it skips empty tensors, whose scales may be unallocated.
+  if (std::any_of(output_list.begin(), output_list.end(),
+                  [](const Tensor *t) { return mxfp8::preswizzled_scales(*t); })) {
+    Tensor dummy_tensor;
+    for (size_t i = 0; i < num_tensors; i++) {
+      if (input_list[i]->numel() == 0) {
+        continue;
+      }
+      mxfp8::quantize<false, false, false, Empty, nullptr>(*input_list[i], nullptr, &dummy_tensor,
+                                                           output_list[i], nullptr, nullptr, false,
+                                                           stream);
+    }
+    return;
+  }
+
   DType itype = input_list[0]->data.dtype;
   DType otype = output_list[0]->dtype();
   const bool use_rowwise = output_list[0]->has_data();
@@ -837,6 +853,9 @@ inline void multi_quantize_mxfp8(const std::vector<Tensor *> &input_list,
     args.amax_list[pos] = reinterpret_cast<float *>(output_list[i]->amax.dptr);
     args.rows_list[pos] = rows;
     args.cols_list[pos] = cols;
+    args.scale_stride_rowwise_list[pos] = use_rowwise ? output_list[i]->scale_inv.shape[1] : 0;
+    args.scale_stride_colwise_list[pos] =
+        use_colwise ? output_list[i]->columnwise_scale_inv.shape[1] : 0;
     args.block_range[pos + 1] = args.block_range[pos] + row_tiles;
     args.num_tensors++;
   }

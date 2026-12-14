@@ -86,21 +86,28 @@ requires_triton_backend = pytest.mark.skipif(
     reason="Triton GEMM tests require pytorch-triton-rocm to be installed",
 )
 
+
+def _flydsl_gemm_importable():
+    try:
+        import transformer_engine.pytorch.flydsl_kernels.gemm  # noqa: F401
+    except ImportError:
+        return False
+    return True
+
+
 # FlyDSL is gfx950-only (matching the C++ dispatch) and version-gated at import
-# time (_MIN_FLYDSL/_MAX_FLYDSL in flydsl_kernels.gemm). find_spec only proves
-# the top-level package exists; the version window is enforced when the dispatch
-# imports the submodule.
-_flydsl_available = _CAP == (9, 5) and importlib.util.find_spec("flydsl") is not None
+# time (_MIN_FLYDSL/_MAX_FLYDSL in flydsl_kernels.gemm).
+_flydsl_available = _CAP == (9, 5) and _flydsl_gemm_importable()
 requires_flydsl_backend = pytest.mark.skipif(
     not _flydsl_available,
-    reason="FlyDSL GEMM tests require the flydsl package on gfx950",
+    reason="FlyDSL GEMM tests require a supported flydsl version on gfx950",
 )
 
 # FlyDSL MXFP4 is gfx1250-only (matching the C++ dispatch).
-_flydsl_mxfp4_available = _CAP == (12, 5) and importlib.util.find_spec("flydsl") is not None
+_flydsl_mxfp4_available = _CAP == (12, 5) and _flydsl_gemm_importable()
 requires_flydsl_mxfp4_backend = pytest.mark.skipif(
     not _flydsl_mxfp4_available,
-    reason="FlyDSL MXFP4 GEMM tests require the flydsl package on gfx1250",
+    reason="FlyDSL MXFP4 GEMM tests require a supported flydsl version on gfx1250",
 )
 
 if _flydsl_available or _flydsl_mxfp4_available:
