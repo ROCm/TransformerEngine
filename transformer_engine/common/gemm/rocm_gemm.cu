@@ -2397,7 +2397,7 @@ bool try_kittens_gemm(const Tensor *inputA, cublasOperation_t transa, const Tens
   const bool nn_layout = transa != CUBLAS_OP_T && transb != CUBLAS_OP_T;
   const bool hipblaslt_unsupported =
       gfx1250 &&
-      ((is_mxfp8 && (inputBias->data.dptr != nullptr || (beta != 0.0f && !tn_layout))) ||
+      ((is_mxfp8 && inputBias->data.dptr != nullptr) ||
        (is_16bit && outputPreGelu->data.dptr != nullptr && ((!grad && tn_layout) || (grad && nn_layout))));
   if (!supported || (!hipblaslt_unsupported && use_hipblaslt(is_16bit))) {
     return false;
@@ -2405,7 +2405,7 @@ bool try_kittens_gemm(const Tensor *inputA, cublasOperation_t transa, const Tens
   if (is_mxfp8 && gfx1250 &&
       !(inputA->with_gemm_swizzled_scales && inputB->with_gemm_swizzled_scales)) {
     NVTE_CHECK(!hipblaslt_unsupported,
-               "MXFP8 GEMM with bias or non-TN accumulation requires GEMM-swizzled scales on gfx1250.");
+               "MXFP8 GEMM with bias requires GEMM-swizzled scales on gfx1250.");
     return false;
   }
 
