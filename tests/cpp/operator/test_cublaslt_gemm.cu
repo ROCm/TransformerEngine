@@ -43,6 +43,9 @@ std::vector<std::tuple<size_t, size_t, size_t>> test_case_sizes_mxfp8 = {
   {256, 256, 256},
   {768, 3072, 4096},
   {4096, 16384, 4096},
+  {4112, 512, 4112},
+  {2064, 16416, 768},
+  {4096, 8224, 2048},
 };
 
 // MXFP4 (m, k, n): M/N multiples of 32 (block size), K a multiple of 256 (see rocm_gemm.cu
@@ -482,7 +485,7 @@ __global__ void blockwise_ref_kernel(const uint8_t* __restrict__ a,
 
 // dgelu, written out rather than taken from common/util/math.h: a reference that calls the
 // implementation's own function cannot catch a bug in it.
-__device__ inline float ref_dgelu(float x) {
+__device__ __host__ inline float ref_dgelu(float x) {
   const float t = tanhf(0.79788456f * x * (1.f + 0.044715f * x * x));
   return 0.5f * x * ((1.f - t * t) * (0.79788456f + 0.1070322243f * x * x)) + 0.5f * (1.f + t);
 }
@@ -643,6 +646,12 @@ std::optional<std::string> checkMxFP8Support(const TestParams& params, const cud
     return std::nullopt;
   }
 #ifdef __HIP_PLATFORM_AMD__
+  if (prop.major == 12 && prop.minor == 5) {
+    if (params.use_gelu && !(params.transa && !params.transb)) {
+      return "HipKittens on gfx1250 has GELU epilogues for TN only";
+    }
+    return std::nullopt;
+  }
   if (!(prop.major == 9 && (prop.minor == 4 || prop.minor == 5))) {
     return "HipKittens requires gfx942 or gfx950";
   }
@@ -683,6 +692,13 @@ void performTest(const TestParams& params) {
   }
 
 #ifdef __HIP_PLATFORM_AMD__
+  if (!use_mxfp8 && !params.force_hipblaslt &&
+      !(prop.major == 12 && prop.minor == 5 && (atype == DType::kBFloat16 || atype == DType::kFloat16))) {
+    GTEST_SKIP() << "HipKittens 16-bit GEMM requires gfx1250 and BF16 or FP16 inputs";
+  }
+  if (!use_mxfp8 && !params.force_hipblaslt && params.use_gelu && !(params.transa && !params.transb)) {
+    GTEST_SKIP() << "HipKittens 16-bit GEMM with GELU is TN only";
+  }
 
   #if HIP_VERSION < 70200000
     if (prop.major == 9 && prop.minor == 5 &&
@@ -762,7 +778,8 @@ void performTest(const TestParams& params) {
     if (isFp8Type(dtype)) {
       GTEST_SKIP() << "GEMM with float8 output is not supported";
     }
-    if (params.use_gelu && (dtype == DType::kFloat32 || dtype == DType::kBFloat16)) {
+    const bool hk_gelu = !params.force_hipblaslt && params.transa && !params.transb;
+    if (params.use_gelu && (dtype == DType::kFloat32 || dtype == DType::kBFloat16) && !hk_gelu) {
       GTEST_SKIP() << "FP32 and BF16 GEMM with GELU is not supported in current config";
     }
   }
@@ -839,7 +856,7 @@ void performTest(const TestParams& params) {
     RefD,
     params.use_gelu ? &RefPreGeluOut : nullptr);
 
-  // On gfx1250, hipBLASLt MXFP8 kernels expect pre-swizzled scales.
+  // On gfx1250, MXFP8 GEMMs expect pre-swizzled scales.
   if (use_mxfp8 && prop.major == 12 && prop.minor == 5) {
     swizzle_mxfp8_scales(A, !a_colwise);
     swizzle_mxfp8_scales(B, !b_colwise);
@@ -942,7 +959,7 @@ void performDqTest(const TestParams &params) {
   nvte_dequantize(A_fp8.data(), A_ref.data(), 0);
   nvte_dequantize(B_fp8.data(), B_ref.data(), 0);
 
-  // On gfx1250, hipBLASLt MXFP8 kernels expect pre-swizzled scales.
+  // On gfx1250, MXFP8 GEMMs expect pre-swizzled scales.
   const bool a_colwise = !params.transa;
   const bool b_colwise = params.transb;
   if (prop.major == 12 && prop.minor == 5) {
@@ -1135,11 +1152,7 @@ void performMxfp4Test(const TestParams &params) {
 
 #define MAKE_TEST_PARAMS(P_)                                                    \
   bool force_hipblaslt_ = std::get<5>(GetParam());                              \
-  if (force_hipblaslt_) {                                                       \
-    setenv("NVTE_ROCM_USE_HIPBLASLT_MXFP8", "1", 1);                            \
-  } else {                                                                      \
-    setenv("NVTE_ROCM_USE_HIPBLASLT_MXFP8", "0", 1);                            \
-  }                                  \
+  setenv("NVTE_ROCM_USE_HIPBLASLT", force_hipblaslt_ ? "1" : "0", 1);           \
   TestParams P_ = {.m = std::get<0>(std::get<0>(GetParam())),                   \
                    .k = std::get<1>(std::get<0>(GetParam())),                   \
                    .n = std::get<2>(std::get<0>(GetParam())),                   \
@@ -1220,7 +1233,7 @@ INSTANTIATE_TEST_SUITE_P(OperatorTest, GEMMTestSuite,
                                             ::testing::Values(false, true),   //use_gelu
                                             ::testing::ValuesIn(kLayouts),    //transa,transb
                                             ::testing::Values(false),         //use mxfp8
-                                            ::testing::Values(true)),        //force hipblaslt
+                                            ::testing::Values(false, true)),  //force hipblaslt
                          GEMMTestName);
 
 INSTANTIATE_TEST_SUITE_P(OperatorTestFP8, FP8GEMMTestSuite,
@@ -2029,5 +2042,99 @@ TEST(BlockwiseRulesGEMMTestSuite, GroupedRejectsKNotMultipleOf128) {
 TEST(BlockwiseRulesGEMMTestSuite, GroupedRejectsUnalignedData) {
   performGroupedRejectsTest(/*k1=*/256, /*b1_offset=*/16, kBlockwiseAlignError);
 }
+
+struct HkEpilogueParams {
+  const char* name;
+  size_t m, k, n;
+  Layout layout;
+  bool bias_grad;
+  bool dgelu;
+  float alpha;
+  float beta;
+  bool fp32_output;
+};
+
+template <typename D_Type>
+void performHkEpilogueTest(const HkEpilogueParams& p) {
+  cudaDeviceProp prop;
+  (void)cudaGetDeviceProperties(&prop, 0);
+  if (!(prop.major == 12 && prop.minor == 5)) {
+    GTEST_SKIP() << "HipKittens 16-bit GEMM requires gfx1250";
+  }
+  setenv("NVTE_ROCM_USE_HIPBLASLT", "0", 1);
+  const DType dtype = TypeInfo<D_Type>::dtype;
+  const TestParams params = {p.m, p.k, p.n, false, false, p.layout.first, p.layout.second,
+                             NVTEScalingMode::NVTE_DELAYED_TENSOR_SCALING, false};
+  Tensor A("A", params.transa ? TShape{p.m, p.k} : TShape{p.k, p.m}, DType::kBFloat16);
+  Tensor B("B", params.transb ? TShape{p.k, p.n} : TShape{p.n, p.k}, DType::kBFloat16);
+  Tensor D("D", TShape{p.n, p.m}, dtype);
+  Tensor product("product", TShape{p.n, p.m}, DType::kFloat32);
+  Tensor bias_grad, gelu_aux;
+  Tensor Workspace("Workspace", TShape{134'217'728}, DType::kByte);
+  fillUniform(&A);
+  fillUniform(&B);
+  fillUniform(&D);
+  if (p.bias_grad) {
+    bias_grad = Tensor("bias_grad", TShape{p.n}, dtype);
+  }
+  if (p.dgelu) {
+    gelu_aux = Tensor("gelu_aux", TShape{p.n, p.m}, DType::kBFloat16);
+    fillUniform(&gelu_aux);
+  }
+
+  run_reference<bf16, bf16, bf16, bf16, fp32>(params, A, B, nullptr, product, product, nullptr);
+  product.to_cpu();
+  std::vector<D_Type> ref_d(p.m * p.n);
+  for (size_t i = 0; i < p.m * p.n; ++i) {
+    float x = p.alpha * product.rowwise_cpu_dptr<fp32>()[i] +
+              p.beta * static_cast<float>(D.rowwise_cpu_dptr<D_Type>()[i]);
+    if (p.dgelu) {
+      x *= ref_dgelu(static_cast<float>(gelu_aux.rowwise_cpu_dptr<bf16>()[i]));
+    }
+    ref_d[i] = static_cast<D_Type>(x);
+  }
+
+  nvte_cublas_gemm_scaled(A.data(), B.data(), D.data(), bias_grad.data(), gelu_aux.data(),
+                          params.transa, params.transb, p.bias_grad || p.dgelu, Workspace.data(),
+                          p.alpha, p.beta, false, prop.multiProcessorCount, 0);
+  D.to_cpu();
+  (void)cudaDeviceSynchronize();
+  auto err = cudaGetLastError();
+  ASSERT_EQ(err, cudaSuccess) << cudaGetErrorString(err);
+
+  auto [atol, rtol] = getTestTolerances(DType::kBFloat16, false, false);
+  compareResults("D", D, ref_d.data(), true, atol, rtol);
+  if (p.bias_grad) {
+    std::vector<D_Type> ref_bias_grad(p.n);
+    for (size_t j = 0; j < p.n; ++j) {
+      float sum = 0.0f;
+      for (size_t kk = 0; kk < p.k; ++kk) {
+        const size_t idx = params.transb ? kk * p.n + j : j * p.k + kk;
+        sum += static_cast<float>(B.rowwise_cpu_dptr<bf16>()[idx]);
+      }
+      ref_bias_grad[j] = static_cast<D_Type>(sum);
+    }
+    bias_grad.to_cpu();
+    compareResults("bias_grad", bias_grad, ref_bias_grad.data(), true, atol, rtol);
+  }
+}
+
+class HkEpilogueGEMMTestSuite : public ::testing::TestWithParam<HkEpilogueParams> {};
+
+TEST_P(HkEpilogueGEMMTestSuite, Testbf16xbf16) {
+  if (GetParam().fp32_output) {
+    performHkEpilogueTest<fp32>(GetParam());
+  } else {
+    performHkEpilogueTest<bf16>(GetParam());
+  }
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    OperatorTestHK, HkEpilogueGEMMTestSuite,
+    ::testing::Values(
+        HkEpilogueParams{"BiasGradAccumulateFp32", 520, 200, 1000, kNT, true, false, 1.0f, 1.0f, true},
+        HkEpilogueParams{"AlphaDGelu", 520, 200, 1000, kNN, false, true, 0.5f, 0.0f, false},
+        HkEpilogueParams{"SplitKAlphaAccumulate", 768, 4096, 1024, kTN, false, false, 0.5f, 1.0f, false}),
+    [](const testing::TestParamInfo<HkEpilogueParams>& info) { return std::string(info.param.name); });
 
 #endif  // __HIP_PLATFORM_AMD__

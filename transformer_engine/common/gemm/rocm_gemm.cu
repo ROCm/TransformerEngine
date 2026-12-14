@@ -32,6 +32,7 @@
 #include "../util/cuda_runtime.h"
 #include "../util/vectorized_pointwise.h"
 #include "../util/logging.h"
+#include "../util/system.h"
 
 #ifdef USE_HIPKITTENS_GEMM
 #include "kittens/kittens_common.h"
@@ -2389,6 +2390,73 @@ bool try_mxfp8_non_tn_transpose_to_tn(const Tensor *inputA, const Tensor *inputB
   return launched;
 }
 
+#ifdef USE_HIPKITTENS_GEMM
+void warn_legacy_hipblaslt_env() {
+  NVTE_WARN("NVTE_ROCM_USE_HIPBLASLT_MXFP8 is deprecated and will be removed in a future "
+            "release. Please migrate to NVTE_ROCM_USE_HIPBLASLT, which applies to all GEMMs.");
+}
+
+bool use_hipblaslt(bool hipblaslt_default) {
+  const char *legacy = std::getenv("NVTE_ROCM_USE_HIPBLASLT_MXFP8");
+  if (legacy != nullptr) {
+    static std::once_flag warned;
+    std::call_once(warned, warn_legacy_hipblaslt_env);
+  }
+  return getenv<bool>("NVTE_ROCM_USE_HIPBLASLT", hipblaslt_default) ||
+         (legacy != nullptr && strcmp(legacy, "1") == 0);
+}
+
+bool try_kittens_gemm(const Tensor *inputA, cublasOperation_t transa, const Tensor *inputB,
+                      cublasOperation_t transb, Tensor *outputD, const Tensor *inputBias,
+                      Tensor *outputPreGelu, int m, int n, int k, bool grad, float alpha,
+                      float beta, void *workspace, size_t workspaceSize, int cu_count,
+                      hipStream_t stream) {
+  const bool gfx1250 = cuda::sm_arch() == 125;
+  const DType a_dtype = inputA->data.dtype;
+  const bool a_mxfp8  = inputA->scaling_mode == NVTE_MXFP8_1D_SCALING;
+  const bool b_mxfp8  = inputB->scaling_mode == NVTE_MXFP8_1D_SCALING;
+  const bool is_16bit = is_tensor_scaling(inputA->scaling_mode) &&
+                        is_tensor_scaling(inputB->scaling_mode) &&
+                        (a_dtype == DType::kBFloat16 || a_dtype == DType::kFloat16) &&
+                        inputB->data.dtype == a_dtype;
+  const bool is_mxfp8  = a_mxfp8 || b_mxfp8;
+  const bool supported = is_16bit ? kittens_bf16_supported() : is_mxfp8 && kittens_mxfp8_supported();
+  const bool tn_layout = transa == CUBLAS_OP_T && transb != CUBLAS_OP_T;
+  const bool nn_layout = transa != CUBLAS_OP_T && transb != CUBLAS_OP_T;
+  const bool hipblaslt_unsupported =
+      gfx1250 &&
+      ((is_mxfp8 && (inputBias->data.dptr != nullptr || (beta != 0.0f && !tn_layout))) ||
+       (is_16bit && outputPreGelu->data.dptr != nullptr && ((!grad && tn_layout) || (grad && nn_layout))));
+  if (!supported || (!hipblaslt_unsupported && use_hipblaslt(is_16bit))) {
+    return false;
+  }
+  if (is_mxfp8 && gfx1250 &&
+      !(inputA->with_gemm_swizzled_scales && inputB->with_gemm_swizzled_scales)) {
+    NVTE_CHECK(!hipblaslt_unsupported,
+               "MXFP8 GEMM with bias or non-TN accumulation requires GEMM-swizzled scales on gfx1250.");
+    return false;
+  }
+
+  const GemmParam p = CanonicalizeGemmInput(*inputA, transa, *inputB, transb, m, n, k);
+  if (is_16bit) {
+    return kittens_bf16_gemm(p.A, p.B, outputD->data.dptr, m, n, k, transa == CUBLAS_OP_T,
+                             transb == CUBLAS_OP_T, static_cast<int>(p.Atype),
+                             static_cast<int>(p.Btype), inputBias->data.dptr,
+                             static_cast<int>(inputBias->data.dtype), outputPreGelu->data.dptr,
+                             static_cast<int>(outputD->data.dtype),
+                             static_cast<int>(outputPreGelu->data.dtype), grad, alpha, beta, cu_count,
+                             workspace, workspaceSize, stream);
+  }
+  return kittens_mxfp8_gemm(p.A, p.B, outputD->data.dptr, p.A_scale_inv, p.B_scale_inv, m, n, k,
+                            transa == CUBLAS_OP_T, transb == CUBLAS_OP_T,
+                            static_cast<int>(p.Atype), static_cast<int>(p.Btype),
+                            inputBias->data.dptr, static_cast<int>(inputBias->data.dtype),
+                            outputPreGelu->data.dptr, static_cast<int>(outputD->data.dtype),
+                            static_cast<int>(outputPreGelu->data.dtype), grad, alpha, beta, cu_count,
+                            workspace, workspaceSize, stream);
+}
+#endif
+
 } // namespace
 
 
@@ -2591,33 +2659,9 @@ void cublas_gemm(const Tensor *inputA, const Tensor *inputB, Tensor *outputD,
                || inputB->scaling_mode == NVTE_MXFP8_1D_SCALING;
 
 #ifdef USE_HIPKITTENS_GEMM
-  bool use_hipkittens = false;
-  if (is_mxfp8 && kittens_mxfp8_supported()) {
-    bool force_hipblaslt = false;
-    if (const char *env_p = std::getenv("NVTE_ROCM_USE_HIPBLASLT_MXFP8")) {
-      force_hipblaslt = (strcmp(env_p, "1") == 0);
-    }
-    use_hipkittens = !force_hipblaslt;
-  }
-
-  if (use_hipkittens) {
-    auto param = CanonicalizeGemmInput(*inputA, transa, *inputB, transb, m, n, k);
-
-    use_hipkittens = kittens_mxfp8_gemm(param.A, param.B, outputD->data.dptr,
-                                        param.A_scale_inv, param.B_scale_inv,
-                                        m, n, k, is_transa, is_transb,
-                                        static_cast<int>(param.Atype),
-                                        static_cast<int>(param.Btype),
-                                        inputBias->data.dptr,
-                                        static_cast<int>(inputBias->data.dtype),
-                                        outputPreGelu->data.dptr,
-                                        static_cast<int>(outputD->data.dtype),
-                                        static_cast<int>(outputPreGelu->data.dtype),
-                                        beta,
-                                        workspace, workspaceSize, gemm_stream);
-  }
-
-  if (!use_hipkittens) {
+  const int cu_count = use_service_stream ? math_sm_count : cuda::sm_count();
+  if (!try_kittens_gemm(inputA, transa, inputB, transb, outputD, inputBias, outputPreGelu, m, n, k,
+                        grad, alpha, beta, workspace, workspaceSize, cu_count, gemm_stream)) {
     if (is_mxfp8) {
       NVTE_CHECK(inputBias->data.dptr == nullptr,
                  "hipBLASLt MXFP8 GEMM does not support bias");
@@ -2654,7 +2698,9 @@ static bool kittens_env_set(const char *name) {
 
 static bool kittens_grouped_mxfp8_enabled() {
     static bool enabled = [] {
-        if (!kittens_mxfp8_supported()) return false;
+        if (!kittens_mxfp8_supported() || cuda::sm_arch() != 95) {
+            return false;
+        }
         bool use    = kittens_env_set("NVTE_USE_CUTLASS_GROUPED_GEMM");
         bool use_hk = kittens_env_set("NVTE_USE_HIPKITTENS_GROUPED_GEMM");
         bool use_ck = kittens_env_set("NVTE_USE_CK_GROUPED_GEMM");

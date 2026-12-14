@@ -313,6 +313,7 @@ to the regular CK/AITER fused-attention path:
 * head dimension is 128 or 256, with matching Q/K and V head dimensions;
 * number of attention heads is 16 or 32, with no GQA/MQA (num_heads == num_gqa_groups);
 * no attention bias and no dropout;
+* in the forward pass, ``return_max_logit`` is not set (the backward pass may use them either way);
 * Q, K and V in separate tensors (no packed QKV or KV layouts);
 * mask type is ``no_mask`` or ``padding`` (no causal masks), without a sliding window;
 
@@ -345,13 +346,26 @@ At runtime, you can enable specific triton kernels using the specific environmen
 * NVTE_USE_LAYERNORM_TRITON=1 can be used to enable layernorm triton kernels.
 * NVTE_USE_RMSNORM_TRITON=1 can be used to enable rmsnorm triton kernels.
 
-MXFP8 support on ROCm (gfx95x only)
-^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
-MXFP8 is supported on gfx95x GPUs for limited number of configurations and its usage is disabled by default.
+MXFP8 support on ROCm (gfx95x and gfx1250)
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+MXFP8 is supported on gfx95x and gfx1250 GPUs for limited number of configurations and its usage is disabled by default.
 To enable MXFP8 support, use NVTE_ROCM_ENABLE_MXFP8 environment variable which can take the following values: 
 * 0 - disable MXFP8 support (default);
 * 1 - enable MXFP8 support in fp8;
 * 2 - make MXFP8 a default fp8 recipe.
+
+HipKittens dense GEMM support on ROCm (gfx950 and gfx1250)
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+When built with USE_HIPKITTENS_GEMM (default ON), TE has HipKittens kernels for dense MXFP8 GEMMs on gfx950 and gfx1250, and for BF16 and FP16 GEMMs on gfx1250.
+GEMMs that the HipKittens kernels do not support run on hipBLASLt.
+To select the backend, use NVTE_ROCM_USE_HIPBLASLT environment variable which can take the following values:
+
+* 0 - use HipKittens where supported;
+* 1 - use hipBLASLt. hipBLASLt does not support MXFP8 GEMMs with bias, and on gfx1250 also not MXFP8 GEMMs that accumulate into their output in NN or NT layout, such as wgrad with fused accumulation into main_grad.
+
+The default is 0 for MXFP8 GEMMs and 1 for BF16 and FP16 GEMMs. On gfx1250, GEMMs that hipBLASLt does not support use HipKittens even with 1.
+NVTE_ROCM_USE_HIPBLASLT_MXFP8 is deprecated; NVTE_ROCM_USE_HIPBLASLT_MXFP8=1 is equivalent to NVTE_ROCM_USE_HIPBLASLT=1.
+hipBLASLt algorithm selection (TE_HIPBLASLT_ALGO_LOAD and TE_HIPBLASLT_ALGO_SAVE) only applies to GEMMs that run on hipBLASLt.
 
 MXFP4 GEMM support on ROCm (gfx95x only)
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
