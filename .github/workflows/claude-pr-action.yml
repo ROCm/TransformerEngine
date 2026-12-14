@@ -27,7 +27,11 @@ name: Claude PR Action
 #       commenter check, not the PR author's.
 #     - Each request runs once; later pushes are not reviewed until someone
 #       asks again. The job fails if the PR head moved between the request
-#       and the checkout.
+#       and the checkout. For the comment trigger there is no payload field
+#       containing the PR head at the time of the comment,so `resolve` looks
+#       the head up live; a push landing in the (typically sub-second) gap
+#       between the comment and that lookup would still be reviewed -- a
+#       structural limit of `issue_comment`.
 #     - Claude Code configuration from the PR tree (`.claude/`, CLAUDE.md,
 #       `.mcp.json`) is deleted before Claude runs, since it can define hooks
 #       that execute shell commands with the job's secrets. The trusted
@@ -142,6 +146,7 @@ jobs:
           LABELER: ${{ github.event.sender.login }}
           PR_FROM_LABEL: ${{ github.event.pull_request.number }}
           BASE_FROM_LABEL: ${{ github.event.pull_request.base.ref }}
+          HEAD_FROM_LABEL: ${{ github.event.pull_request.head.sha }}
           COMMENT_BODY: ${{ github.event.comment.body }}
           COMMENTER: ${{ github.event.comment.user.login }}
           PR_FROM_COMMENT: ${{ github.event.issue.number }}
@@ -174,6 +179,7 @@ jobs:
               esac
               pr="$PR_FROM_LABEL"
               base="$BASE_FROM_LABEL"
+              head="$HEAD_FROM_LABEL"
               ;;
             issue_comment)
               # Look at the first whitespace-separated token. If it's not
@@ -226,26 +232,29 @@ jobs:
           # Look up the PR's actual merge target (unless workflow_dispatch
           # gave one) so the worker diffs against it, and record the head
           # commit the run was requested for so the worker can refuse to
-          # review anything pushed after the request.
-          #
-          # Capture gh's output with `$(...)` rather than feeding `read`
-          # through `<(...)`: a process substitution's exit status is not
-          # visible to the command reading from it, so a failing `gh pr view`
-          # would otherwise surface only as `read` hitting EOF — fail-closed
-          # under `set -e`, but without the ::error:: message below.
-          if ! pr_fields=$(gh pr view "$pr" \
-                             --repo "$GITHUB_REPOSITORY" \
-                             --json baseRefName,headRefOid \
-                             -q '"\(.baseRefName) \(.headRefOid)"'); then
-            echo "::error::Could not look up PR #$pr" >&2
-            exit 1
-          fi
-          read -r pr_base head <<<"$pr_fields"
+          # review anything pushed after the request. The label path already
+          # has both straight from the event payload (set above) and skips
+          # this lookup entirely.
           if [[ -z "${head:-}" ]]; then
-            echo "::error::Could not look up PR #$pr" >&2
-            exit 1
+            # Capture gh's output with `$(...)` rather than feeding `read`
+            # through `<(...)`: a process substitution's exit status is not
+            # visible to the command reading from it, so a failing `gh pr view`
+            # would otherwise surface only as `read` hitting EOF — fail-closed
+            # under `set -e`, but without the ::error:: message below.
+            if ! pr_fields=$(gh pr view "$pr" \
+                               --repo "$GITHUB_REPOSITORY" \
+                               --json baseRefName,headRefOid \
+                               -q '"\(.baseRefName) \(.headRefOid)"'); then
+              echo "::error::Could not look up PR #$pr" >&2
+              exit 1
+            fi
+            read -r pr_base head <<<"$pr_fields"
+            if [[ -z "${head:-}" ]]; then
+              echo "::error::Could not look up PR #$pr" >&2
+              exit 1
+            fi
+            base="${base:-$pr_base}"
           fi
-          base="${base:-$pr_base}"
 
           echo "action=$action" >> "$GITHUB_OUTPUT"
           echo "pr=$pr"         >> "$GITHUB_OUTPUT"
