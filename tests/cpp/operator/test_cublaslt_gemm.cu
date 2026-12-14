@@ -6,6 +6,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <iostream>
+#include <stdexcept>
 #include <string>
 #include <vector>
 #include <cuda_bf16.h>
@@ -13,6 +14,7 @@
 #include <gtest/gtest.h>
 #include <transformer_engine/cast.h>
 #include <transformer_engine/gemm.h>
+#include <transformer_engine/multi_stream.h>
 #include <transformer_engine/swizzle.h>
 #include <transformer_engine/transformer_engine.h>
 #include "../test_common.h"
@@ -41,6 +43,9 @@ std::vector<std::tuple<size_t, size_t, size_t>> test_case_sizes_mxfp8 = {
   {256, 256, 256},
   {768, 3072, 4096},
   {4096, 16384, 4096},
+  {4112, 512, 4112},
+  {2064, 16416, 768},
+  {4096, 8224, 2048},
 };
 
 // MXFP4 (m, k, n): M/N multiples of 32 (block size), K a multiple of 256 (see rocm_gemm.cu
@@ -480,7 +485,7 @@ __global__ void blockwise_ref_kernel(const uint8_t* __restrict__ a,
 
 // dgelu, written out rather than taken from common/util/math.h: a reference that calls the
 // implementation's own function cannot catch a bug in it.
-__device__ inline float ref_dgelu(float x) {
+__device__ __host__ inline float ref_dgelu(float x) {
   const float t = tanhf(0.79788456f * x * (1.f + 0.044715f * x * x));
   return 0.5f * x * ((1.f - t * t) * (0.79788456f + 0.1070322243f * x * x)) + 0.5f * (1.f + t);
 }
@@ -641,6 +646,12 @@ std::optional<std::string> checkMxFP8Support(const TestParams& params, const cud
     return std::nullopt;
   }
 #ifdef __HIP_PLATFORM_AMD__
+  if (prop.major == 12 && prop.minor == 5) {
+    if (params.use_gelu && !(params.transa && !params.transb)) {
+      return "HipKittens on gfx1250 has GELU epilogues for TN only";
+    }
+    return std::nullopt;
+  }
   if (!(prop.major == 9 && (prop.minor == 4 || prop.minor == 5))) {
     return "HipKittens requires gfx942 or gfx950";
   }
@@ -681,6 +692,13 @@ void performTest(const TestParams& params) {
   }
 
 #ifdef __HIP_PLATFORM_AMD__
+  if (!use_mxfp8 && !params.force_hipblaslt &&
+      !(prop.major == 12 && prop.minor == 5 && (atype == DType::kBFloat16 || atype == DType::kFloat16))) {
+    GTEST_SKIP() << "HipKittens 16-bit GEMM requires gfx1250 and BF16 or FP16 inputs";
+  }
+  if (!use_mxfp8 && !params.force_hipblaslt && params.use_gelu && !(params.transa && !params.transb)) {
+    GTEST_SKIP() << "HipKittens 16-bit GEMM with GELU is TN only";
+  }
 
   #if HIP_VERSION < 70200000
     if (prop.major == 9 && prop.minor == 5 &&
@@ -760,7 +778,8 @@ void performTest(const TestParams& params) {
     if (isFp8Type(dtype)) {
       GTEST_SKIP() << "GEMM with float8 output is not supported";
     }
-    if (params.use_gelu && (dtype == DType::kFloat32 || dtype == DType::kBFloat16)) {
+    const bool hk_gelu = !params.force_hipblaslt && params.transa && !params.transb;
+    if (params.use_gelu && (dtype == DType::kFloat32 || dtype == DType::kBFloat16) && !hk_gelu) {
       GTEST_SKIP() << "FP32 and BF16 GEMM with GELU is not supported in current config";
     }
   }
@@ -837,7 +856,7 @@ void performTest(const TestParams& params) {
     RefD,
     params.use_gelu ? &RefPreGeluOut : nullptr);
 
-  // On gfx1250, hipBLASLt MXFP8 kernels expect pre-swizzled scales.
+  // On gfx1250, MXFP8 GEMMs expect pre-swizzled scales.
   if (use_mxfp8 && prop.major == 12 && prop.minor == 5) {
     swizzle_mxfp8_scales(A, !a_colwise);
     swizzle_mxfp8_scales(B, !b_colwise);
@@ -940,7 +959,7 @@ void performDqTest(const TestParams &params) {
   nvte_dequantize(A_fp8.data(), A_ref.data(), 0);
   nvte_dequantize(B_fp8.data(), B_ref.data(), 0);
 
-  // On gfx1250, hipBLASLt MXFP8 kernels expect pre-swizzled scales.
+  // On gfx1250, MXFP8 GEMMs expect pre-swizzled scales.
   const bool a_colwise = !params.transa;
   const bool b_colwise = params.transb;
   if (prop.major == 12 && prop.minor == 5) {
@@ -1133,11 +1152,7 @@ void performMxfp4Test(const TestParams &params) {
 
 #define MAKE_TEST_PARAMS(P_)                                                    \
   bool force_hipblaslt_ = std::get<5>(GetParam());                              \
-  if (force_hipblaslt_) {                                                       \
-    setenv("NVTE_ROCM_USE_HIPBLASLT_MXFP8", "1", 1);                            \
-  } else {                                                                      \
-    setenv("NVTE_ROCM_USE_HIPBLASLT_MXFP8", "0", 1);                            \
-  }                                  \
+  setenv("NVTE_ROCM_USE_HIPBLASLT", force_hipblaslt_ ? "1" : "0", 1);           \
   TestParams P_ = {.m = std::get<0>(std::get<0>(GetParam())),                   \
                    .k = std::get<1>(std::get<0>(GetParam())),                   \
                    .n = std::get<2>(std::get<0>(GetParam())),                   \
@@ -1218,7 +1233,7 @@ INSTANTIATE_TEST_SUITE_P(OperatorTest, GEMMTestSuite,
                                             ::testing::Values(false, true),   //use_gelu
                                             ::testing::ValuesIn(kLayouts),    //transa,transb
                                             ::testing::Values(false),         //use mxfp8
-                                            ::testing::Values(true)),        //force hipblaslt
+                                            ::testing::Values(false, true)),  //force hipblaslt
                          GEMMTestName);
 
 INSTANTIATE_TEST_SUITE_P(OperatorTestFP8, FP8GEMMTestSuite,
@@ -1416,19 +1431,35 @@ void inject_degenerate_kblocks(Tensor* src, size_t rows, size_t cols) {
 Tensor make_blockwise_operand(const std::string& name, const std::vector<size_t>& shape,
                               NVTEScalingMode mode, bool force_pow2, float amax_epsilon,
                               bool degenerate, float src_scale,
-                              DType dtype = DType::kFloat8E4M3) {
+                              DType dtype = DType::kFloat8E4M3, bool columnwise = false) {
   Tensor src(name + "_bf16", shape, DType::kBFloat16);
   fillUniform(&src);
   if (src_scale != 0.0f) scale_source(&src, shape[0] * shape[1], src_scale);
   if (degenerate) inject_degenerate_kblocks(&src, shape[0], shape[1]);
 
-  Tensor out(name, shape, dtype, /*rowwise=*/true, /*columnwise=*/false, mode);
+  Tensor out(name, shape, dtype, /*rowwise=*/true, columnwise, mode);
   QuantizationConfigWrapper cfg;
   cfg.set_force_pow_2_scales(force_pow2);
   cfg.set_amax_epsilon(amax_epsilon);
   nvte_quantize_v2(src.data(), out.data(), cfg, 0);
   NVTE_CHECK_CUDA(cudaDeviceSynchronize());
   return out;
+}
+
+// Messages of the blockwise FP8 GEMM operand checks.
+constexpr const char* kBlockwiseKError = "must be multiple of 128 for blockwise FP8 scaling";
+constexpr const char* kBlockwiseAlignError = "requires 128-byte aligned A and B data";
+
+// Runs `gemm`, which must fail with an error containing `expected`.
+template <typename Gemm>
+void expect_blockwise_error(const Gemm& gemm, const char* expected) {
+  try {
+    gemm();
+  } catch (const std::runtime_error& e) {
+    EXPECT_NE(std::string(e.what()).find(expected), std::string::npos) << e.what();
+    return;
+  }
+  ADD_FAILURE() << "Blockwise FP8 GEMM was not rejected";
 }
 
 void performBlockwiseTest(const BlockwiseParams& p) {
@@ -1442,8 +1473,8 @@ void performBlockwiseTest(const BlockwiseParams& p) {
   if (p.fp32_scales && !is_gfx950) {
     GTEST_SKIP() << "The continuous fp32-scale kernel exists only on gfx950";
   }
-  if (p.m % 16 != 0 || p.k % 16 != 0) {
-    GTEST_SKIP() << "Blockwise FP8 GEMM requires M and K to be multiples of 16";
+  if (p.m % 16 != 0 || p.k % 128 != 0) {
+    GTEST_SKIP() << "Blockwise FP8 GEMM requires M to be a multiple of 16 and K of 128";
   }
   if (p.degenerate && p.k <= 3 * kBlockLen) {
     GTEST_SKIP() << "Degenerate case needs K > 384 to hold both injected k-blocks";
@@ -1631,6 +1662,11 @@ INSTANTIATE_TEST_SUITE_P(
                         DType::kFloat16},
         BlockwiseParams{256, 512, 256, false, true,  1e-4f, false, 0.0f, true,  false, false,
                         DType::kFloat32},
+        // fp16 output with pow2 scales, which gfx942 (no fp32-scale kernel) also runs.
+        BlockwiseParams{256, 512, 256, false, false, 1e-4f, false, 0.0f, false, false, false,
+                        DType::kFloat16},
+        BlockwiseParams{256, 512, 256, true,  false, 1e-4f, false, 0.0f, false, false, false,
+                        DType::kFloat16},
 
         // ---- e5m2 operands, which select the MFMA's cbsz/blgp codes ---------------------
         //
@@ -1643,7 +1679,30 @@ INSTANTIATE_TEST_SUITE_P(
         BlockwiseParams{256, 512, 256, true,  true,  1e-4f, false, 0.0f, false, false, false,
                         DType::kBFloat16, DType::kFloat8E5M2, DType::kFloat8E4M3},
         BlockwiseParams{256, 512, 256, false, true,  1e-4f, false, 0.0f, true,  false, false,
-                        DType::kBFloat16, DType::kFloat8E5M2, DType::kFloat8E4M3}),
+                        DType::kBFloat16, DType::kFloat8E5M2, DType::kFloat8E4M3},
+
+        // ---- K = 128 and an odd number of k-blocks -------------------------------------
+        //
+        // K = 128 is the only legal K that takes gfx950's partial-K kernel, and a single k-step
+        // on gfx942.  K = 384 is an odd number of k-blocks, so gfx950's double-buffered k-loop
+        // drains from the other buffer.
+        BlockwiseParams{256, 128, 256, false, false, 1e-4f, false, 0.0f},
+        BlockwiseParams{256, 128, 256, true,  false, 1e-4f, false, 0.0f},
+        BlockwiseParams{256, 128, 256, false, true,  1e-4f, false, 0.0f},
+        BlockwiseParams{256, 384, 256, false, false, 1e-4f, false, 0.0f},
+        BlockwiseParams{256, 384, 256, false, true,  1e-4f, false, 0.0f},
+        BlockwiseParams{256, 384, 256, true,  false, 1e-4f, false, 0.0f},
+        BlockwiseParams{256, 384, 256, true,  true,  1e-4f, false, 0.0f},
+
+        // ---- large K: FP8 row strides of 16 KiB and more -------------------------------------
+        //
+        // HipKittens buffer descriptors keep 14 stride bits: K = 16384 wraps to 0 (no cache
+        // swizzle), 20480 to 4096 and 28672 to 12288.  K = 20480 also runs with FP32 scales,
+        // which take gfx950's other main kernel.
+        BlockwiseParams{256, 16384, 256, false, false, 1e-4f, false, 0.0f},
+        BlockwiseParams{256, 20480, 256, true,  false, 1e-4f, false, 0.0f},
+        BlockwiseParams{256, 20480, 256, true,  true,  1e-4f, false, 0.0f},
+        BlockwiseParams{256, 28672, 256, false, false, 1e-4f, false, 0.0f}),
     BlockwiseTestName);
 
 // ---- regression: the 1Dx2D scale read must stay inside the scale tensor ---------------------
@@ -1772,37 +1831,30 @@ TEST(BlockwiseGEMMBoundaryTest, ScaleReadStaysInsideScaleTensor) {
               "blockwise-oob-probe: clean");
 }
 
-// ---- regression: gfx942 prefetch of operand rows not aligned to 128 B ----------------------
+// ---- blockwise FP8 GEMMs reject A/B data not aligned to 128 B ------------------------------
 //
-// K % 128 != 0 and 16-B-offset A/B bases must take the unswizzled prefetch.  The failure is
-// intermittent, so each case runs many GEMMs, alternating two operand sets.
+// The gfx942 kernel's cache-swizzled prefetch returns wrong data for rows that do not start on a
+// 128-byte line. The GEMM reads A columnwise unless transa, and B columnwise if transb.
 namespace {
 
 struct UnalignedRowsParams {
-  size_t k;
+  bool transa;
+  bool transb;
   bool a_2d_scaled;
   size_t a_offset;  // bytes
   size_t b_offset;  // bytes
 };
 
-constexpr size_t kUnalignedRowsMN = 2048;
-constexpr int kUnalignedRowsRuns = 100;
+constexpr size_t kUnalignedRowsMNK = 256;
 
-// Re-points t's rowwise data `offset` bytes into a fresh allocation.
-void move_rowwise_data(Tensor* t, size_t offset, CudaPtr<>* storage) {
-  *storage = cuda_alloc(bytes(t->rowwise_shape(), t->dtype()) + offset);
+// Re-points t's rowwise or columnwise data `offset` bytes into a fresh allocation.
+void move_data(Tensor* t, bool columnwise, size_t offset, CudaPtr<>* storage) {
+  const NVTEShape shape = columnwise ? t->columnwise_shape() : t->rowwise_shape();
+  *storage = cuda_alloc(bytes(shape, t->dtype()) + offset);
   const NVTEBasicTensor data{static_cast<char*>(storage->get()) + offset,
-                             static_cast<NVTEDType>(t->dtype()), t->rowwise_shape()};
-  nvte_set_tensor_param_v2(t->data(), kNVTERowwiseData, &data, sizeof(data));
-}
-
-// Copies src's rowwise data and scales into dst.
-void copy_operand(const Tensor& src, Tensor* dst) {
-  NVTE_CHECK_CUDA(cudaMemcpy(dst->rowwise_dptr(), src.rowwise_dptr(),
-                             bytes(src.rowwise_shape(), src.dtype()), cudaMemcpyDeviceToDevice));
-  NVTE_CHECK_CUDA(cudaMemcpy(dst->rowwise_scale_inv_dptr(), src.rowwise_scale_inv_dptr(),
-                             bytes(src.rowwise_scale_inv_shape(), DType::kFloat32),
-                             cudaMemcpyDeviceToDevice));
+                             static_cast<NVTEDType>(t->dtype()), shape};
+  nvte_set_tensor_param_v2(t->data(), columnwise ? kNVTEColumnwiseData : kNVTERowwiseData, &data,
+                           sizeof(data));
 }
 
 void performBlockwiseUnalignedRowsTest(const UnalignedRowsParams& p) {
@@ -1813,83 +1865,33 @@ void performBlockwiseUnalignedRowsTest(const UnalignedRowsParams& p) {
   }
   unsetenv("NVTE_FP8_BLOCK_SCALING_FP32_SCALES");
 
-  const size_t m = kUnalignedRowsMN;
-  const size_t n = kUnalignedRowsMN;
-  const NVTEScalingMode a_mode = p.a_2d_scaled ? NVTE_BLOCK_SCALING_2D : NVTE_BLOCK_SCALING_1D;
-  auto make_a = [&](const std::string& name) {
-    return make_blockwise_operand(name, {m, p.k}, a_mode, /*force_pow2=*/true,
-                                  /*amax_epsilon=*/1e-4f, /*degenerate=*/false, /*src_scale=*/0.0f);
-  };
-  auto make_b = [&](const std::string& name) {
-    return make_blockwise_operand(name, {n, p.k}, NVTE_BLOCK_SCALING_1D, /*force_pow2=*/true,
-                                  /*amax_epsilon=*/1e-4f, /*degenerate=*/false, /*src_scale=*/0.0f);
-  };
-
-  // Two operand sets and their references.
-  const dim3 block(16, 16);
-  const dim3 grid(static_cast<unsigned>((n + block.x - 1) / block.x),
-                  static_cast<unsigned>((m + block.y - 1) / block.y));
-  Tensor A[2], B[2], RefD[2];
-  Tensor Product("Product", TShape{n, m}, DType::kFloat32);
-  for (int s = 0; s < 2; ++s) {
-    A[s] = make_a("A" + std::to_string(s));
-    B[s] = make_b("B" + std::to_string(s));
-    RefD[s] = Tensor("RefD" + std::to_string(s), TShape{n, m}, DType::kBFloat16);
-    blockwise_ref_kernel<<<grid, block, 0, 0>>>(
-        static_cast<const uint8_t*>(A[s].rowwise_dptr()),
-        static_cast<const uint8_t*>(B[s].rowwise_dptr()),
-        static_cast<const float*>(A[s].rowwise_scale_inv_dptr()),
-        static_cast<const float*>(B[s].rowwise_scale_inv_dptr()),
-        m, p.k, n, p.a_2d_scaled, /*a_e5m2=*/false, /*b_e5m2=*/false,
-        static_cast<float*>(Product.rowwise_dptr()));
-    NVTE_CHECK_CUDA(cudaGetLastError());
-    blockwise_ref_epilogue<bf16><<<grid, block, 0, 0>>>(
-        static_cast<const float*>(Product.rowwise_dptr()), nullptr, nullptr, nullptr,
-        /*beta=*/0.0f, m, n, static_cast<bf16*>(RefD[s].rowwise_dptr()));
-    NVTE_CHECK_CUDA(cudaGetLastError());
-    RefD[s].to_cpu();
-  }
-
-  // GEMM operands, refilled from one of the two sets before each run.
-  Tensor WorkA = make_a("WorkA");
-  Tensor WorkB = make_b("WorkB");
+  // M = N = K, so A and B have the same shape in every layout.
+  const size_t dim = kUnalignedRowsMNK;
+  Tensor A = make_blockwise_operand(
+      "A", {dim, dim}, p.a_2d_scaled ? NVTE_BLOCK_SCALING_2D : NVTE_BLOCK_SCALING_1D,
+      /*force_pow2=*/true, /*amax_epsilon=*/1e-4f, /*degenerate=*/false, /*src_scale=*/0.0f,
+      DType::kFloat8E4M3, /*columnwise=*/!p.transa);
+  Tensor B = make_blockwise_operand("B", {dim, dim}, NVTE_BLOCK_SCALING_1D, /*force_pow2=*/true,
+                                    /*amax_epsilon=*/1e-4f, /*degenerate=*/false,
+                                    /*src_scale=*/0.0f, DType::kFloat8E4M3,
+                                    /*columnwise=*/p.transb);
   CudaPtr<> a_storage, b_storage;
   if (p.a_offset != 0) {
-    move_rowwise_data(&WorkA, p.a_offset, &a_storage);
+    move_data(&A, /*columnwise=*/!p.transa, p.a_offset, &a_storage);
   }
   if (p.b_offset != 0) {
-    move_rowwise_data(&WorkB, p.b_offset, &b_storage);
+    move_data(&B, /*columnwise=*/p.transb, p.b_offset, &b_storage);
   }
 
-  Tensor D("D", TShape{n, m}, DType::kBFloat16);
+  Tensor D("D", TShape{dim, dim}, DType::kBFloat16);
   Tensor bias;
   Tensor pre_gelu_out;
   Tensor Workspace("Workspace", TShape{static_cast<size_t>(67'108'864)}, DType::kByte);
-  for (int run = 0; run < kUnalignedRowsRuns; ++run) {
-    const int s = run % 2;
-    SCOPED_TRACE("GEMM run " + std::to_string(run + 1) + " on operand set " + std::to_string(s));
-    copy_operand(A[s], &WorkA);
-    copy_operand(B[s], &WorkB);
-    // Finite fill, so an unwritten D fails the comparison.
-    NVTE_CHECK_CUDA(cudaMemset(D.rowwise_dptr(), 0x7B, n * m * sizeof(bf16)));
-    nvte_cublas_gemm(WorkA.data(), WorkB.data(), D.data(), bias.data(), pre_gelu_out.data(),
-                     /*transa=*/true, /*transb=*/false, /*grad=*/false, Workspace.data(),
-                     /*accumulate=*/false, /*use_split_accumulator=*/true,
-                     prop.multiProcessorCount, /*stream=*/0);
-    NVTE_CHECK_CUDA(cudaDeviceSynchronize());
-    compareResults("D", D, RefD[s].rowwise_cpu_dptr<bf16>(), /*rowwise=*/true,
-                   /*atol=*/1e-3, /*rtol=*/6e-2);
-    // compareResults does not flag NaN.
-    const bf16* d = D.rowwise_cpu_dptr<bf16>();
-    size_t non_finite = 0;
-    for (size_t i = 0; i < n * m; ++i) {
-      non_finite += std::isfinite(static_cast<float>(d[i])) ? 0 : 1;
-    }
-    EXPECT_EQ(non_finite, 0u);
-    if (::testing::Test::HasFailure()) {
-      break;
-    }
-  }
+  expect_blockwise_error([&]() {
+    nvte_cublas_gemm(A.data(), B.data(), D.data(), bias.data(), pre_gelu_out.data(), p.transa,
+                     p.transb, /*grad=*/false, Workspace.data(), /*accumulate=*/false,
+                     /*use_split_accumulator=*/true, prop.multiProcessorCount, /*stream=*/0);
+  }, kBlockwiseAlignError);
 }
 
 }  // namespace
@@ -1903,12 +1905,16 @@ TEST_P(BlockwiseUnalignedRowsGEMMTestSuite, TestFp8Blockwise) {
 
 INSTANTIATE_TEST_SUITE_P(
     OperatorTestBlockwise, BlockwiseUnalignedRowsGEMMTestSuite,
-    ::testing::Values(UnalignedRowsParams{320, false, 0, 0}, UnalignedRowsParams{320, true, 0, 0},
-                      UnalignedRowsParams{256, false, 16, 0}, UnalignedRowsParams{256, false, 0, 16},
-                      UnalignedRowsParams{256, true, 16, 0}, UnalignedRowsParams{256, true, 0, 16}),
+    ::testing::Values(UnalignedRowsParams{true, false, false, 16, 0},
+                      UnalignedRowsParams{true, false, false, 0, 16},
+                      UnalignedRowsParams{true, false, true, 16, 0},
+                      UnalignedRowsParams{true, false, true, 0, 16},
+                      UnalignedRowsParams{false, false, false, 16, 0},
+                      UnalignedRowsParams{false, true, false, 0, 16}),
     [](const testing::TestParamInfo<UnalignedRowsParams>& info) {
       const auto& p = info.param;
-      std::string name = "K" + std::to_string(p.k) + (p.a_2d_scaled ? "x1Dx2D" : "x1Dx1D");
+      std::string name = std::string(p.transa ? "T" : "N") + (p.transb ? "T" : "N") +
+                         (p.a_2d_scaled ? "x1Dx2D" : "x1Dx1D");
       if (p.a_offset != 0) {
         name += "xAoffset" + std::to_string(p.a_offset);
       }
@@ -1917,5 +1923,218 @@ INSTANTIATE_TEST_SUITE_P(
       }
       return name;
     });
+
+// ---- blockwise FP8 GEMMs reject K % 128 != 0 -----------------------------------------------
+TEST(BlockwiseRulesGEMMTestSuite, RejectsKNotMultipleOf128) {
+  cudaDeviceProp prop;
+  (void)cudaGetDeviceProperties(&prop, 0);
+  if (!(prop.major == 9 && prop.minor >= 4)) {
+    GTEST_SKIP() << "Blockwise FP8 GEMM is supported only on gfx942 and gfx950";
+  }
+
+  constexpr size_t kM = 256;
+  constexpr size_t kN = 256;
+  Tensor D("D", TShape{kN, kM}, DType::kBFloat16);
+  Tensor bias;
+  Tensor pre_gelu_out;
+  Tensor Workspace("Workspace", TShape{static_cast<size_t>(67'108'864)}, DType::kByte);
+  // Multiples of 16 but not of 128.
+  for (const size_t k : {64, 192, 320}) {
+    for (const bool a_2d_scaled : {false, true}) {
+      SCOPED_TRACE("K=" + std::to_string(k) + (a_2d_scaled ? " 1Dx2D" : " 1Dx1D"));
+      Tensor A = make_blockwise_operand(
+          "A", {kM, k}, a_2d_scaled ? NVTE_BLOCK_SCALING_2D : NVTE_BLOCK_SCALING_1D,
+          /*force_pow2=*/true, /*amax_epsilon=*/1e-4f, /*degenerate=*/false, /*src_scale=*/0.0f);
+      Tensor B = make_blockwise_operand("B", {kN, k}, NVTE_BLOCK_SCALING_1D, /*force_pow2=*/true,
+                                        /*amax_epsilon=*/1e-4f, /*degenerate=*/false,
+                                        /*src_scale=*/0.0f);
+      expect_blockwise_error([&]() {
+        nvte_cublas_gemm(A.data(), B.data(), D.data(), bias.data(), pre_gelu_out.data(),
+                         /*transa=*/true, /*transb=*/false, /*grad=*/false, Workspace.data(),
+                         /*accumulate=*/false, /*use_split_accumulator=*/true,
+                         prop.multiProcessorCount, /*stream=*/0);
+      }, kBlockwiseKError);
+    }
+  }
+}
+
+namespace {
+
+// With the single-launch grouped GEMMs requested, blockwise FP8 must still run per GEMM, and a
+// grouped GEMM with one bad operand must be rejected before any of its GEMMs launches. Only the
+// second GEMM breaks a rule: its K is k1, and its B data is moved by b1_offset bytes.
+void performGroupedRejectsTest(size_t k1, size_t b1_offset, const char* expected) {
+  cudaDeviceProp prop;
+  (void)cudaGetDeviceProperties(&prop, 0);
+  if (!(prop.major == 9 && prop.minor >= 4)) {
+    GTEST_SKIP() << "Blockwise FP8 GEMM is supported only on gfx942 and gfx950";
+  }
+
+  constexpr size_t kM = 256;
+  constexpr size_t kN = 256;
+  const std::vector<size_t> ks = {256, k1};
+  const int num_gemms = static_cast<int>(ks.size());
+  std::vector<Tensor> A, B, D;
+  std::vector<Tensor> bias(num_gemms), pre_gelu_out(num_gemms);
+  for (int i = 0; i < num_gemms; ++i) {
+    const std::string idx = std::to_string(i);
+    A.push_back(make_blockwise_operand("A" + idx, {kM, ks[i]}, NVTE_BLOCK_SCALING_1D,
+                                       /*force_pow2=*/true, /*amax_epsilon=*/1e-4f,
+                                       /*degenerate=*/false, /*src_scale=*/0.0f));
+    B.push_back(make_blockwise_operand("B" + idx, {kN, ks[i]}, NVTE_BLOCK_SCALING_1D,
+                                       /*force_pow2=*/true, /*amax_epsilon=*/1e-4f,
+                                       /*degenerate=*/false, /*src_scale=*/0.0f));
+    D.emplace_back("D" + idx, TShape{kN, kM}, DType::kBFloat16);
+    // Sentinel fill, so a GEMM that ran shows up.
+    NVTE_CHECK_CUDA(cudaMemset(D[i].rowwise_dptr(), 0x7B, kN * kM * sizeof(bf16)));
+  }
+  CudaPtr<> b1_storage;
+  if (b1_offset != 0) {
+    move_data(&B[1], /*columnwise=*/false, b1_offset, &b1_storage);
+  }
+  std::vector<NVTETensor> A_ptrs, B_ptrs, D_ptrs, bias_ptrs, gelu_ptrs;
+  for (int i = 0; i < num_gemms; ++i) {
+    A_ptrs.push_back(A[i].data());
+    B_ptrs.push_back(B[i].data());
+    D_ptrs.push_back(D[i].data());
+    bias_ptrs.push_back(bias[i].data());
+    gelu_ptrs.push_back(pre_gelu_out[i].data());
+  }
+  // The per-GEMM path takes workspace[i % num_streams].
+  const int num_streams = nvte_get_num_compute_streams();
+  std::vector<Tensor> workspaces;
+  for (int s = 0; s < num_streams; ++s) {
+    workspaces.emplace_back("Workspace" + std::to_string(s),
+                            TShape{static_cast<size_t>(67'108'864)}, DType::kByte);
+  }
+  std::vector<NVTETensor> workspace_ptrs;
+  for (const Tensor& w : workspaces) {
+    workspace_ptrs.push_back(w.data());
+  }
+
+  setenv("NVTE_USE_CUTLASS_GROUPED_GEMM", "1", 1);
+  expect_blockwise_error([&]() {
+    nvte_multi_tensor_gemm(A_ptrs.data(), B_ptrs.data(), D_ptrs.data(), bias_ptrs.data(),
+                           gelu_ptrs.data(), num_gemms, /*transa=*/true, /*transb=*/false,
+                           /*grad=*/false, workspace_ptrs.data(), /*accumulate=*/false,
+                           /*use_split_accumulator=*/true, prop.multiProcessorCount,
+                           /*stream=*/0);
+  }, expected);
+  unsetenv("NVTE_USE_CUTLASS_GROUPED_GEMM");
+
+  // The valid first GEMM must not have run either.
+  NVTE_CHECK_CUDA(cudaDeviceSynchronize());
+  std::vector<uint8_t> d0(kN * kM * sizeof(bf16));
+  NVTE_CHECK_CUDA(cudaMemcpy(d0.data(), D[0].rowwise_dptr(), d0.size(), cudaMemcpyDeviceToHost));
+  size_t changed = 0;
+  for (const uint8_t byte : d0) {
+    changed += byte == 0x7B ? 0 : 1;
+  }
+  EXPECT_EQ(changed, 0u);
+}
+
+}  // namespace
+
+TEST(BlockwiseRulesGEMMTestSuite, GroupedRejectsKNotMultipleOf128) {
+  performGroupedRejectsTest(/*k1=*/192, /*b1_offset=*/0, kBlockwiseKError);
+}
+
+TEST(BlockwiseRulesGEMMTestSuite, GroupedRejectsUnalignedData) {
+  performGroupedRejectsTest(/*k1=*/256, /*b1_offset=*/16, kBlockwiseAlignError);
+}
+
+struct HkEpilogueParams {
+  const char* name;
+  size_t m, k, n;
+  Layout layout;
+  bool bias_grad;
+  bool dgelu;
+  float alpha;
+  float beta;
+  bool fp32_output;
+};
+
+template <typename D_Type>
+void performHkEpilogueTest(const HkEpilogueParams& p) {
+  cudaDeviceProp prop;
+  (void)cudaGetDeviceProperties(&prop, 0);
+  if (!(prop.major == 12 && prop.minor == 5)) {
+    GTEST_SKIP() << "HipKittens 16-bit GEMM requires gfx1250";
+  }
+  setenv("NVTE_ROCM_USE_HIPBLASLT", "0", 1);
+  const DType dtype = TypeInfo<D_Type>::dtype;
+  const TestParams params = {p.m, p.k, p.n, false, false, p.layout.first, p.layout.second,
+                             NVTEScalingMode::NVTE_DELAYED_TENSOR_SCALING, false};
+  Tensor A("A", params.transa ? TShape{p.m, p.k} : TShape{p.k, p.m}, DType::kBFloat16);
+  Tensor B("B", params.transb ? TShape{p.k, p.n} : TShape{p.n, p.k}, DType::kBFloat16);
+  Tensor D("D", TShape{p.n, p.m}, dtype);
+  Tensor product("product", TShape{p.n, p.m}, DType::kFloat32);
+  Tensor bias_grad, gelu_aux;
+  Tensor Workspace("Workspace", TShape{134'217'728}, DType::kByte);
+  fillUniform(&A);
+  fillUniform(&B);
+  fillUniform(&D);
+  if (p.bias_grad) {
+    bias_grad = Tensor("bias_grad", TShape{p.n}, dtype);
+  }
+  if (p.dgelu) {
+    gelu_aux = Tensor("gelu_aux", TShape{p.n, p.m}, DType::kBFloat16);
+    fillUniform(&gelu_aux);
+  }
+
+  run_reference<bf16, bf16, bf16, bf16, fp32>(params, A, B, nullptr, product, product, nullptr);
+  product.to_cpu();
+  std::vector<D_Type> ref_d(p.m * p.n);
+  for (size_t i = 0; i < p.m * p.n; ++i) {
+    float x = p.alpha * product.rowwise_cpu_dptr<fp32>()[i] +
+              p.beta * static_cast<float>(D.rowwise_cpu_dptr<D_Type>()[i]);
+    if (p.dgelu) {
+      x *= ref_dgelu(static_cast<float>(gelu_aux.rowwise_cpu_dptr<bf16>()[i]));
+    }
+    ref_d[i] = static_cast<D_Type>(x);
+  }
+
+  nvte_cublas_gemm_scaled(A.data(), B.data(), D.data(), bias_grad.data(), gelu_aux.data(),
+                          params.transa, params.transb, p.bias_grad || p.dgelu, Workspace.data(),
+                          p.alpha, p.beta, false, prop.multiProcessorCount, 0);
+  D.to_cpu();
+  (void)cudaDeviceSynchronize();
+  auto err = cudaGetLastError();
+  ASSERT_EQ(err, cudaSuccess) << cudaGetErrorString(err);
+
+  auto [atol, rtol] = getTestTolerances(DType::kBFloat16, false, false);
+  compareResults("D", D, ref_d.data(), true, atol, rtol);
+  if (p.bias_grad) {
+    std::vector<D_Type> ref_bias_grad(p.n);
+    for (size_t j = 0; j < p.n; ++j) {
+      float sum = 0.0f;
+      for (size_t kk = 0; kk < p.k; ++kk) {
+        const size_t idx = params.transb ? kk * p.n + j : j * p.k + kk;
+        sum += static_cast<float>(B.rowwise_cpu_dptr<bf16>()[idx]);
+      }
+      ref_bias_grad[j] = static_cast<D_Type>(sum);
+    }
+    bias_grad.to_cpu();
+    compareResults("bias_grad", bias_grad, ref_bias_grad.data(), true, atol, rtol);
+  }
+}
+
+class HkEpilogueGEMMTestSuite : public ::testing::TestWithParam<HkEpilogueParams> {};
+
+TEST_P(HkEpilogueGEMMTestSuite, Testbf16xbf16) {
+  if (GetParam().fp32_output) {
+    performHkEpilogueTest<fp32>(GetParam());
+  } else {
+    performHkEpilogueTest<bf16>(GetParam());
+  }
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    OperatorTestHK, HkEpilogueGEMMTestSuite,
+    ::testing::Values(
+        HkEpilogueParams{"BiasGradAccumulateFp32", 520, 200, 1000, kNT, true, false, 1.0f, 1.0f, true},
+        HkEpilogueParams{"AlphaDGelu", 520, 200, 1000, kNN, false, true, 0.5f, 0.0f, false},
+        HkEpilogueParams{"SplitKAlphaAccumulate", 768, 4096, 1024, kTN, false, false, 0.5f, 1.0f, false}),
+    [](const testing::TestParamInfo<HkEpilogueParams>& info) { return std::string(info.param.name); });
 
 #endif  // __HIP_PLATFORM_AMD__

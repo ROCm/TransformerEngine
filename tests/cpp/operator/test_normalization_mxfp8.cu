@@ -260,10 +260,17 @@ std::vector<std::pair<size_t, size_t>> test_cases = {
   {2048, 12288},
 };
 
-// Index of compact scaling factor (i, j) in the GEMM-swizzled layout: 128x4 tiles of i x j,
-// num_tiles_j tiles along j.
-size_t swizzled_scale_idx(size_t i, size_t j, size_t num_tiles_j) {
+// Index of compact scaling factor (i, j) of [num_i, num_j] scaling factors in the GEMM-swizzled
+// layout.
+size_t swizzled_scale_idx(size_t i, size_t j, size_t num_i, size_t num_j) {
+#ifdef __HIP_PLATFORM_AMD__
+  // gfx1250 (swizzle_scaling_factors_mx): groups of 4 along j, with the 4 of each i together.
+  return (j / 4) * (num_i * 4) + i * 4 + j % 4;
+#else
+  // 128x4 tiles of i x j.
+  const size_t num_tiles_j = num_j / 4;
   return ((i / 128) * num_tiles_j + j / 4) * 512 + (i % 32) * 16 + ((i % 128) / 32) * 4 + j % 4;
+#endif
 }
 
 // RMSNorm with MXFP8 output written with GEMM-swizzled scaling factors must give the same
@@ -318,7 +325,7 @@ void performSwizzledScalesTest(const size_t N, const size_t H, const bool is_tra
   const uint8_t *compact = z.rowwise_cpu_scale_inv_ptr<uint8_t>();
   for (size_t i = 0; i < row_dim0; ++i) {
     for (size_t j = 0; j < row_dim1; ++j) {
-      ref[swizzled_scale_idx(i, j, row_dim1 / 4)] = compact[i * row_dim1 + j];
+      ref[swizzled_scale_idx(i, j, row_dim0, row_dim1)] = compact[i * row_dim1 + j];
     }
   }
   compareResults("rowwise_scales", z_swizzled.rowwise_cpu_scale_inv_ptr<uint8_t>(), ref.data(),
@@ -327,15 +334,15 @@ void performSwizzledScalesTest(const size_t N, const size_t H, const bool is_tra
   if (is_training) {
     compareResults("colwise_data", bytes(z_swizzled.columnwise_cpu_dptr<OutputType>()),
                    bytes(z.columnwise_cpu_dptr<OutputType>()), N * H);
-    // Compact column-wise scaling factors are [rows / 32, cols]; the swizzled layout tiles
-    // columns by 128 and scale rows by 4.
+    // Compact column-wise scaling factors are [rows / 32, cols]; the swizzled layout groups the
+    // scale rows by 4 for each column.
     const NVTEShape col_shape = z.columnwise_scale_inv_shape();
     const size_t col_dim0 = col_shape.data[0], col_dim1 = col_shape.data[1];
     ref.assign(col_dim0 * col_dim1, 0);
     compact = z.columnwise_cpu_scale_inv_ptr<uint8_t>();
     for (size_t i = 0; i < col_dim0; ++i) {
       for (size_t j = 0; j < col_dim1; ++j) {
-        ref[swizzled_scale_idx(j, i, col_dim0 / 4)] = compact[i * col_dim1 + j];
+        ref[swizzled_scale_idx(j, i, col_dim1, col_dim0)] = compact[i * col_dim1 + j];
       }
     }
     compareResults("colwise_scales", z_swizzled.columnwise_cpu_scale_inv_ptr<uint8_t>(),
@@ -426,7 +433,10 @@ TEST_P(MxNormSwizzledScalesTestSuite, TestMxRMSNormSwizzledScales) {
   using namespace test;
 
 #ifdef __HIP_PLATFORM_AMD__
-  GTEST_SKIP() << "Fused RMSNorm with GEMM-swizzled MXFP8 scales is not supported on ROCm.";
+  // Only the gfx1250 kernels write GEMM-swizzled MXFP8 scales.
+  if (getDeviceComputeCapability() != 125) {
+    GTEST_SKIP() << "Fused RMSNorm with GEMM-swizzled MXFP8 scales needs gfx1250 on ROCm.";
+  }
 #endif
 
   const DType input_type = std::get<0>(GetParam());
