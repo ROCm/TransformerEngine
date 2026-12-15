@@ -10,7 +10,7 @@
 #
 # Usage: ci/install_deps.sh [gfx942|gfx950] [options]
 #   The arch defaults to the GPUs', or without GPUs and the check, to the first in pyproject.toml.
-#   --frameworks torch|jax|both   what to install (default both, into one venv)
+#   --frameworks torch|jax|all    what to install (default all, into one venv)
 #   --update-locks                regenerate ci/deps/uv.lock from ci/deps/pyproject.toml first
 #   --no-gpu-check                skip the GPU arch and device checks (GPU-less builders)
 #   --no-flash-attn               leave Flash Attention out. Otherwise its wheel is built here
@@ -31,11 +31,11 @@ AITER_CK_COMMIT=$(setting aiter-ck-commit)
 GPU_ARCHS=$(sed -n 's/^\(gfx[0-9a-f]*\) *=.*/\1/p' "$PYPROJECT" | xargs)
 
 ARCH=""
-FRAMEWORKS=both
+FRAMEWORKS=all
 UPDATE_LOCKS=""
 GPU_CHECK=1
 FLASH_ATTN=1
-USAGE="Usage: $0 [gfx942|gfx950] [--frameworks torch|jax|both] [--update-locks] [--no-gpu-check] [--no-flash-attn]"
+USAGE="Usage: $0 [gfx942|gfx950] [--frameworks torch|jax|all] [--update-locks] [--no-gpu-check] [--no-flash-attn]"
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --frameworks) FRAMEWORKS="$2"; shift 2 ;;
@@ -48,10 +48,10 @@ while [[ $# -gt 0 ]]; do
 done
 case "$FRAMEWORKS" in
     torch|jax) VENV="/opt/venv-${FRAMEWORKS}" ;;
-    both) VENV=/opt/venv ;;
+    all) VENV=/opt/venv ;;
     *) echo "$USAGE" >&2; exit 1 ;;
 esac
-has() { [[ "$FRAMEWORKS" == both || "$FRAMEWORKS" == "$1" ]]; }
+has() { [[ "$FRAMEWORKS" == all || "$FRAMEWORKS" == "$1" ]]; }
 
 # GPU arch of the visible devices, from KFD's gfx_target_version (e.g. 90402 = gfx942)
 gpu_archs() {
@@ -130,7 +130,7 @@ fail_log() {
     exit 1
 }
 
-echo "== Installing ${FRAMEWORKS/both/torch and JAX} for ${ARCH} into ${VENV}"
+echo "== Installing ${FRAMEWORKS/all/torch and JAX} for ${ARCH} into ${VENV}"
 
 # The base image has no curl; apt can't run twice at once, so this goes first
 if ! command -v curl > /dev/null; then
@@ -250,7 +250,7 @@ fi
 
 # --- Checks ---
 # A single framework's venv has none of the other's packages
-if [[ "$FRAMEWORKS" != both ]]; then
+if [[ "$FRAMEWORKS" != all ]]; then
     declare -A NOT_IN=( [torch]="jax flax" [jax]="torch flash_attn aiter flydsl torchvision" )
     for mod in ${NOT_IN[$FRAMEWORKS]}; do
         if "$VENV/bin/python" -c "import importlib.util, sys; sys.exit(importlib.util.find_spec('$mod') is None)"; then
