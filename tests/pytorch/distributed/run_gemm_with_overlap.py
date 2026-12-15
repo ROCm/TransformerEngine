@@ -181,6 +181,7 @@ def _parse_args(argv=None, namespace=None):
         help=(
             "Override the relative-error tolerance used in the numerical check. "
             "When unset, defaults to 0.125 with a quantized GEMM output and 0.02 otherwise."
+            " On ROCm the non-quantized-output default is 0.03."
         ),
     )
     parser.add_argument(
@@ -190,6 +191,7 @@ def _parse_args(argv=None, namespace=None):
         help=(
             "Override the absolute-error tolerance used in the numerical check. "
             "When unset, defaults to 0.0625 with a quantized GEMM output and 0.002 otherwise."
+            " On ROCm the non-quantized-output default is 0.01."
         ),
     )
     parser.add_argument(
