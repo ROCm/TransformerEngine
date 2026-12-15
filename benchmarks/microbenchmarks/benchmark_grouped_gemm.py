@@ -54,7 +54,10 @@ RECIPES = build_recipes(names=("bf16", "fp8", "fp8_block_e8m0", "fp8_block_fp32"
 # the older catch-all NVTE_USE_CUTLASS_GROUPED_GEMM stays unset); NVTE_USE_GROUPED_GEMM_TRITON
 # routes bf16 to the Triton grouped GEMM. Per-expert MXFP8 GEMMs default to dense HipKittens
 # on gfx950 ("hipkittens_per_expert", TE's default MXFP8 path), so "hipblaslt" forces hipBLASLt
-# via NVTE_ROCM_USE_HIPBLASLT_MXFP8. Per-expert blockwise FP8 GEMMs always run on HipKittens;
+# via NVTE_ROCM_USE_HIPBLASLT_MXFP8. On gfx1250 the HipKittens grouped GEMM is the default for
+# bf16 and MXFP8, so the per-expert backends turn it off with NVTE_USE_HIPKITTENS_GROUPED_GEMM=0
+# (their per-expert GEMMs run on dense HipKittens there, also under "hipblaslt" for bf16).
+# Per-expert blockwise FP8 GEMMs always run on HipKittens;
 # NVTE_USE_BLOCKWISE_GMM_TRITON routes them to the Triton blockwise grouped GEMM (grouped_linear.py).
 _CUTLASS = "NVTE_USE_CUTLASS_GROUPED_GEMM"
 _CK = "NVTE_USE_CK_GROUPED_GEMM"
@@ -66,16 +69,16 @@ _HIPBLASLT_MXFP8 = "NVTE_ROCM_USE_HIPBLASLT_MXFP8"
 _UNSET = {_CUTLASS: None, _CK: None, _HK: None, _TRITON: None, _TRITON_BLOCKWISE: None,
           _HIPBLASLT_MXFP8: None}
 GROUPED_BACKENDS = {
-    "hipblaslt":  {**_UNSET, _HIPBLASLT_MXFP8: "1"},
-    "hipkittens_per_expert": _UNSET,
+    "hipblaslt":  {**_UNSET, _HK: "0", _HIPBLASLT_MXFP8: "1"},
+    "hipkittens_per_expert": {**_UNSET, _HK: "0"},
     "ck_tile":    {**_UNSET, _CK: "1"},
     "hipkittens_grouped": {**_UNSET, _HK: "1"},
     # Each toggle applies to its own precision only (bf16 / blockwise FP8).
-    "triton":     {**_UNSET, _TRITON: "1", _TRITON_BLOCKWISE: "1"},
+    "triton":     {**_UNSET, _HK: "0", _TRITON: "1", _TRITON_BLOCKWISE: "1"},
 }
 
 _BACKENDS_BY_PRECISION = {
-    "bf16": ["hipblaslt", "ck_tile", "triton"],
+    "bf16": ["hipblaslt", "hipkittens_per_expert", "hipkittens_grouped", "ck_tile", "triton"],
     "fp8": ["hipblaslt", "ck_tile"],
     "fp8_block_e8m0": ["hipkittens_per_expert", "triton"],
     "fp8_block_fp32": ["hipkittens_per_expert", "triton"],
@@ -367,13 +370,16 @@ def test_grouped_gemm(request, microbench, case, monkeypatch):
     if backend in ("ck_tile", "hipkittens_grouped") and case["B"] <= 1:
         pytest.skip(f"{backend} grouped GEMM needs num_groups > 1")
     blockwise = case["recipe"].startswith("fp8_block")
+    gfx1250 = get_device_compute_capability() == (12, 5)
     hk_mxfp8 = backend.startswith("hipkittens") and not blockwise
     # Dense HipKittens per expert silently falls back to hipBLASLt for unaligned GEMMs.
-    if hk_mxfp8 and (case["N"] % 256 or case["K"] % 256):
+    if hk_mxfp8 and not gfx1250 and (case["N"] % 256 or case["K"] % 256):
         pytest.skip("HipKittens GEMM needs 256-aligned expert dims")
     # HK-vs-CK grouped MXFP8 is latched per process (rocm_gemm.cu); arch gates keep them apart.
-    if hk_mxfp8 and get_device_compute_capability() != (9, 5):
-        pytest.skip("HipKittens GEMM is gfx950-only")
+    if hk_mxfp8 and not gfx1250 and get_device_compute_capability() != (9, 5):
+        pytest.skip("HipKittens GEMM is gfx950 and gfx1250 only")
+    if hk_mxfp8 and not gfx1250 and case["recipe"] == "bf16":
+        pytest.skip("HipKittens bf16 GEMM is gfx1250-only")
     if backend == "triton" and get_device_compute_capability() == (12, 5):
         pytest.skip("Triton grouped GEMM hangs or crashes on many configs on gfx1250")
     if backend == "hipkittens_per_expert" and not te_honors_env(_HIPBLASLT_MXFP8):
@@ -384,6 +390,8 @@ def test_grouped_gemm(request, microbench, case, monkeypatch):
     # so old builds show no data instead of silently measuring hipBLASLt. Builds that
     # don't read NVTE_ROCM_USE_HIPBLASLT_MXFP8 already run hipBLASLt per expert.
     ignored = {_HIPBLASLT_MXFP8, _TRITON if blockwise else _TRITON_BLOCKWISE}
+    if backend != "hipkittens_grouped":
+        ignored.add(_HK)
     required = [k for k, v in GROUPED_BACKENDS[backend].items()
                 if v is not None and k not in ignored]
     if required and not all(te_honors_env(k) for k in required):

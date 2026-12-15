@@ -1164,6 +1164,12 @@ bool try_kittens_grouped_mxfp8_gemm(const NVTETensor *A, const NVTETensor *B, NV
 bool try_kittens_grouped_mxfp8_wgrad(const NVTETensor *A, const NVTETensor *B, NVTETensor *D,
     int num_gemms, bool transa, bool transb, NVTETensor *workspace,
     bool accumulate, cudaStream_t stream);
+bool try_kittens_grouped_f16_gemm(const NVTETensor *A, const NVTETensor *B, NVTETensor *D, const NVTETensor *bias,
+    int num_gemms, bool transa, bool transb, bool grad, NVTETensor *workspace,
+    bool accumulate, int math_sm_count, cudaStream_t stream);
+bool kittens_grouped_gemm_default(const NVTETensor *A, const NVTETensor *B, NVTETensor *D, const NVTETensor *bias,
+    const NVTETensor *pre_gelu_out, int num_gemms, bool transa, bool transb, bool grad, NVTETensor *workspace,
+    bool accumulate, int math_sm_count, bool use_cutlass, cudaStream_t stream);
 }
 #endif
 
@@ -1193,6 +1199,17 @@ void nvte_multi_tensor_gemm(const NVTETensor *A, const NVTETensor *B, NVTETensor
                              workspace, accumulate, use_split_accumulator, math_sm_count, stream);
   };
 
+#if defined(__HIP_PLATFORM_AMD__) && defined(USE_HIPKITTENS_GEMM)
+  // gfx1250 runs grouped GEMMs in one HipKittens launch by default. One it declines takes the
+  // selection below: one GEMM per group, or CK if a variable asking for a single launch is set.
+  if (num_gemms > 1 &&
+      transformer_engine::kittens_grouped_gemm_default(A, B, D, bias, pre_gelu_out, num_gemms, transa,
+                                                       transb, grad, workspace, accumulate,
+                                                       math_sm_count, use_cutlass, stream)) {
+    return;
+  }
+#endif
+
 #ifdef __HIP_PLATFORM_AMD__
   if (!use_cutlass || num_gemms == 1) {
 #else
@@ -1210,6 +1227,15 @@ void nvte_multi_tensor_gemm(const NVTETensor *A, const NVTETensor *B, NVTETensor
     }
     return true;
   };
+
+#if defined(__HIP_PLATFORM_AMD__) && defined(USE_HIPKITTENS_GEMM)
+  // HipKittens BF16/FP16 grouped GEMM handles bias / dbias.
+  if (is_empty_arr(pre_gelu_out) &&
+      transformer_engine::try_kittens_grouped_f16_gemm(A, B, D, bias, num_gemms, transa, transb, grad,
+                                                     workspace, accumulate, math_sm_count, stream)) {
+    return;
+  }
+#endif
 
 #ifndef __HIP_PLATFORM_AMD__
   auto all_groups_uniform_k128 = [&](const NVTETensor *p, bool trans) -> bool {

@@ -91,6 +91,7 @@ static std::string case_name(const testing::TestParamInfo<CaseConfig>& info) {
 
 static void set_env_defaults() {
   setenv("NVTE_USE_CUTLASS_GROUPED_GEMM", "1", 1);
+  setenv("NVTE_USE_CK_GROUPED_GEMM", "1", 1);
   setenv("NVTE_CUTLASS_GROUPED_GEMM_WARN_FALLBACK", "1", 0);
 }
 

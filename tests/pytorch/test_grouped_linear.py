@@ -5,6 +5,7 @@
 # See LICENSE for license information.
 
 import os
+import re
 import random
 from typing import Dict, List, Optional, Sequence
 
@@ -239,6 +240,21 @@ class TorchGroupedLinearWithPadding(nn.Module):
         return out
 
 
+def _hipkittens_grouped_default():
+    """Whether grouped GEMMs run in one HipKittens launch without being asked to (gfx1250)."""
+    if not IS_HIP_EXTENSION or get_device_compute_capability() != (12, 5):
+        return False
+    hk_grouped = os.environ.get("NVTE_USE_HIPKITTENS_GROUPED_GEMM")
+    if hk_grouped is None:
+        return os.environ.get("NVTE_USE_CK_GROUPED_GEMM", "0") != "1"
+    return hk_grouped == "1"
+
+
+def _hipkittens_grouped_declined(log):
+    """The grouped GEMMs in an NVTE_LOG_GEMM_CONFIG log that HipKittens handed to another path."""
+    return re.findall(r"^\[GEMM\] (?:per-group|ck) grouped .*$", log, flags=re.MULTILINE)
+
+
 def _test_grouped_linear_accuracy(
     block,
     num_gemms,
@@ -438,7 +454,9 @@ def test_grouped_linear_accuracy(
     )
 
     atol, rtol = 0, 0
-    if use_cutlass:
+    # gfx1250 runs the grouped GEMMs in one HipKittens launch by default, on other tiles than
+    # the GEMMs of the sequential layers.
+    if use_cutlass or _hipkittens_grouped_default():
         atol, rtol = 1e-3, 1e-3
         if IS_HIP_EXTENSION:
             atol, rtol = 1e-3, 8e-3
@@ -656,6 +674,15 @@ def test_grouped_linear_accuracy_rocm_backends(
     expect_blockwise_fallback = recipe is not None and recipe.float8_block_scaling()
     if expect_ck_no_fallback or expect_blockwise_fallback:
         monkeypatch.setenv("NVTE_CUTLASS_GROUPED_GEMM_WARN_FALLBACK", "1")
+    # On gfx1250 HipKittens runs every BF16/FP16 and MXFP8 grouped GEMM of this test itself.
+    expect_hk_grouped = (
+        grouped_gemm_backend == "hipkittens"
+        and get_device_compute_capability() == (12, 5)
+        and (recipe.mxfp8() if recipe is not None else dtype in (torch.bfloat16, torch.float16))
+    )
+    if expect_hk_grouped:
+        monkeypatch.setenv("NVTE_LOG_GEMM_CONFIG", "1")
+        capfd.readouterr()
 
     test_grouped_linear_accuracy(
         dtype,
@@ -684,18 +711,23 @@ def test_grouped_linear_accuracy_rocm_backends(
     if expect_blockwise_fallback:
         captured = capfd.readouterr()
         assert "Fallback to cuBLAS grouped GEMM" in captured.err, captured.err
+    if expect_hk_grouped:
+        log = capfd.readouterr().out
+        assert "[GEMM] backend=hipkittens grouped " in log, log
+        assert not _hipkittens_grouped_declined(log), log
 
 
 @pytest.mark.skipif(not IS_HIP_EXTENSION, reason="ROCm-only grouped GEMM backend")
 @pytest.mark.skipif(not mxfp8_available, reason=reason_for_no_mxfp8)
 def test_grouped_linear_cuda_graph_hipkittens_mxfp8(monkeypatch, capfd):
     """HipKittens grouped MXFP8 fwd/dgrad/wgrad GEMMs must replay correctly from a CUDA graph."""
-    if get_device_compute_capability() != (9, 5):
-        pytest.skip("HipKittens grouped MXFP8 GEMM is only built for gfx950.")
+    if get_device_compute_capability() not in ((9, 5), (12, 5)):
+        pytest.skip("HipKittens grouped MXFP8 GEMM is only built for gfx950 and gfx1250.")
     monkeypatch.setenv("NVTE_USE_CUTLASS_GROUPED_GEMM", "1")
     monkeypatch.setenv("NVTE_USE_HIPKITTENS_GROUPED_GEMM", "1")
     monkeypatch.delenv("NVTE_USE_CK_GROUPED_GEMM", raising=False)
     monkeypatch.setenv("NVTE_CUTLASS_GROUPED_GEMM_WARN_FALLBACK", "1")
+    monkeypatch.setenv("NVTE_LOG_GEMM_CONFIG", "1")
 
     # All dims 256-aligned so that every GEMM qualifies for HipKittens.
     num_gemms, tokens_per_gemm, in_features, out_features = 4, 256, 512, 512
@@ -738,7 +770,71 @@ def test_grouped_linear_cuda_graph_hipkittens_mxfp8(monkeypatch, capfd):
     for graph_out, expected in zip(graph_outputs, expected_outputs):
         torch.testing.assert_close(graph_out, expected, rtol=0, atol=0)
 
-    assert "Fallback to cuBLAS grouped GEMM" not in capfd.readouterr().err
+    captured = capfd.readouterr()
+    assert "Fallback to cuBLAS grouped GEMM" not in captured.err
+    if get_device_compute_capability() == (12, 5):
+        assert "[GEMM] backend=hipkittens grouped " in captured.out, captured.out
+        assert not _hipkittens_grouped_declined(captured.out), captured.out
+
+
+@pytest.mark.skipif(not IS_HIP_EXTENSION, reason="ROCm-only grouped GEMM backend")
+@pytest.mark.parametrize("disable", [False, True], ids=["default", "disabled"])
+@pytest.mark.parametrize(
+    "mxfp8",
+    [
+        False,
+        pytest.param(
+            True, marks=pytest.mark.skipif(not mxfp8_available, reason=reason_for_no_mxfp8)
+        ),
+    ],
+    ids=["bf16", "mxfp8"],
+)
+def test_grouped_linear_hipkittens_default_gfx1250(monkeypatch, capfd, mxfp8, disable):
+    """On gfx1250 the grouped GEMMs run on HipKittens without any grouped GEMM variable set, and
+    NVTE_USE_HIPKITTENS_GROUPED_GEMM=0 moves them back to one GEMM per group."""
+    if get_device_compute_capability() != (12, 5):
+        pytest.skip("HipKittens grouped GEMM is the default on gfx1250 only.")
+    for name in (
+        "NVTE_USE_CUTLASS_GROUPED_GEMM",
+        "NVTE_USE_HIPKITTENS_GROUPED_GEMM",
+        "NVTE_USE_CK_GROUPED_GEMM",
+        "NVTE_ROCM_USE_HIPBLASLT",
+    ):
+        monkeypatch.delenv(name, raising=False)
+    if disable:
+        monkeypatch.setenv("NVTE_USE_HIPKITTENS_GROUPED_GEMM", "0")
+
+    torch.manual_seed(0)
+    num_gemms, in_features, out_features = 4, 256, 512
+    m_splits = [64, 160, 32, 256] if mxfp8 else [57, 160, 1, 291]
+    model = GroupedLinear(
+        num_gemms, in_features, out_features, bias=False, params_dtype=torch.bfloat16, device="cuda"
+    )
+    x = torch.randn(
+        sum(m_splits), in_features, dtype=torch.bfloat16, device="cuda", requires_grad=True
+    )
+    weights = [getattr(model, f"weight{i}") for i in range(num_gemms)]
+    ref = torch.cat(
+        [xi.float() @ w.float().T for xi, w in zip(torch.split(x.detach(), m_splits), weights)]
+    )
+
+    monkeypatch.setenv("NVTE_LOG_GEMM_CONFIG", "1")
+    capfd.readouterr()
+    with autocast(enabled=mxfp8, recipe=recipe.MXFP8BlockScaling() if mxfp8 else None):
+        out = model(x, m_splits)
+    out.float().sum().backward()
+    torch.cuda.synchronize()
+    log = capfd.readouterr().out
+
+    torch.testing.assert_close(out.float(), ref, rtol=0.125, atol=0.5 if mxfp8 else 0.125)
+    assert x.grad is not None and all(w.grad is not None for w in weights)
+    grouped = re.findall(r"\[GEMM\] backend=(\w+) grouped", log)
+    assert not _hipkittens_grouped_declined(log), log
+    if disable:
+        assert not grouped, log
+        assert "[GEMM] backend=hipkittens " in log, log
+    else:
+        assert len(grouped) == 3 and set(grouped) == {"hipkittens"}, log
 
 
 @pytest.mark.parametrize("dtype", param_types, ids=str)
@@ -845,9 +941,10 @@ def test_grouped_linear_accuracy_save_original_input(
         delay_wgrad_compute,
     )
 
-    # Should be bit-wise match
+    # Should be bit-wise match, except where one HipKittens launch runs the grouped GEMMs
+    atol, rtol = (1e-3, 8e-3) if _hipkittens_grouped_default() else (0, 0)
     for i, (o, o_ref) in enumerate(zip(outputs, outputs_ref)):
-        torch.testing.assert_close(o, o_ref, rtol=0, atol=0)
+        torch.testing.assert_close(o, o_ref, rtol=rtol, atol=atol)
 
 
 @pytest.mark.parametrize("recipe", fp8_recipes + [None], ids=recipe_id)

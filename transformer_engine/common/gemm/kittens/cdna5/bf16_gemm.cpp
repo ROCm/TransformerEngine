@@ -22,6 +22,8 @@ constexpr int lds_bytes(int bm, int bn) { return 2 * BLOCK_K * (bm + 16 + bn + 1
 constexpr int FILL_LEAD   = 8;
 constexpr int MC_SIGNAL   = 48;
 constexpr int MC_CLUSTERS = 8;
+constexpr int MC_FILL_NUM = 15;
+constexpr int MC_FILL_DEN = 16;
 constexpr int MC_PITCH    = 128;
 constexpr int NARROW_BM   = 160;
 constexpr int NARROW_P1   = 37;
@@ -140,6 +142,50 @@ __device__ __forceinline__ TileCoord cluster_tile(int id, int gx, int gy, int gz
     }
 }
 
+template <bool RAGGED_K>
+struct GroupTab {
+    const void *a[MAX_GROUPS];
+    const void *b[MAX_GROUPS];
+    void *d[MAX_GROUPS];
+    void *bias[MAX_GROUPS];
+    int dim[MAX_GROUPS];
+    int end[MAX_GROUPS];
+    int groups;
+    int cl;
+    int spread;
+};
+
+template <bool SKC, int CL, typename GL, typename OutT, typename AuxT, bool RAGGED_K>
+__device__ __forceinline__ int group_seat(int splits, GL &ga, GL &gb, OutT *__restrict__ &D, AuxT *__restrict__ &bias,
+                                          int &N, int &K, const GroupTab<RAGGED_K> &tab) {
+    const int unit = SKC ? (xcd_order(blockIdx.x, gridDim.x) * SPLIT_CLUSTER + int(blockIdx.z)) / splits
+                     : tab.spread ? int(blockIdx.x) / CL
+                                  : xcd_order(int(blockIdx.x) / CL, int(gridDim.x) / CL);
+    int g  = 0;
+    int hi = tab.groups - 1;
+    while (g < hi) {
+        const int mid = (g + hi) >> 1;
+        if (unit >= tab.end[mid]) {
+            g = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    const int first = g > 0 ? tab.end[g - 1] : 0;
+    ga.raw_ptr = static_cast<decltype(ga.raw_ptr)>(const_cast<void *>(tab.a[g]));
+    gb.raw_ptr = static_cast<decltype(gb.raw_ptr)>(const_cast<void *>(tab.b[g]));
+    D          = static_cast<OutT *>(tab.d[g]);
+    bias       = static_cast<AuxT *>(tab.bias[g]);
+    if constexpr (RAGGED_K) {
+        K                = tab.dim[g];
+        ga.rows_internal = K;
+    } else {
+        N = tab.dim[g];
+    }
+    gb.rows_internal = tab.dim[g];
+    return SKC || !tab.spread ? unit - first : xcd_order(unit - first, tab.end[g] - first);
+}
+
 template <bool TRANSA, bool TRANSB, typename T, GemmEpilogue EPILOGUE, bool ACCUMULATE, typename OutT, int FM, int FN,
           int R>
 struct TileCfg {
@@ -163,24 +209,25 @@ struct TileCfg {
 };
 
 template <bool TRANSA, bool TRANSB, typename T, GemmEpilogue EPILOGUE, bool ACCUMULATE, typename OutT, typename AuxT,
-          int FM, int FN, int R, bool PERSIST = false, bool CLUSTER = false>
+          int FM, int FN, int R, bool PERSIST = false, bool CLUSTER = false, typename... TAB>
 __global__ KITTENS_CLUSTER_DIMS((!CLUSTER ? 0 : EPILOGUE == GemmEpilogue::SPLIT_K ? 1 : mc_dim(FM, FN)),
                                 (!CLUSTER ? 0 : EPILOGUE == GemmEpilogue::SPLIT_K ? 1 : mc_dim(FM, FN)),
                                 (!CLUSTER ? 0 : EPILOGUE == GemmEpilogue::SPLIT_K ? SPLIT_CLUSTER : 1))
 __launch_bounds__(THREADS, (occ(FM, FN))) __attribute__((amdgpu_waves_per_eu((occ(FM, FN)), (occ(FM, FN)))))
-void gemm_kernel(const kittens::gl<T, -1, -1, -1, -1> ga, const kittens::gl<T, -1, -1, -1, -1> gb,
-                 OutT *__restrict__ D, AuxT *__restrict__ bias, AuxT *__restrict__ aux, float alpha, float beta,
-                 int M, int N, int K, int splits) {
+void gemm_kernel(kittens::gl<T, -1, -1, -1, -1> ga, kittens::gl<T, -1, -1, -1, -1> gb, OutT *__restrict__ D,
+                 AuxT *__restrict__ bias, AuxT *__restrict__ aux, float alpha, float beta, int M, int N, int K,
+                 int splits, TAB... tab) {
     using CFG = TileCfg<TRANSA, TRANSB, T, EPILOGUE, ACCUMULATE, OutT, FM, FN, R>;
     using S   = typename CFG::S;
     constexpr int BR    = CFG::BR;
     constexpr int BC    = CFG::BC;
     constexpr bool A_MN = CFG::A_MN;
     constexpr bool B_MN = CFG::B_MN;
-    constexpr bool BG    = EPILOGUE == GemmEpilogue::BGRADB;
-    constexpr bool SPLIT = EPILOGUE == GemmEpilogue::SPLIT_K;
-    constexpr bool MC    = CLUSTER && !SPLIT;
-    constexpr bool SKC   = CLUSTER && SPLIT;
+    constexpr bool BG      = EPILOGUE == GemmEpilogue::BGRADB;
+    constexpr bool SPLIT   = EPILOGUE == GemmEpilogue::SPLIT_K;
+    constexpr bool MC      = CLUSTER && !SPLIT;
+    constexpr bool SKC     = CLUSTER && SPLIT;
+    constexpr bool GROUPED = sizeof...(TAB) != 0;
     using ST_A = typename CFG::ST_A;
     using ST_B = typename CFG::ST_B;
     using StT  = typename CFG::StT;
@@ -194,6 +241,7 @@ void gemm_kernel(const kittens::gl<T, -1, -1, -1, -1> ga, const kittens::gl<T, -
     static_assert(!PERSIST || (FM == 8 && FN == 8 && EPILOGUE == GemmEpilogue::DEFAULT && !ACCUMULATE &&
                                sizeof(OutT) == 2), "persistent: 256x256 DEFAULT plain 16-bit output only");
     static_assert(!MC || (!BG && mc_dim(FM, FN) > 1));
+    static_assert(!GROUPED || !PERSIST);
     static_assert(!SKC || (std::is_same_v<AuxT, float> && !ACCUMULATE && SPLIT_CLUSTER == MAX_SPLITS));
     constexpr int CL = MC ? mc_dim(FM, FN) : 1;
 
@@ -211,21 +259,38 @@ void gemm_kernel(const kittens::gl<T, -1, -1, -1, -1> ga, const kittens::gl<T, -
     kittens::rt_fl<FM * 16, FN * 16, kittens::col_l, kittens::rt_16x16_s> c;
     rt_ring<FRAG, R * FM> fa;
     rt_ring<FRAG, R * FN> fb;
+    int g_tile = 0;
+    if constexpr (GROUPED) {
+        g_tile = group_seat<SKC, CL>(splits, ga, gb, D, bias, N, K, tab...);
+    }
     const int n_tiles = kittens::ceil_div(M, BR) * kittens::ceil_div(N, BC) / (CL * CL);
-    const uint32_t a_mask = MC ? ((1u << CL * CL) - 1u) / ((1u << CL) - 1u) << blockIdx.x % CL : 0u;
-    const uint32_t b_mask = MC ? ((1u << CL) - 1u) << CL * (blockIdx.y % CL) : 0u;
+    const TileCoord gc = GROUPED && MC ? tile_at(g_tile, kittens::ceil_div(kittens::ceil_div(M, BR), CL),
+                                                 kittens::ceil_div(kittens::ceil_div(N, BC), CL))
+                                       : TileCoord{};
+    const int in_m = GROUPED ? std::min(kittens::ceil_div(M, BR) - gc.m * CL, CL) : CL;
+    const int in_n = GROUPED ? std::min(kittens::ceil_div(N, BC) - gc.n * CL, CL) : CL;
+    const uint32_t a_all  = ((1u << CL * CL) - 1u) / ((1u << CL) - 1u);
+    const uint32_t a_mask = !MC ? 0u : !GROUPED ? a_all << blockIdx.x % CL
+                            : in_n > 1 ? (a_all & ((1u << CL * in_n) - 1u)) << blockIdx.x % CL : 0u;
+    const uint32_t b_mask = !MC ? 0u : !GROUPED ? ((1u << CL) - 1u) << CL * (blockIdx.y % CL)
+                            : in_m > 1 ? ((1u << in_m) - 1u) << CL * (blockIdx.y % CL) : 0u;
     int t_id          = blockIdx.x / CL;
     bool prefetched   = false;
     const auto g_pw = (warpid_uniform() & 1) != 0 ? gb : ga;
     for (;;) {
     const int sk_tile  = SKC ? (xcd_order(blockIdx.x, gridDim.x) * SPLIT_CLUSTER + int(blockIdx.z)) / splits : 0;
-    const bool sk_idle = SKC && sk_tile >= n_tiles;
+    const bool sk_idle = SKC && sk_tile >= unit_count(n_tiles, tab...);
     TileCoord tc = PERSIST ? cluster_tile<CL>(t_id, kittens::ceil_div(M, BR), kittens::ceil_div(N, BC), 1)
                    : MC    ? cluster_tile<CL>(blockIdx.x / CL + gridDim.x / CL * (blockIdx.y / CL +
                                                                                  gridDim.y / CL * blockIdx.z),
                                               gridDim.x, gridDim.y, gridDim.z)
                    : SKC   ? tile_at(sk_idle ? 0 : sk_tile, kittens::ceil_div(M, BR), kittens::ceil_div(N, BC))
                            : workgroup_tile();
+    if constexpr (GROUPED && MC) {
+        tc = TileCoord{gc.m * CL + int(blockIdx.x % CL), gc.n * CL + int(blockIdx.y % CL), 0};
+    } else if constexpr (GROUPED) {
+        tc = tile_at(sk_idle ? 0 : g_tile, kittens::ceil_div(M, BR), kittens::ceil_div(N, BC));
+    }
     if constexpr (SKC) {
         tc.z = int(blockIdx.z) % splits;
     }
@@ -540,29 +605,32 @@ static bool mc_grid(const Bf16GemmArgs &args, int cl, dim3 grid) {
 }
 
 template <bool TRANSA, bool TRANSB, typename T, GemmEpilogue EPILOGUE, bool ACCUMULATE, typename OutT, typename AuxT,
-          int BM = 256, int BN = 256, bool SKC = false>
-static void launch_gemm(const Bf16GemmArgs &args, void *d, int splits, void *workspace = nullptr) {
+          int BM = 256, int BN = 256, bool SKC = false, typename... TAB>
+static void launch_gemm(const Bf16GemmArgs &args, void *d, int splits, void *workspace = nullptr,
+                        const TAB &...tab) {
     constexpr int FM = BM / 32;
     constexpr int FN = BN / 32;
     constexpr int R  = BM == 256 ? 2 : 4;
+    constexpr bool GROUPED = sizeof...(TAB) != 0;
     const kittens::gl<T, -1, -1, -1, -1> ga(static_cast<T *>(const_cast<void *>(args.A)), 1, 1,
                                             TRANSA ? args.M : args.K, TRANSA ? args.K : args.M);
     const kittens::gl<T, -1, -1, -1, -1> gb(static_cast<T *>(const_cast<void *>(args.B)), 1, 1,
                                             TRANSB ? args.K : args.N, TRANSB ? args.N : args.K);
     auto launch = [&](auto kernel, dim3 grid, bool persistent, bool multicast) {
-        *args.info = {nullptr, BM, BN, splits, persistent, multicast};
+        *args.info = {nullptr, BM, BN, splits, persistent, multicast, unit_spread(tab...)};
         launch_kernel(kernel, grid, THREADS, TileCfg<TRANSA, TRANSB, T, EPILOGUE, ACCUMULATE, OutT, FM, FN, R>::LDS,
                       args.stream, ga, gb, static_cast<OutT *>(d), static_cast<AuxT *>(const_cast<void *>(args.bias)),
                       static_cast<AuxT *>(SKC ? workspace : args.aux_gelu), args.alpha, args.beta, args.M, args.N,
-                      args.K, splits);
+                      args.K, splits, tab...);
     };
     constexpr int CL = mc_dim(FM, FN);
-    const int tiles  = kittens::ceil_div(args.M, BM) * kittens::ceil_div(args.N, BN);
-    const dim3 grid  = SKC ? dim3(kittens::ceil_div(tiles * splits, SPLIT_CLUSTER), 1, SPLIT_CLUSTER)
-                           : dim3(kittens::ceil_div(args.M, BM), kittens::ceil_div(args.N, BN), splits);
-    const bool mc    = mc_grid(args, CL, grid);
+    const int tiles  = unit_count(kittens::ceil_div(args.M, BM) * kittens::ceil_div(args.N, BN), tab...);
+    const dim3 grid  = SKC       ? dim3(kittens::ceil_div(tiles * splits, SPLIT_CLUSTER), 1, SPLIT_CLUSTER)
+                       : GROUPED ? dim3(tiles)
+                                 : dim3(kittens::ceil_div(args.M, BM), kittens::ceil_div(args.N, BN), splits);
+    const bool mc    = !GROUPED && mc_grid(args, CL, grid);
     if constexpr (BM == 256 && BN == 256 && TRANSA && !TRANSB && EPILOGUE == GemmEpilogue::DEFAULT && !ACCUMULATE &&
-                  sizeof(OutT) == 2) {
+                  sizeof(OutT) == 2 && !GROUPED) {
         const int cus = std::max(args.cu_count, NUM_XCDS) / NUM_XCDS * NUM_XCDS;
         if (splits == 1 && tiles > cus && tile_offsets_fit_u32<OutT>(args.M) && args.alpha == 1.f) {
             if constexpr (CL > 1) {
@@ -578,14 +646,14 @@ static void launch_gemm(const Bf16GemmArgs &args, void *d, int splits, void *wor
         }
     }
     if constexpr (CL > 1 && !ACCUMULATE && EPILOGUE == GemmEpilogue::DEFAULT && sizeof(OutT) == 2) {
-        if (mc) {
-            launch(gemm_kernel<TRANSA, TRANSB, T, EPILOGUE, ACCUMULATE, OutT, AuxT, FM, FN, R, false, true>, grid,
-                   false, true);
+        if (mc || unit_cluster(tab...) > 1) {
+            launch(gemm_kernel<TRANSA, TRANSB, T, EPILOGUE, ACCUMULATE, OutT, AuxT, FM, FN, R, false, true, TAB...>,
+                   GROUPED ? dim3(tiles * CL, CL) : grid, false, true);
             return;
         }
     }
-    launch(gemm_kernel<TRANSA, TRANSB, T, EPILOGUE, ACCUMULATE, OutT, AuxT, FM, FN, R, false, SKC>, grid, false,
-           false);
+    launch(gemm_kernel<TRANSA, TRANSB, T, EPILOGUE, ACCUMULATE, OutT, AuxT, FM, FN, R, false, SKC, TAB...>, grid,
+           false, false);
 }
 
 template <bool TRANSA, bool TRANSB, typename T, int BM, int BN>
@@ -693,6 +761,189 @@ static bool dispatch_gemm(const Bf16GemmArgs &args, const GemmPlan &plan) {
     }
 }
 
+template <bool TRANSA, bool TRANSB, typename T, int BM, int BN, bool RAGGED_K>
+static void launch_grouped(const Bf16GemmArgs &args, const GemmPlan &plan, const GroupTab<RAGGED_K> &tab) {
+    using TAB = GroupTab<RAGGED_K>;
+    if (plan.splits > 1) {
+        if constexpr (CLUSTER_SPLIT) {
+            KITTENS_BOOL_SWITCH(args.out_dtype == KITTENS_FLOAT32, F32,
+                if constexpr (RAGGED_K || !F32) {
+                    using OutT = std::conditional_t<F32, float, in_t<T>>;
+                    launch_gemm<TRANSA, TRANSB, T, GemmEpilogue::SPLIT_K, false, OutT, float, BM, BN, true, TAB>(
+                        args, nullptr, plan.splits, plan.workspace, tab);
+                }
+            ) // NOLINT(*)
+        }
+        return;
+    }
+    KITTENS_BOOL_SWITCH(args.beta != 0.f, ACCUMULATE,
+        KITTENS_BOOL_SWITCH(args.out_dtype == KITTENS_FLOAT32, F32,
+            if constexpr (RAGGED_K || (!ACCUMULATE && !F32)) {
+                using OutT = std::conditional_t<F32, float, in_t<T>>;
+                launch_gemm<TRANSA, TRANSB, T, GemmEpilogue::DEFAULT, ACCUMULATE, OutT, OutT, BM, BN, false, TAB>(
+                    args, nullptr, 1, nullptr, tab);
+            }
+    )) // NOLINT(*)
+}
+
+template <bool TRANSA, bool TRANSB, typename T, bool RAGGED_K>
+static bool dispatch_grouped(const Bf16GemmArgs &args, const GemmPlan &plan, const GroupTab<RAGGED_K> &tab) {
+    using IT  = in_t<T>;
+    using TAB = GroupTab<RAGGED_K>;
+    switch (plan.epilogue) {
+    case GemmEpilogue::DEFAULT:
+        if (plan.bn == 256) {
+            launch_grouped<TRANSA, TRANSB, T, 256, 256>(args, plan, tab);
+        } else if (plan.bm == 256) {
+            launch_grouped<TRANSA, TRANSB, T, 256, 128>(args, plan, tab);
+        } else {
+            launch_grouped<TRANSA, TRANSB, T, 128, 128>(args, plan, tab);
+        }
+        return true;
+    case GemmEpilogue::BIAS:
+        if constexpr (TRANSA) {
+            launch_gemm<TRANSA, TRANSB, T, GemmEpilogue::BIAS, false, IT, IT, 256, 256, false, TAB>(args, nullptr, 1,
+                                                                                                    nullptr, tab);
+            return true;
+        }
+        return kittens_decline(args, "grouped epilogue not covered for this layout");
+    case GemmEpilogue::BGRADB:
+        if constexpr (TRANSB) {
+            KITTENS_BOOL_SWITCH(args.beta != 0.f, ACCUMULATE,
+                KITTENS_BOOL_SWITCH(args.out_dtype == KITTENS_FLOAT32, F32,
+                    using OutT = std::conditional_t<F32, float, IT>;
+                    launch_gemm<TRANSA, TRANSB, T, GemmEpilogue::BGRADB, ACCUMULATE, OutT, OutT, 256, 256, false, TAB>(
+                        args, nullptr, 1, nullptr, tab);
+            )) // NOLINT(*)
+            return true;
+        }
+        return kittens_decline(args, "grouped epilogue not covered for this layout");
+    default:
+        return kittens_decline(args, "grouped epilogue not covered for this layout");
+    }
+}
+
+template <bool RAGGED_K>
+static bool plan_grouped(const Bf16GemmArgs &args, int n_sum, int k_min, GroupTab<RAGGED_K> &tab, GemmPlan *plan) {
+    const bool mc = plan->epilogue == GemmEpilogue::DEFAULT && args.out_dtype != KITTENS_FLOAT32 &&
+                    args.beta == 0.f && mc_pitch(args);
+    for (int pass = 0; pass < 2; pass++) {
+        if (plan->epilogue == GemmEpilogue::DEFAULT) {
+            const TileShape tiles[] = {{256, 256, 1, 8192}, {256, 128, 1, 4096, true}, {128, 128, 1}};
+            plan_tile(tiles, strict_device() || pass > 0 ? NO_SPLIT : BF_SPLIT_CLUSTER, args.M, n_sum, k_min,
+                      args.cu_count, plan);
+        }
+        const int cl = mc && plan->splits == 1 ? mc_dim(plan->bm / 32, plan->bn / 32) : 1;
+        int64_t units = seat_groups<RAGGED_K>(tab, args.M, args.N, *plan, 1);
+        if (cl > 1) {
+            const int64_t clusters = seat_groups<RAGGED_K>(tab, args.M, args.N, *plan, cl);
+            if (clusters >= MC_CLUSTERS && units * MC_FILL_DEN >= clusters * cl * cl * MC_FILL_NUM) {
+                units = clusters;
+            } else {
+                seat_groups<RAGGED_K>(tab, args.M, args.N, *plan, 1);
+            }
+        }
+        if (units * SPLIT_CLUSTER > INT32_MAX) {
+            return kittens_decline(args, "grouped GEMM extent exceeds int");
+        }
+        if (size_t(units) * (plan->splits - 1) * plan->bm * plan->bn * sizeof(float) <= plan->workspace_size) {
+            break;
+        }
+    }
+    tab.spread = RAGGED_K && spread_groups(tab, *plan, args.cu_count);
+    return true;
+}
+
+template <bool RAGGED_K>
+static bool grouped_gemm(const GroupedF16GemmArgs &ga, KittensGemmInfo *info) {
+    auto decline = [&](const char *reason) {
+        info->decline = reason;
+        return false;
+    };
+    const bool fp16 = ga.in_dtype == KITTENS_FLOAT16;
+    const bool f32  = ga.out_dtype == KITTENS_FLOAT32;
+    if ((!fp16 && ga.in_dtype != KITTENS_BFLOAT16) || (!f32 && ga.out_dtype != ga.in_dtype)) {
+        return decline("operands must both be bf16 or both fp16, the output fp32 or the operand dtype");
+    }
+    if (ga.N <= 0 || ga.K <= 0) {
+        return decline("empty dimension");
+    }
+    if (!RAGGED_K && (f32 || ga.accumulate)) {
+        return decline("grouped TN / NN: fp32 output and accumulate are NT only");
+    }
+    if (reduced_cus(ga.cu_count)) {
+        return decline("grouped GEMM on a reduced CU count");
+    }
+    bool bias = false;
+    for (int g = 0; ga.bias_array != nullptr && g < ga.num_experts; g++) {
+        bias = bias || ga.bias_array[g] != nullptr;
+    }
+    if (bias && (RAGGED_K ? !ga.grad || ga.bias_dtype != ga.out_dtype
+                          : !ga.transa || ga.grad || ga.bias_dtype != ga.in_dtype)) {
+        return decline("grouped bias is TN with the operand dtype, bias-grad is NT with the output dtype");
+    }
+    GroupTab<RAGGED_K> tab{};
+    int64_t dim_sum = 0;
+    int dim_min     = INT32_MAX;
+    for (int g = 0; g < ga.num_experts; g++) {
+        const int64_t rows = ga.M_array[g];
+        if (rows == 0 && (!RAGGED_K || (ga.accumulate && !bias))) {
+            continue;
+        }
+        void *bias_g = bias ? const_cast<void *>(ga.bias_array[g]) : nullptr;
+        if (rows == 0) {
+            return decline("grouped NT: an empty group needs accumulate and no bias-grad");
+        }
+        if (rows < 0 || rows > INT32_MAX) {
+            return decline("group size is negative or exceeds int");
+        }
+        if (tab.groups == MAX_GROUPS) {
+            return decline("more groups than the grouped GEMM table holds");
+        }
+        if (ga.A_array[g] == nullptr || ga.B_array[g] == nullptr || ga.D_array[g] == nullptr ||
+            (bias && bias_g == nullptr) || !aligned16(ga.A_array[g], ga.B_array[g], ga.D_array[g], bias_g)) {
+            return decline("operand, output and bias pointers must be non-null and 16-byte aligned");
+        }
+        const int i = tab.groups++;
+        tab.a[i]    = ga.A_array[g];
+        tab.b[i]    = ga.B_array[g];
+        tab.d[i]    = ga.D_array[g];
+        tab.bias[i] = bias_g;
+        tab.dim[i]  = int(rows);
+        dim_sum += rows;
+        dim_min = std::min(dim_min, int(rows));
+    }
+    if (tab.groups == 0) {
+        return true;
+    }
+    const int M = ga.transa ? ga.N : ga.K;
+    const int N = RAGGED_K ? ga.N : tab.dim[0];
+    const int K = RAGGED_K ? tab.dim[0] : ga.transa ? ga.K : ga.N;
+    const int64_t n_sum = RAGGED_K ? int64_t(N) * tab.groups : dim_sum;
+    if (n_sum > INT32_MAX) {
+        return decline("grouped GEMM extent exceeds int");
+    }
+    const Bf16GemmArgs args{tab.a[0], tab.b[0], tab.d[0], nullptr, nullptr, M, N, K, ga.transa, ga.transb,
+                            ga.in_dtype, ga.in_dtype, tab.bias[0], ga.bias_dtype, nullptr, ga.out_dtype, 0,
+                            bias && ga.grad, 1.f, ga.accumulate ? 1.f : 0.f, ga.cu_count, ga.workspace,
+                            ga.workspace_size, ga.stream, info};
+    GemmPlan plan;
+    if (!plan_gemm(args, &plan) || !plan_grouped(args, int(n_sum), RAGGED_K ? dim_min : K, tab, &plan)) {
+        return false;
+    }
+    if constexpr (RAGGED_K) {
+        return fp16 ? dispatch_grouped<false, true, kittens::half>(args, plan, tab)
+                    : dispatch_grouped<false, true, kittens::bf16>(args, plan, tab);
+    } else {
+        if (ga.transa) {
+            return fp16 ? dispatch_grouped<true, false, kittens::half>(args, plan, tab)
+                        : dispatch_grouped<true, false, kittens::bf16>(args, plan, tab);
+        }
+        return fp16 ? dispatch_grouped<false, false, kittens::half>(args, plan, tab)
+                    : dispatch_grouped<false, false, kittens::bf16>(args, plan, tab);
+    }
+}
+
 class Bf16GemmCdna5 final : public Bf16GemmBackend {
  public:
     bool gemm(const Bf16GemmArgs &args) override {
@@ -740,6 +991,18 @@ class Bf16GemmCdna5 final : public Bf16GemmBackend {
 };
 
 }  // namespace te_kittens::cdna5::bf16
+
+bool kittens_grouped_f16_gemm_cdna5(const GroupedF16GemmArgs &args) {
+    KittensGemmInfo local;
+    KittensGemmInfo *info = args.info != nullptr ? args.info : &local;
+    *info                 = KittensGemmInfo{};
+    if (args.transa && args.transb) {
+        info->decline = "TT layout";
+        return false;
+    }
+    return args.transb ? te_kittens::cdna5::bf16::grouped_gemm<true>(args, info)
+                       : te_kittens::cdna5::bf16::grouped_gemm<false>(args, info);
+}
 
 Bf16GemmBackend *Bf16GemmBackend::get_cdna5() {
     static te_kittens::cdna5::bf16::Bf16GemmCdna5 impl;

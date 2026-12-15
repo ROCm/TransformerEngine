@@ -3,6 +3,7 @@
  *
  * License for AMD contributions = MIT. See LICENSE for more information
  ************************************************************************/
+#include <algorithm>
 #include <cmath>
 #include <cstdlib>
 #include <iostream>
@@ -210,11 +211,16 @@ using TShape = std::vector<size_t>;
 // does not change the GEMM backend of the tests that run after it.
 class ScopedEnv {
  public:
+  // A null `value` unsets the variable.
   ScopedEnv(const char* name, const char* value) : name_(name) {
     if (const char* old = std::getenv(name)) {
       old_ = old;
     }
-    setenv(name, value, 1);
+    if (value != nullptr) {
+      setenv(name, value, 1);
+    } else {
+      unsetenv(name);
+    }
   }
   ~ScopedEnv() {
     if (old_) {
@@ -2544,5 +2550,309 @@ INSTANTIATE_TEST_SUITE_P(
         HkDeclineParams{"Bf16DGeluFp32NN", false, kNN, false, true, true, 0.0f, true, true,
                         kHipBLASLtGelu, "DGELU epilogue is NN only, aux dtype = operand dtype, 16-bit output"}),
     [](const testing::TestParamInfo<HkDeclineParams>& info) { return std::string(info.param.name); });
+
+// Grouped GEMMs (the GEMMs of GroupedLinear) on gfx1250. One HipKittens launch runs all the groups
+// unless NVTE_USE_HIPKITTENS_GROUPED_GEMM=0; a grouped GEMM that HipKittens declines runs one GEMM
+// per group. The groups share M, and N (K for NT, the weight gradient) differs from group to
+// group. Each group is checked against the reference kernel, which shares no code with HipKittens.
+struct HkGroupedParams {
+  const char* name;
+  bool mxfp8;
+  Layout layout;
+  size_t m, k, n;              // the ragged dimension is taken from `ragged`
+  std::vector<size_t> ragged;  // N of each group, K for NT; 0 is an empty group
+  bool fp32_output;
+  bool accumulate;
+  bool bias;                      // bias for TN, bias gradient for NT
+  const char* plan;               // HK_GROUPED_PLAN of the grouped launch on gfx1250
+  const char* decline = nullptr;  // reason HipKittens must give for running one GEMM per group
+  int sm_count        = 0;        // CUs the GEMM may use, 0 for the whole device
+  bool disable        = false;    // run with NVTE_USE_HIPKITTENS_GROUPED_GEMM=0
+};
+
+static size_t count_in(const std::string& log, const std::string& what) {
+  size_t count = 0;
+  for (size_t pos = log.find(what); pos != std::string::npos; pos = log.find(what, pos + 1)) {
+    count++;
+  }
+  return count;
+}
+
+template <typename In_Type, typename D_Type>
+void performHkGroupedTest(const HkGroupedParams& p) {
+  cudaDeviceProp prop;
+  (void)cudaGetDeviceProperties(&prop, 0);
+  if (!(prop.major == 12 && prop.minor == 5)) {
+    GTEST_SKIP() << "HipKittens grouped GEMM by default requires gfx1250";
+  }
+  ScopedEnv backend_env("NVTE_ROCM_USE_HIPBLASLT", "0");
+  // The default selection: no grouped GEMM variable is set, whatever earlier tests left behind.
+  ScopedEnv grouped_env("NVTE_USE_HIPKITTENS_GROUPED_GEMM", p.disable ? "0" : nullptr);
+  ScopedEnv cutlass_env("NVTE_USE_CUTLASS_GROUPED_GEMM", nullptr);
+  ScopedEnv ck_env("NVTE_USE_CK_GROUPED_GEMM", nullptr);
+  const DType in_dtype = TypeInfo<In_Type>::dtype;
+  const DType dtype    = TypeInfo<D_Type>::dtype;
+  const bool transa    = p.layout.first;
+  const bool transb    = p.layout.second;
+  const int num_gemms  = static_cast<int>(p.ragged.size());
+
+  std::vector<Tensor> A, B, D;
+  std::vector<Tensor> bias(num_gemms), pre_gelu_out(num_gemms);
+  std::vector<std::vector<D_Type>> ref_d(num_gemms), ref_bias_grad(num_gemms);
+  size_t launched = 0;
+  for (int i = 0; i < num_gemms; ++i) {
+    const std::string idx = std::to_string(i);
+    const size_t n        = transb ? p.n : p.ragged[i];
+    const size_t k        = transb ? p.ragged[i] : p.k;
+    const bool empty      = n * k == 0;
+    const TestParams params = {p.m, k, n, false, false, transa, transb,
+                               NVTEScalingMode::NVTE_DELAYED_TENSOR_SCALING, false};
+    const TShape a_shape = transa ? TShape{p.m, k} : TShape{k, p.m};
+    const TShape b_shape = transb ? TShape{k, n} : TShape{n, k};
+    Tensor A_ref("A" + idx, a_shape, in_dtype);
+    Tensor B_ref("B" + idx, b_shape, in_dtype);
+    if (p.mxfp8) {
+      Tensor A_fp8("A_fp8" + idx, a_shape, DType::kFloat8E4M3, transa, !transa,
+                   NVTEScalingMode::NVTE_MXFP8_1D_SCALING);
+      Tensor B_fp8("B_fp8" + idx, b_shape, DType::kFloat8E4M3, !transb, transb,
+                   NVTEScalingMode::NVTE_MXFP8_1D_SCALING);
+      if (p.m * k != 0) {
+        Tensor A_src("A_src" + idx, a_shape, in_dtype);
+        fillUniform(&A_src);
+        nvte_quantize(A_src.data(), A_fp8.data(), 0);
+        nvte_dequantize(A_fp8.data(), A_ref.data(), 0);
+        swizzle_mxfp8_scales(A_fp8, transa);
+      }
+      if (!empty) {
+        Tensor B_src("B_src" + idx, b_shape, in_dtype);
+        fillUniform(&B_src);
+        nvte_quantize(B_src.data(), B_fp8.data(), 0);
+        nvte_dequantize(B_fp8.data(), B_ref.data(), 0);
+        swizzle_mxfp8_scales(B_fp8, !transb);
+      }
+      A.push_back(std::move(A_fp8));
+      B.push_back(std::move(B_fp8));
+    } else if (!empty) {
+      fillUniform(&A_ref);
+      fillUniform(&B_ref);
+    }
+    D.emplace_back("D" + idx, TShape{n, p.m}, dtype);
+    if (n != 0) {
+      fillUniform(&D[i]);
+    }
+    if (p.bias && !transb) {
+      bias[i] = Tensor("bias" + idx, TShape{p.m}, in_dtype);
+      fillUniform(&bias[i]);
+    }
+    if (p.bias && transb) {
+      bias[i] = Tensor("bias_grad" + idx, TShape{n}, dtype);
+    }
+
+    std::vector<fp32> ref_product(p.m * n, 0.0f);
+    if (!empty) {
+      Tensor product("product" + idx, TShape{n, p.m}, DType::kFloat32);
+      run_reference<In_Type, In_Type, In_Type, In_Type, fp32>(params, A_ref, B_ref, nullptr, product, product,
+                                                              nullptr);
+      product.to_cpu();
+      std::copy_n(product.rowwise_cpu_dptr<fp32>(), ref_product.size(), ref_product.begin());
+      launched++;
+    }
+    ref_d[i].resize(p.m * n);
+    for (size_t j = 0; j < p.m * n; ++j) {
+      float x = ref_product[j];
+      if (p.accumulate) {
+        x += static_cast<float>(D[i].rowwise_cpu_dptr<D_Type>()[j]);
+      }
+      if (p.bias && !transb) {
+        x += static_cast<float>(bias[i].rowwise_cpu_dptr<In_Type>()[j % p.m]);
+      }
+      ref_d[i][j] = static_cast<D_Type>(x);
+    }
+    if (p.bias && transb) {
+      B_ref.to_cpu();
+      ref_bias_grad[i].resize(n);
+      for (size_t j = 0; j < n; ++j) {
+        float sum = 0.0f;
+        for (size_t kk = 0; kk < k; ++kk) {
+          sum += static_cast<float>(B_ref.rowwise_cpu_dptr<In_Type>()[kk * n + j]);
+        }
+        ref_bias_grad[i][j] = static_cast<D_Type>(sum);
+      }
+    }
+    if (!p.mxfp8) {
+      A.push_back(std::move(A_ref));
+      B.push_back(std::move(B_ref));
+    }
+  }
+
+  std::vector<NVTETensor> A_ptrs, B_ptrs, D_ptrs, bias_ptrs, gelu_ptrs;
+  for (int i = 0; i < num_gemms; ++i) {
+    A_ptrs.push_back(A[i].data());
+    B_ptrs.push_back(B[i].data());
+    D_ptrs.push_back(D[i].data());
+    bias_ptrs.push_back(bias[i].data());
+    gelu_ptrs.push_back(pre_gelu_out[i].data());
+  }
+  // The per-GEMM path takes workspace[i % num_streams].
+  const int num_streams = nvte_get_num_compute_streams();
+  std::vector<Tensor> workspaces;
+  std::vector<NVTETensor> workspace_ptrs;
+  for (int s = 0; s < num_streams; ++s) {
+    workspaces.emplace_back("Workspace" + std::to_string(s), TShape{static_cast<size_t>(33'554'432)},
+                            DType::kByte);
+  }
+  for (const Tensor& w : workspaces) {
+    workspace_ptrs.push_back(w.data());
+  }
+
+  const std::string log = run_gemm_on(kHipKittens, [&] {
+    nvte_multi_tensor_gemm(A_ptrs.data(), B_ptrs.data(), D_ptrs.data(), bias_ptrs.data(), gelu_ptrs.data(),
+                           num_gemms, transa, transb, transb || !transa, workspace_ptrs.data(), p.accumulate,
+                           false, hk_sm_count(prop, p.sm_count), 0);
+  });
+  (void)cudaDeviceSynchronize();
+  auto err = cudaGetLastError();
+  ASSERT_EQ(err, cudaSuccess) << cudaGetErrorString(err);
+
+  const std::string groups = " grouped groups=" + std::to_string(num_gemms) + " ";
+  if (p.disable) {
+    EXPECT_EQ(count_in(log, " grouped "), 0u) << log;
+    EXPECT_EQ(count_in(log, "[GEMM] backend=hipkittens m="), launched) << log;
+  } else if (p.decline != nullptr) {
+    EXPECT_EQ(count_in(log, "[GEMM] per-group" + groups), 1u) << log;
+    EXPECT_NE(log.find(std::string("(HipKittens declined: ") + p.decline + ")\n"), std::string::npos) << log;
+    EXPECT_EQ(count_in(log, "[GEMM] backend=hipkittens m="), launched) << log;
+  } else {
+    EXPECT_EQ(count_in(log, "[GEMM] "), 1u) << log;
+    EXPECT_EQ(count_in(log, "[GEMM] backend=hipkittens" + groups), 1u) << log;
+    expect_gemm_plan(log, prop, p.plan);
+  }
+
+  auto [atol, rtol] = p.mxfp8 ? getTestTolerances(dtype, true, true)
+                              : getTestTolerances(DType::kBFloat16, false, false);
+  for (int i = 0; i < num_gemms; ++i) {
+    SCOPED_TRACE("group " + std::to_string(i));
+    if (!ref_d[i].empty()) {
+      compareResults("D", D[i], ref_d[i].data(), true, atol, rtol);
+    }
+    if (!ref_bias_grad[i].empty()) {
+      compareResults("bias_grad", bias[i], ref_bias_grad[i].data(), true, atol, rtol);
+    }
+  }
+}
+
+class HkGroupedGEMMTestSuite : public ::testing::TestWithParam<HkGroupedParams> {};
+
+TEST_P(HkGroupedGEMMTestSuite, Testbf16) {
+  if (GetParam().fp32_output) {
+    performHkGroupedTest<bf16, fp32>(GetParam());
+  } else {
+    performHkGroupedTest<bf16, bf16>(GetParam());
+  }
+}
+
+TEST_P(HkGroupedGEMMTestSuite, Testfp16) {
+  if (GetParam().mxfp8) {
+    GTEST_SKIP() << "MXFP8 cases run with BF16 outputs";
+  }
+  if (GetParam().fp32_output) {
+    performHkGroupedTest<fp16, fp32>(GetParam());
+  } else {
+    performHkGroupedTest<fp16, fp16>(GetParam());
+  }
+}
+
+// multicast: the units of the launch are clusters; spread: the groups are seated one after the other
+#define HK_GROUPED_PLAN(TILE_, SPLITS_, MULTICAST_, SPREAD_) \
+  "tile=" TILE_ " splits=" #SPLITS_ " multicast=" #MULTICAST_ " spread=" #SPREAD_
+
+// `first` groups of `first_dim` followed by `rest` groups of `rest_dim`
+static std::vector<size_t> ragged_groups(size_t first, size_t first_dim, size_t rest, size_t rest_dim) {
+  std::vector<size_t> dims(first, first_dim);
+  dims.insert(dims.end(), rest, rest_dim);
+  return dims;
+}
+
+static const char* const kGroupedReducedCus = "grouped GEMM on a reduced CU count";
+static const char* const kGroupedTableFull  = "more groups than the grouped GEMM table holds";
+
+INSTANTIATE_TEST_SUITE_P(
+    OperatorTestHK, HkGroupedGEMMTestSuite,
+    ::testing::Values(
+        // forward (TN), dgrad (NN) and wgrad (NT) with ragged groups
+        HkGroupedParams{"Forward", false, kTN, 256, 192, 0, {57, 160, 1, 291}, false, false, false,
+                        HK_GROUPED_PLAN("128x128", 1, 0, 0)},
+        HkGroupedParams{"ForwardBias", false, kTN, 256, 192, 0, {57, 160, 1, 291}, false, false, true,
+                        HK_GROUPED_PLAN("256x256", 1, 0, 0)},
+        HkGroupedParams{"Dgrad", false, kNN, 192, 256, 0, {57, 160, 1, 291}, false, false, false,
+                        HK_GROUPED_PLAN("128x128", 1, 0, 0)},
+        HkGroupedParams{"Wgrad", false, kNT, 192, 0, 256, {57, 160, 1, 291}, false, false, false,
+                        HK_GROUPED_PLAN("128x128", 1, 0, 0)},
+        HkGroupedParams{"WgradBiasGradAccumulate", false, kNT, 192, 0, 256, {57, 160, 1, 291}, false, true, true,
+                        HK_GROUPED_PLAN("256x256", 1, 0, 0)},
+        // an empty group: nothing to write for TN, the output is kept for NT with accumulate
+        HkGroupedParams{"ForwardEmptyGroup", false, kTN, 256, 192, 0, {57, 0, 160}, false, false, false,
+                        HK_GROUPED_PLAN("128x128", 1, 0, 0)},
+        HkGroupedParams{"WgradAccumulateFp32EmptyGroup", false, kNT, 192, 0, 256, {100, 0, 37}, true, true, false,
+                        HK_GROUPED_PLAN("128x128", 1, 0, 0)},
+        // single-launch split-K
+        HkGroupedParams{"ForwardSplitK", false, kTN, 128, 4096, 0, {128, 64}, false, false, false,
+                        HK_GROUPED_PLAN("128x128", 4, 0, 0)},
+        HkGroupedParams{"WgradSplitK", false, kNT, 128, 0, 128, {4096, 2048}, false, false, false,
+                        HK_GROUPED_PLAN("128x128", 2, 0, 0)},
+        // more groups than the 64 of the first grouped kernels, and the largest group table
+        HkGroupedParams{"Forward65Groups", false, kTN, 128, 64, 0, std::vector<size_t>(65, 24), false, false, false,
+                        HK_GROUPED_PLAN("128x128", 1, 0, 0)},
+        HkGroupedParams{"Wgrad1024GroupsLarge", false, kNT, 64, 0, 64, std::vector<size_t>(1024, 16), false, false,
+                        false, HK_GROUPED_PLAN("256x256", 1, 0, 0)},
+        // multicast clusters seated per group, the last group with a partial cluster
+        HkGroupedParams{"ForwardMulticast", false, kTN, 256, 128, 0, ragged_groups(15, 256, 1, 100), false, false,
+                        false, HK_GROUPED_PLAN("128x128", 1, 1, 0)},
+        HkGroupedParams{"ForwardMulticast65GroupsLarge", false, kTN, 1024, 128, 0, std::vector<size_t>(65, 1024),
+                        false, false, false, HK_GROUPED_PLAN("256x256", 1, 1, 0)},
+        // wgrad with a few long groups: the groups are seated one after the other
+        HkGroupedParams{"WgradSkewedGroupsLarge", false, kNT, 1024, 0, 1024, ragged_groups(4, 1024, 28, 64), false,
+                        false, false, HK_GROUPED_PLAN("256x256", 1, 1, 1)},
+        HkGroupedParams{"WgradSkewedAccumulateFp32Large", false, kNT, 1024, 0, 1024, ragged_groups(4, 1024, 28, 64),
+                        true, true, false, HK_GROUPED_PLAN("256x256", 1, 0, 1)},
+        // declined by HipKittens: one GEMM per group
+        HkGroupedParams{"Forward1025GroupsLarge", false, kTN, 64, 64, 0, std::vector<size_t>(1025, 8), false, false,
+                        false, nullptr, kGroupedTableFull},
+        HkGroupedParams{"ForwardReducedCus", false, kTN, 256, 192, 0, {57, 160, 1, 291}, false, false, false,
+                        nullptr, kGroupedReducedCus, 8},
+        HkGroupedParams{"ForwardFp32", false, kTN, 256, 192, 0, {57, 160, 1, 291}, true, false, false, nullptr,
+                        "grouped TN / NN: fp32 output and accumulate are NT only"},
+        HkGroupedParams{"ForwardDisabled", false, kTN, 256, 192, 0, {57, 160, 1, 291}, false, false, false,
+                        nullptr, nullptr, 0, true},
+        // MXFP8: the groups are multiples of 4 rows, of 32 along K; the per-group GEMMs need multiples of 16
+        HkGroupedParams{"Mxfp8Forward", true, kTN, 256, 256, 0, {64, 160, 4, 292}, false, false, false,
+                        HK_GROUPED_PLAN("128x128", 1, 0, 0)},
+        HkGroupedParams{"Mxfp8ForwardKTail", true, kTN, 256, 160, 0, {64, 160, 4, 292}, false, false, false,
+                        HK_GROUPED_PLAN("256x256", 1, 0, 0)},
+        HkGroupedParams{"Mxfp8Dgrad", true, kNN, 256, 256, 0, {64, 160, 4, 292}, false, false, false,
+                        HK_GROUPED_PLAN("128x128", 1, 0, 0)},
+        HkGroupedParams{"Mxfp8Wgrad", true, kNT, 256, 0, 256, {64, 160, 32, 288}, false, false, false,
+                        HK_GROUPED_PLAN("256x256", 1, 0, 0)},
+        HkGroupedParams{"Mxfp8WgradAccumulateFp32EmptyGroup", true, kNT, 256, 0, 256, {96, 0, 32}, true, true, false,
+                        HK_GROUPED_PLAN("256x256", 1, 0, 0)},
+        HkGroupedParams{"Mxfp8ForwardEmptyGroup", true, kTN, 256, 256, 0, {64, 0, 160}, false, false, false,
+                        HK_GROUPED_PLAN("128x128", 1, 0, 0)},
+        HkGroupedParams{"Mxfp8WgradSplitK", true, kNT, 128, 0, 128, {12288, 12288}, false, false, false,
+                        HK_GROUPED_PLAN("256x128", 4, 0, 0)},
+        HkGroupedParams{"Mxfp8Forward65Groups", true, kTN, 128, 64, 0, std::vector<size_t>(65, 24), false, false,
+                        false, HK_GROUPED_PLAN("256x256", 1, 0, 0)},
+        HkGroupedParams{"Mxfp8Wgrad1024GroupsLarge", true, kNT, 64, 0, 64, std::vector<size_t>(1024, 32), false,
+                        false, false, HK_GROUPED_PLAN("256x256", 1, 0, 0)},
+        HkGroupedParams{"Mxfp8ForwardMulticast65GroupsLarge", true, kTN, 512, 256, 0, std::vector<size_t>(65, 512),
+                        false, false, false, HK_GROUPED_PLAN("256x256", 1, 1, 0)},
+        HkGroupedParams{"Mxfp8WgradSkewedGroupsLarge", true, kNT, 1024, 0, 1024, ragged_groups(4, 1024, 28, 128),
+                        false, false, false, HK_GROUPED_PLAN("256x256", 1, 1, 1)},
+        HkGroupedParams{"Mxfp8Forward1025GroupsLarge", true, kTN, 64, 64, 0, std::vector<size_t>(1025, 16), false,
+                        false, false, nullptr, kGroupedTableFull},
+        HkGroupedParams{"Mxfp8ForwardReducedCus", true, kTN, 256, 256, 0, {64, 160, 16, 304}, false, false, false,
+                        nullptr, kGroupedReducedCus, 8},
+        HkGroupedParams{"Mxfp8ForwardDisabled", true, kTN, 256, 256, 0, {64, 160, 16, 304}, false, false, false,
+                        nullptr, nullptr, 0, true}),
+    [](const testing::TestParamInfo<HkGroupedParams>& info) { return std::string(info.param.name); });
 
 #endif  // __HIP_PLATFORM_AMD__

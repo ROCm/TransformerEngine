@@ -8,6 +8,7 @@
 #include <hip/hip_runtime.h>
 #include <cassert>
 #include <cstddef>
+#include <cstdint>
 #include <stdexcept>
 #include <string>
 
@@ -107,6 +108,7 @@ struct KittensGemmInfo {
     int splits          = 1;
     bool persistent     = false;
     bool multicast      = false;
+    bool spread         = false;
 };
 
 struct DenseGemmArgs {
@@ -154,6 +156,8 @@ struct MXFP8GroupedGemmArgs {
     void *workspace;
     size_t workspace_size;
     hipStream_t stream;
+    int cu_count          = 0;
+    KittensGemmInfo *info = nullptr;
 };
 
 struct MXFP8WgradArgs {
@@ -170,6 +174,8 @@ struct MXFP8WgradArgs {
     void *workspace;
     size_t workspace_size;
     hipStream_t stream;
+    int cu_count          = 0;
+    KittensGemmInfo *info = nullptr;
 };
 
 class MXFP8GemmBackend {
@@ -223,7 +229,8 @@ inline bool kittens_grouped_mxfp8_gemm(
     const void *const *scale_A_array, const void *const *scale_B_array,
     int M, const int *N_array, int K, int num_experts,
     bool transa, bool transb, int a_dtype, int b_dtype, int out_dtype,
-    void *workspace, size_t workspace_size, hipStream_t stream) {
+    void *workspace, size_t workspace_size, hipStream_t stream,
+    int cu_count = 0, KittensGemmInfo *info = nullptr) {
     MXFP8GemmBackend *backend = MXFP8GemmBackend::get();
     if (backend == nullptr) {
         return false;
@@ -232,7 +239,7 @@ inline bool kittens_grouped_mxfp8_gemm(
     MXFP8GroupedGemmArgs args{
         A_array, B_array, C_array, scale_A_array, scale_B_array,
         M, N_array, K, num_experts, transa, transb,
-        a_dtype, b_dtype, out_dtype, workspace, workspace_size, stream};
+        a_dtype, b_dtype, out_dtype, workspace, workspace_size, stream, cu_count, info};
     return backend->grouped_gemm(args);
 }
 
@@ -242,7 +249,8 @@ inline bool kittens_grouped_mxfp8_wgrad(
     int N, int K, const int *M_array, int num_experts,
     int a_dtype, int b_dtype, int out_dtype,
     bool accumulate,
-    void *workspace, size_t workspace_size, hipStream_t stream) {
+    void *workspace, size_t workspace_size, hipStream_t stream,
+    int cu_count = 0, KittensGemmInfo *info = nullptr) {
     MXFP8GemmBackend *backend = MXFP8GemmBackend::get();
     if (backend == nullptr) {
         return false;
@@ -251,7 +259,7 @@ inline bool kittens_grouped_mxfp8_wgrad(
     MXFP8WgradArgs args{
         A_array, B_array, D_array, scale_A_array, scale_B_array,
         N, K, M_array, num_experts, a_dtype, b_dtype, out_dtype, accumulate,
-        workspace, workspace_size, stream};
+        workspace, workspace_size, stream, cu_count, info};
     return backend->grouped_wgrad(args);
 }
 
@@ -296,3 +304,24 @@ inline bool kittens_bf16_gemm(
         grad, alpha, beta, cu_count, workspace, workspace_size, stream, info};
     return backend->gemm(args);
 }
+
+struct GroupedF16GemmArgs {
+    const void *const *A_array;
+    const void *const *B_array;
+    void *const *D_array;
+    const void *const *bias_array;
+    const int64_t *M_array;
+    int num_experts;
+    int N, K;
+    bool transa, transb;
+    int in_dtype, out_dtype, bias_dtype;
+    bool grad, accumulate;
+    int cu_count;
+    void *workspace;
+    size_t workspace_size;
+    hipStream_t stream;
+    KittensGemmInfo *info = nullptr;
+};
+
+bool kittens_grouped_f16_gemm_supported(int sm_arch);
+bool kittens_grouped_f16_gemm(const GroupedF16GemmArgs &args);

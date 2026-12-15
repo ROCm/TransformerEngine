@@ -187,6 +187,10 @@ run_test_config() {
     # FP16 shares the BF16 kernels: the epilogues and one case per kernel variant are enough
     HK_FP16="OperatorTestHK/HkEpilogueGEMMTestSuite.Testfp16xfp16"
     HK_GEMM="$HK_GEMM:$HK_FP16/BiasGradAccumulateFp32:$HK_FP16/AlphaDGelu:$HK_FP16/SplitK2:$HK_FP16/Persistent"
+    # grouped GEMMs in one HipKittens launch, and the ones it declines; FP16 as above
+    HK_GROUPED="OperatorTestHK/HkGroupedGEMMTestSuite"
+    HK_GEMM="$HK_GEMM:$HK_GROUPED.Testbf16/*:$HK_GROUPED.Testfp16/Forward:$HK_GROUPED.Testfp16/WgradSplitK"
+    HK_GEMM="$HK_GEMM:$HK_GROUPED.Testfp16/WgradBiasGradAccumulate"
 
     # TDM load/store smoke test; the operator groups run the TDM kernels
     cpp 1 tdm "RocmTdmTest/*" 1 "$TEST_UTIL"

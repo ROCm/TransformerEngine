@@ -43,6 +43,10 @@ constexpr int SPLIT_CLUSTER     = MAX_SPLITS;
 constexpr int WS_ALIGN          = 256;
 constexpr int NUM_XCDS          = 8;
 constexpr int XCD_CHUNK         = 32;
+constexpr int XCD_SKEW_NUM      = 13;
+constexpr int XCD_SKEW_DEN      = 10;
+constexpr int SPREAD_WGS_PER_CU = 2;
+constexpr int MAX_GROUPS        = 1024;
 constexpr int WGM               = 8;
 constexpr int STAGGER_U         = 64;
 constexpr int STAGGER_STEP      = 2;
@@ -201,6 +205,24 @@ __device__ __forceinline__ TileCoord tile_of(int wg, int gx, int gy, int gz) {
 
 __device__ __forceinline__ TileCoord workgroup_tile() {
     return tile_of(blockIdx.x + gridDim.x * (blockIdx.y + gridDim.y * blockIdx.z), gridDim.x, gridDim.y, gridDim.z);
+}
+
+__host__ __device__ constexpr int unit_count(int tiles) { return tiles; }
+template <typename TAB>
+__host__ __device__ __forceinline__ int unit_count(int, const TAB &tab) {
+    return tab.end[tab.groups - 1];
+}
+
+constexpr int unit_cluster() { return 1; }
+template <typename TAB>
+static int unit_cluster(const TAB &tab) {
+    return tab.cl;
+}
+
+constexpr bool unit_spread() { return false; }
+template <typename TAB>
+static bool unit_spread(const TAB &tab) {
+    return tab.spread != 0;
 }
 
 __device__ __forceinline__ int stagger_k(int it, int shift, int k_iters) {
@@ -882,6 +904,50 @@ static void plan_tile(const TileShape (&tiles)[NT], const SplitRule &rule, int M
             plan->bn = c.bn;
         }
     }
+}
+
+template <bool RAGGED_K, typename TAB>
+static int64_t seat_groups(TAB &tab, int M, int N, const GemmPlan &plan, int cl) {
+    int64_t units = 0;
+    for (int g = 0; g < tab.groups; g++) {
+        units += int64_t(kittens::ceil_div(kittens::ceil_div(M, plan.bm), cl)) *
+                 kittens::ceil_div(kittens::ceil_div(RAGGED_K ? N : tab.dim[g], plan.bn), cl);
+        tab.end[g] = int(std::min<int64_t>(units, INT32_MAX));
+    }
+    tab.cl = cl;
+    return units;
+}
+
+static bool xcd_skewed(const int *work, int groups, int per_group) {
+    constexpr int BLOCK = NUM_XCDS * XCD_CHUNK;
+    const int64_t units = int64_t(groups) * per_group;
+    int64_t load[NUM_XCDS] = {};
+    for (int64_t pos = 0; pos < units;) {
+        const int64_t rest = std::min<int64_t>(units - pos, BLOCK);
+        for (int xcd = 0; xcd < NUM_XCDS; xcd++) {
+            const int64_t end = pos + rest / NUM_XCDS + (xcd < rest % NUM_XCDS ? 1 : 0);
+            while (pos < end) {
+                const int64_t g = pos / per_group;
+                const int64_t n = std::min(end, (g + 1) * per_group) - pos;
+                load[xcd] += n * work[g];
+                pos += n;
+            }
+        }
+    }
+    int64_t total = 0;
+    int64_t peak  = 0;
+    for (int xcd = 0; xcd < NUM_XCDS; xcd++) {
+        total += load[xcd];
+        peak = std::max(peak, load[xcd]);
+    }
+    return peak * NUM_XCDS * XCD_SKEW_DEN >= total * XCD_SKEW_NUM;
+}
+
+template <typename TAB>
+static bool spread_groups(const TAB &tab, const GemmPlan &plan, int cu_count) {
+    return plan.splits == 1 &&
+           int64_t(tab.end[tab.groups - 1]) * tab.cl * tab.cl >= int64_t(SPREAD_WGS_PER_CU) * cu_count &&
+           xcd_skewed(tab.dim, tab.groups, tab.end[0]);
 }
 
 }  // namespace te_kittens::cdna5

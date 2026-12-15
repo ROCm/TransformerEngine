@@ -20,6 +20,9 @@ bool kittens_fused_rs_gemm_shape_ok_cdna4(int tokens, int hidden, int k, int tp_
 size_t kittens_fused_rs_region_bytes_cdna4(size_t chunk_bytes, int tp_size);
 void kittens_persistent_plans_reset_cdna4();
 #endif
+#ifdef KITTENS_HAVE_CDNA5
+bool kittens_grouped_f16_gemm_cdna5(const GroupedF16GemmArgs &args);
+#endif
 
 bool kittens_fused_ag_gemm_supported(int sm_arch) {
 #ifdef KITTENS_HAVE_CDNA4
@@ -149,6 +152,26 @@ bool kittens_fused_rs_gemm_mxfp8(const KittensRsGemmArgs &args) {
     static_cast<void>(args);
     return false;
 #endif
+}
+
+bool kittens_grouped_f16_gemm_supported(int sm_arch) {
+#ifdef KITTENS_HAVE_CDNA5
+    if (sm_arch == 125) {
+        return true;
+    }
+#endif
+    static_cast<void>(sm_arch);
+    return false;
+}
+
+bool kittens_grouped_f16_gemm(const GroupedF16GemmArgs &args) {
+#ifdef KITTENS_HAVE_CDNA5
+    if (transformer_engine::cuda::sm_arch() == 125) {
+        return kittens_grouped_f16_gemm_cdna5(args);
+    }
+#endif
+    static_cast<void>(args);
+    return false;
 }
 
 BlockwiseGemmBackend *BlockwiseGemmBackend::get_for_arch(int sm_arch) {

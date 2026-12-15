@@ -212,16 +212,23 @@ Single-Launch Grouped GEMM Backends on ROCm
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 For Mixture of Experts workloads, ROCm TE supports single-launch grouped GEMMs. Two backends are available:
 
-* **HipKittens** -- MXFP8 grouped GEMM only, requires expert dimensions to be 256-aligned. Default when the grouped GEMM path is enabled on gfx950.
+* **HipKittens** -- On gfx950: MXFP8 grouped GEMM only, requires expert dimensions to be 256-aligned; default when the grouped GEMM path is enabled. On gfx1250: BF16/FP16 and MXFP8 grouped GEMMs of up to 1024 experts in one kernel launch, enabled by default (see below).
 * **CK** (Composable Kernel) -- Grouped GEMM used as a fallback when HipKittens constraints are not met, or when explicitly selected.
 
-These backends are not enabled by default. The following environment variables control backend selection:
+Except for HipKittens on gfx1250, these backends are not enabled by default. The following environment variables control backend selection:
 
 * ``NVTE_USE_CUTLASS_GROUPED_GEMM=1`` -- Enable the single-launch grouped GEMM path. On gfx950, defaults to HipKittens with CK fallback.
 * ``NVTE_USE_HIPKITTENS_GROUPED_GEMM=1`` -- Explicitly enable HipKittens grouped GEMM. Takes priority over CK.
 * ``NVTE_USE_CK_GROUPED_GEMM=1`` -- Explicitly select CK, bypassing HipKittens.
 
-When none are set, TE uses multi-stream dispatch (one hipBLASLt GEMM per expert).
+When none are set, TE uses multi-stream dispatch (one GEMM per expert), except on gfx1250.
+
+On gfx1250, HipKittens runs the BF16/FP16 and MXFP8 grouped GEMMs of the forward pass, dgrad and wgrad in one launch each with none of these variables set:
+
+* ``NVTE_USE_HIPKITTENS_GROUPED_GEMM=0`` turns it off, and ``NVTE_USE_CK_GROUPED_GEMM=1`` without ``NVTE_USE_HIPKITTENS_GROUPED_GEMM=1`` selects CK instead.
+* A grouped GEMM that HipKittens declines runs one GEMM per expert, or goes to CK if any of the three variables above is set to 1. HipKittens declines, among others, more than 1024 non-empty experts, a GEMM limited to fewer SMs than the device has, GELU epilogues, MXFP8 with bias, FP32 output or accumulation outside wgrad for BF16/FP16, and accumulation outside wgrad for MXFP8. MXFP8 expert sizes must be multiples of 4, and multiples of 32 along K.
+* ``NVTE_LOG_GEMM_CONFIG=1`` prints a ``[GEMM] backend=hipkittens grouped ...`` line for each grouped launch, or the reason HipKittens declined.
+
 FP8 block scaling does not use these grouped GEMM backends; it runs one HipKittens blockwise FP8 GEMM per expert.
 Setting ``NVTE_USE_BLOCKWISE_GMM_TRITON=1`` instead lets ``GroupedLinear`` use a Triton blockwise FP8 grouped GEMM where supported.
 

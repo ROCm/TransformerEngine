@@ -2787,13 +2787,27 @@ static bool kittens_grouped_warn_fallback() {
     return warn;
 }
 
-bool try_kittens_grouped_mxfp8_gemm(const NVTETensor *A, const NVTETensor *B, NVTETensor *D,
+// gfx1250 runs grouped GEMMs on HipKittens unless NVTE_USE_HIPKITTENS_GROUPED_GEMM=0 or CK is selected
+// with NVTE_USE_CK_GROUPED_GEMM=1. The flags are read per call since tests toggle them.
+static bool kittens_grouped_default() {
+    if (cuda::sm_arch() != 125) {
+        return false;
+    }
+    const char *hk = std::getenv("NVTE_USE_HIPKITTENS_GROUPED_GEMM");
+    return hk != nullptr ? hk[0] == '1' : !kittens_env_set("NVTE_USE_CK_GROUPED_GEMM");
+}
+
+static int kittens_grouped_cu_count(int math_sm_count) {
+    return (math_sm_count > 0 && math_sm_count < cuda::sm_count()) ? math_sm_count : cuda::sm_count();
+}
+
+static bool grouped_mxfp8_gemm(const NVTETensor *A, const NVTETensor *B, NVTETensor *D,
     int num_gemms, bool transa, bool transb, NVTETensor *workspace,
-    bool accumulate, cudaStream_t stream) {
+    bool accumulate, cudaStream_t stream, int cu_count, KittensGemmInfo *info) {
     if (accumulate || num_gemms <= 1) return false;
-    if (!kittens_grouped_mxfp8_enabled()) return false;
 
     const bool warn_fallback = kittens_grouped_warn_fallback();
+    const bool gfx1250       = cuda::sm_arch() == 125;
 
     std::vector<const void *> a_ptrs(num_gemms), b_ptrs(num_gemms), c_ptrs(num_gemms);
     std::vector<const void *> sa_ptrs(num_gemms), sb_ptrs(num_gemms);
@@ -2812,15 +2826,27 @@ bool try_kittens_grouped_mxfp8_gemm(const NVTETensor *A, const NVTETensor *B, NV
         const void *b_data  = transb ? tB->columnwise_data.dptr : tB->data.dptr;
         const void *b_scale = transb ? tB->columnwise_scale_inv.dptr : tB->scale_inv.dptr;
 
-        if (!a_data || !b_data) {
+        // gfx1250 skips a group without rows, whose B and D have no data
+        const bool empty = gfx1250 && (transb ? tB->columnwise_data : tB->data).numel() == 0;
+        if (!a_data || (!b_data && !empty)) {
             if (warn_fallback) {
                 fprintf(stderr, "[HK-grouped] null data pointer at expert %d\n", i);
             }
+            info->decline = "null data pointer";
+            return false;
+        }
+        if (gfx1250 && !(tA->with_gemm_swizzled_scales && (tB->with_gemm_swizzled_scales || empty))) {
+            if (warn_fallback) {
+                fprintf(stderr, "[HK-grouped] scales are not GEMM-swizzled at expert %d\n", i);
+            }
+            info->decline = "MXFP8 scales are not GEMM-swizzled";
             return false;
         }
 
-        int A0 = tA->data.shape[0], A1 = tA->data.shape[1];
-        int B0 = tB->data.shape[0], B1 = tB->data.shape[1];
+        const auto &a_shape = transa ? tA->data.shape : tA->columnwise_data.shape;
+        const auto &b_shape = transb ? tB->columnwise_data.shape : tB->data.shape;
+        int A0 = a_shape[0], A1 = a_shape[1];
+        int B0 = b_shape[0], B1 = b_shape[1];
         int m_i = transa ? A0 : A1;
         int n_i = transb ? B1 : B0;
         int k_i = transa ? A1 : A0;
@@ -2836,6 +2862,7 @@ bool try_kittens_grouped_mxfp8_gemm(const NVTETensor *A, const NVTETensor *B, NV
                 if (warn_fallback) {
                     fprintf(stderr, "[HK-grouped] M or K varies across experts\n");
                 }
+                info->decline = "M or K varies across the groups";
                 return false;
             }
         }
@@ -2848,11 +2875,11 @@ bool try_kittens_grouped_mxfp8_gemm(const NVTETensor *A, const NVTETensor *B, NV
         n_arr[i]   = n_i;
     }
 
-    // Activation data (B), activation scales (SB), and output (D) must be contiguous.
+    // On gfx950, activation data (B), activation scales (SB), and output (D) must be contiguous.
     // Weight data and scales are passed per-expert via pointer arrays.
     int scale_K = ref_k / 32;
     size_t n_offset = 0;
-    for (int i = 0; i < num_gemms; i++) {
+    for (int i = 0; i < num_gemms && !gfx1250; i++) {
         size_t b_expect  = n_offset * ref_k;
         size_t c_expect  = n_offset * ref_m * typeToSize(static_cast<DType>(out_dtype));
         size_t sb_expect = n_offset * scale_K;
@@ -2879,17 +2906,23 @@ bool try_kittens_grouped_mxfp8_gemm(const NVTETensor *A, const NVTETensor *B, NV
         ref_m, n_arr.data(), ref_k,
         num_gemms, transa, transb,
         a_dtype, b_dtype, out_dtype,
-        ws->data.dptr, ws->data.shape[0], stream);
+        ws->data.dptr, ws->data.shape[0], stream, cu_count, info);
 }
 
-bool try_kittens_grouped_mxfp8_wgrad(const NVTETensor *A, const NVTETensor *B, NVTETensor *D,
+bool try_kittens_grouped_mxfp8_gemm(const NVTETensor *A, const NVTETensor *B, NVTETensor *D,
     int num_gemms, bool transa, bool transb, NVTETensor *workspace,
     bool accumulate, cudaStream_t stream) {
+    KittensGemmInfo info;
+    return kittens_grouped_mxfp8_enabled() &&
+           grouped_mxfp8_gemm(A, B, D, num_gemms, transa, transb, workspace, accumulate, stream, 0, &info);
+}
+
+static bool grouped_mxfp8_wgrad(const NVTETensor *A, const NVTETensor *B, NVTETensor *D,
+    int num_gemms, bool transa, bool transb, NVTETensor *workspace,
+    bool accumulate, cudaStream_t stream, int cu_count, KittensGemmInfo *info) {
     // NT only
     if (transa || !transb) return false;
     if (num_gemms <= 1) return false;
-
-    if (!kittens_grouped_mxfp8_enabled()) return false;
 
     const bool warn_fallback = kittens_grouped_warn_fallback();
 
@@ -2931,6 +2964,14 @@ bool try_kittens_grouped_mxfp8_wgrad(const NVTETensor *A, const NVTETensor *B, N
             if (warn_fallback) {
                 fprintf(stderr, "[HK-wgrad] null data pointer at expert %d\n", i);
             }
+            info->decline = "null data pointer";
+            return false;
+        }
+        if (cuda::sm_arch() == 125 && !(tA->with_gemm_swizzled_scales && tB->with_gemm_swizzled_scales)) {
+            if (warn_fallback) {
+                fprintf(stderr, "[HK-wgrad] scales are not GEMM-swizzled at expert %d\n", i);
+            }
+            info->decline = "MXFP8 scales are not GEMM-swizzled";
             return false;
         }
 
@@ -2945,6 +2986,7 @@ bool try_kittens_grouped_mxfp8_wgrad(const NVTETensor *A, const NVTETensor *B, N
                 if (warn_fallback) {
                     fprintf(stderr, "[HK-wgrad] N or K varies across experts\n");
                 }
+                info->decline = "N or K varies across the groups";
                 return false;
             }
         }
@@ -2967,7 +3009,213 @@ bool try_kittens_grouped_mxfp8_wgrad(const NVTETensor *A, const NVTETensor *B, N
         ref_n, ref_k, m_arr.data(), num_gemms,
         a_dtype, b_dtype, out_dtype,
         accumulate,
-        ws->data.dptr, ws->data.shape[0], stream);
+        ws->data.dptr, ws->data.shape[0], stream, cu_count, info);
+}
+
+bool try_kittens_grouped_mxfp8_wgrad(const NVTETensor *A, const NVTETensor *B, NVTETensor *D,
+    int num_gemms, bool transa, bool transb, NVTETensor *workspace,
+    bool accumulate, cudaStream_t stream) {
+    KittensGemmInfo info;
+    return kittens_grouped_mxfp8_enabled() &&
+           grouped_mxfp8_wgrad(A, B, D, num_gemms, transa, transb, workspace, accumulate, stream, 0, &info);
+}
+
+// BF16/FP16 grouped GEMM (TN fprop, NN dgrad, NT wgrad)
+static bool grouped_f16_gemm(const NVTETensor *A, const NVTETensor *B, NVTETensor *D, const NVTETensor *bias,
+    int num_gemms, bool transa, bool transb, bool grad, NVTETensor *workspace,
+    bool accumulate, int math_sm_count, cudaStream_t stream, KittensGemmInfo *info) {
+    if (num_gemms <= 1 || !kittens_grouped_f16_gemm_supported(cuda::sm_arch())) {
+        return false;
+    }
+
+    const auto *tA0 = convertNVTETensorCheck(A[0]);
+    const auto *tB0 = convertNVTETensorCheck(B[0]);
+    const auto *tD0 = convertNVTETensorCheck(D[0]);
+    if (!tA0->has_data() || !tB0->has_data() || !is_fp16_dtype(tA0->data.dtype)) {
+        info->decline = "first group has no data";
+        return false;
+    }
+
+    const bool warn_fallback = kittens_env_set("NVTE_CUTLASS_GROUPED_GEMM_WARN_FALLBACK");
+
+    // Uniform weight [N][K]: A for TN and NN, D for NT
+    const auto *tW0 = convertNVTETensorCheck((transa || !transb) ? A[0] : D[0]);
+    if (tW0->data.shape.size() != 2 || tW0->data.shape[0] > INT32_MAX || tW0->data.shape[1] > INT32_MAX) {
+        if (warn_fallback) {
+            fprintf(stderr, "[HK-grouped_f16] weight is not 2D or exceeds int\n");
+        }
+        info->decline = "weight is not 2D or exceeds int";
+        return false;
+    }
+    const size_t ref_n = tW0->data.shape[0];
+    const size_t ref_k = tW0->data.shape[1];
+
+    const DType in_dtype  = tA0->data.dtype;
+    const DType out_dtype = tD0->data.dtype;
+    DType bias_dtype = in_dtype;
+    bool with_bias = false;
+
+    std::vector<const void *> a_ptrs(num_gemms), b_ptrs(num_gemms), bias_ptrs(num_gemms);
+    std::vector<void *> d_ptrs(num_gemms);
+    std::vector<int64_t> m_arr(num_gemms);
+
+    for (int i = 0; i < num_gemms; i++) {
+        const auto *tA    = convertNVTETensorCheck(A[i]);
+        const auto *tB    = convertNVTETensorCheck(B[i]);
+        const auto *tD    = convertNVTETensorCheck(D[i]);
+        const auto *tBias = convertNVTETensorCheck(bias[i]);
+
+        if (!is_delayed_tensor_scaling(tA->scaling_mode) || !is_delayed_tensor_scaling(tB->scaling_mode) ||
+            !tA->has_data() || !tB->has_data() || !tD->has_data() ||
+            tA->data.dtype != in_dtype || tB->data.dtype != in_dtype || tD->data.dtype != out_dtype) {
+            if (warn_fallback) {
+                fprintf(stderr, "[HK-grouped_f16] scaled, missing or mixed-type operand at expert %d\n", i);
+            }
+            info->decline = "scaled, missing or mixed-type operand";
+            return false;
+        }
+
+        const auto &sa = tA->data.shape;
+        const auto &sb = tB->data.shape;
+        const auto &sd = tD->data.shape;
+        size_t m_i = 0;
+        bool shapes_ok = sa.size() == 2 && sb.size() == 2 && sd.size() == 2;
+        if (shapes_ok && transa && !transb) {
+            m_i = sb[0];
+            shapes_ok = sa[0] == ref_n && sa[1] == ref_k && sb[1] == ref_k && sd[0] == m_i && sd[1] == ref_n;
+        } else if (shapes_ok && !transa && !transb) {
+            m_i = sb[0];
+            shapes_ok = sa[0] == ref_n && sa[1] == ref_k && sb[1] == ref_n && sd[0] == m_i && sd[1] == ref_k;
+        } else if (shapes_ok && !transa && transb) {
+            m_i = sa[0];
+            shapes_ok = sa[1] == ref_k && sb[0] == m_i && sb[1] == ref_n && sd[0] == ref_n && sd[1] == ref_k;
+        } else {
+            shapes_ok = false;
+        }
+        if (!shapes_ok) {
+            if (warn_fallback) {
+                fprintf(stderr, "[HK-grouped_f16] layout or shapes not covered at expert %d\n", i);
+            }
+            info->decline = "layout or shapes not covered";
+            return false;
+        }
+
+        if (i == 0 && tBias->has_data()) {
+            with_bias  = true;
+            bias_dtype = tBias->data.dtype;
+        }
+        if (tBias->has_data() != with_bias ||
+            (with_bias && (tBias->data.dtype != bias_dtype || tBias->data.numel() != ref_n))) {
+            if (warn_fallback) {
+                fprintf(stderr, "[HK-grouped_f16] bias missing, misshaped or mixed-type at expert %d\n", i);
+            }
+            info->decline = "bias missing, misshaped or mixed-type";
+            return false;
+        }
+        if (m_i > 0 && (!is_aligned_tensor_data(*tA, 16) || !is_aligned_tensor_data(*tB, 16) ||
+                        !is_aligned_tensor_data(*tD, 16) || (with_bias && !is_aligned_tensor_data(*tBias, 16)))) {
+            if (warn_fallback) {
+                fprintf(stderr, "[HK-grouped_f16] operand not 16 B aligned at expert %d\n", i);
+            }
+            info->decline = "operand not 16 B aligned";
+            return false;
+        }
+
+        a_ptrs[i]    = tA->data.dptr;
+        b_ptrs[i]    = tB->data.dptr;
+        d_ptrs[i]    = tD->data.dptr;
+        bias_ptrs[i] = tBias->data.dptr;
+        m_arr[i]     = static_cast<int64_t>(m_i);
+    }
+
+    auto *ws = convertNVTETensorCheck(workspace[0]);
+
+    GroupedF16GemmArgs args{
+        a_ptrs.data(), b_ptrs.data(), d_ptrs.data(), with_bias ? bias_ptrs.data() : nullptr, m_arr.data(),
+        num_gemms, static_cast<int>(ref_n), static_cast<int>(ref_k), transa, transb,
+        static_cast<int>(in_dtype), static_cast<int>(out_dtype), static_cast<int>(bias_dtype),
+        grad, accumulate, kittens_grouped_cu_count(math_sm_count), ws->data.dptr, ws->data.shape[0], stream, info};
+    return kittens_grouped_f16_gemm(args);
+}
+
+// The selection flags are read per call since tests toggle them; gfx1250 is dispatched by kittens_grouped_gemm_default
+bool try_kittens_grouped_f16_gemm(const NVTETensor *A, const NVTETensor *B, NVTETensor *D, const NVTETensor *bias,
+    int num_gemms, bool transa, bool transb, bool grad, NVTETensor *workspace,
+    bool accumulate, int math_sm_count, cudaStream_t stream) {
+    const bool use_hk = kittens_env_set("NVTE_USE_HIPKITTENS_GROUPED_GEMM");
+    if (cuda::sm_arch() == 125 || (!use_hk && (!kittens_env_set("NVTE_USE_CUTLASS_GROUPED_GEMM") ||
+                                               kittens_env_set("NVTE_USE_CK_GROUPED_GEMM")))) {
+        return false;
+    }
+    KittensGemmInfo info;
+    return grouped_f16_gemm(A, B, D, bias, num_gemms, transa, transb, grad, workspace, accumulate, math_sm_count,
+                            stream, &info);
+}
+
+// gfx1250: runs the grouped GEMM in one HipKittens launch and returns true. Returns false for a grouped GEMM that is
+// not dispatched here or that HipKittens declines; the caller then runs one GEMM per group, or tries CK if
+// `use_cutlass`, i.e. a variable asking for a single launch is set.
+bool kittens_grouped_gemm_default(const NVTETensor *A, const NVTETensor *B, NVTETensor *D, const NVTETensor *bias,
+    const NVTETensor *pre_gelu_out, int num_gemms, bool transa, bool transb, bool grad, NVTETensor *workspace,
+    bool accumulate, int math_sm_count, bool use_cutlass, cudaStream_t stream) {
+    if (!kittens_grouped_default()) {
+        return false;
+    }
+    auto empty = [&](const NVTETensor *p) {
+        for (int i = 0; p != nullptr && i < num_gemms; i++) {
+            if (convertNVTETensorCheck(p[i])->has_data()) {
+                return false;
+            }
+        }
+        return true;
+    };
+    const auto *tA      = convertNVTETensorCheck(A[0]);
+    const auto *tB      = convertNVTETensorCheck(B[0]);
+    const DType a_dtype = tA->has_data() ? tA->data.dtype : tA->columnwise_data.dtype;
+    const bool mxfp8    = is_mxfp8_scaling(tA->scaling_mode) && is_mxfp8_scaling(tB->scaling_mode);
+    const bool f16      = is_delayed_tensor_scaling(tA->scaling_mode) && is_fp16_dtype(a_dtype);
+    if (!mxfp8 && !f16) {
+        return false;
+    }
+    KittensGemmInfo info;
+    bool done = false;
+    if (!empty(pre_gelu_out)) {
+        info.decline = "grouped GEMM with a GELU epilogue";
+    } else if (transa && transb) {
+        info.decline = "TT layout";
+    } else if (f16) {
+        done = grouped_f16_gemm(A, B, D, bias, num_gemms, transa, transb, grad, workspace, accumulate, math_sm_count,
+                                stream, &info);
+    } else if (!empty(bias)) {
+        info.decline = "grouped MXFP8 GEMM with bias";
+    } else if (accumulate && !transb) {
+        info.decline = "grouped MXFP8 TN / NN: accumulate is NT only";
+    } else {
+        const int cu_count = kittens_grouped_cu_count(math_sm_count);
+        done = transb ? grouped_mxfp8_wgrad(A, B, D, num_gemms, transa, transb, workspace, accumulate, stream,
+                                            cu_count, &info)
+                      : grouped_mxfp8_gemm(A, B, D, num_gemms, transa, transb, workspace, accumulate, stream,
+                                           cu_count, &info);
+    }
+    if (log_gemm_config()) {
+        std::cout << "[GEMM] " << (done ? "backend=hipkittens" : use_cutlass ? "ck" : "per-group")
+                  << " grouped groups=" << num_gemms
+                  << " layout=" << (transa ? "T" : "N") << (transb ? "T" : "N") << " A=" << to_string(a_dtype)
+                  << " D=" << to_string(convertNVTETensorCheck(D[0])->data.dtype) << " bias=" << !empty(bias)
+                  << " grad=" << grad << " accumulate=" << accumulate;
+        if (done) {
+            std::cout << " tile=" << info.tile_m << "x" << info.tile_n << " splits=" << info.splits
+                      << " multicast=" << info.multicast << " spread=" << info.spread << std::endl;
+        } else {
+            std::cout << " (HipKittens declined: "
+                      << (info.decline != nullptr ? info.decline : "operands not eligible for the grouped kernel")
+                      << ")" << std::endl;
+        }
+    }
+    if (!done && !use_cutlass && kittens_env_set("NVTE_CUTLASS_GROUPED_GEMM_WARN_FALLBACK")) {
+        NVTE_WARN("Fallback to cuBLAS grouped GEMM.");
+    }
+    return done;
 }
 #endif
 
