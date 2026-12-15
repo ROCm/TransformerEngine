@@ -7,9 +7,6 @@
 #include "rocm_norm.h"
 
 #include <algorithm>
-#include <map>
-#include <mutex>
-#include <utility>
 
 #include "../common.h"
 #include "../util/cuda_runtime.h"
@@ -109,25 +106,10 @@ Fp8TransposeKernel fp8_transpose_kernel(const bool rms, const DType itype, const
   return kernel;
 }
 
-// Sets the dynamic LDS limit of kernel on the current device to the largest smem requested so far:
-// plans of all sizes share the kernel and may launch it later, with more LDS or on another device.
-void raise_dynamic_lds(const void *const kernel, const size_t smem) {
-  static std::mutex &mutex = *new std::mutex;
-  static auto &limits = *new std::map<std::pair<const void *, int>, size_t>;
-  const int device = cuda::current_device();
-  std::lock_guard<std::mutex> lock(mutex);
-  size_t &limit = limits[{kernel, device}];
-  if (smem > limit) {
-    NVTE_CHECK_CUDA(hipFuncSetAttribute(kernel, hipFuncAttributeMaxDynamicSharedMemorySize,
-                                        static_cast<int>(smem)));
-    limit = smem;
-  }
-}
-
-// Raises the dynamic LDS limit of kernel and returns how many of its blocks of threads fit on a CU.
+// How many blocks of threads of kernel fit on a CU. HIP's default dynamic LDS limit is already the
+// maximum, so these kernels need no hipFuncSetAttribute.
 template <typename Kernel>
 int blocks_per_cu(const Kernel kernel, const int threads, const size_t smem) {
-  raise_dynamic_lds(reinterpret_cast<const void *>(kernel), smem);
   int blocks = 0;
   NVTE_CHECK_CUDA(hipOccupancyMaxActiveBlocksPerMultiprocessor(&blocks, kernel, threads, smem));
   return blocks;
@@ -174,7 +156,6 @@ PlanKernel get_fwd_mxfp8_kernel(const bool rms, const DType itype, const DType o
     }
     const Tensor &z = *lp.z_tensor;
     NVTE_CHECK(z.data.dptr != nullptr, "MXFP8 normalization output must have rowwise data.");
-    raise_dynamic_lds(reinterpret_cast<const void *>(stats_kernel), stats_smem);
     stats_kernel<<<stats_blocks, stats_threads, stats_smem, lp.stream>>>(lp.params, split,
                                                                           nullptr);
     NVTE_CHECK_CUDA(hipGetLastError());
@@ -301,7 +282,6 @@ PlanKernel get_fwd_kernel(const NVTE_Norm_Type norm_type, const DType wtype, con
     float *const amax = static_cast<float *>(lp.params.amax);
     void *const z_t = stats_blocks > 0 ? lp.z_tensor->columnwise_data.dptr : nullptr;
     if (z_t != nullptr && rows > 0) {
-      raise_dynamic_lds(reinterpret_cast<const void *>(stats_kernel), smem);
       stats_kernel<<<stats_blocks, threads, smem, lp.stream>>>(lp.params, split, nullptr);
       NVTE_CHECK_CUDA(hipGetLastError());
       float *const amax_slots =
@@ -316,7 +296,6 @@ PlanKernel get_fwd_kernel(const NVTE_Norm_Type norm_type, const DType wtype, con
       return;
     }
     float *const amax_slots = amax != nullptr ? rocm_amax_slots(blocks, lp.stream) : nullptr;
-    raise_dynamic_lds(reinterpret_cast<const void *>(kernel), smem);
     kernel<<<blocks, threads, smem, lp.stream>>>(lp.params, split, amax_slots);
     NVTE_CHECK_CUDA(hipGetLastError());
     if (amax_slots != nullptr) {
@@ -365,7 +344,6 @@ BwdPlanKernel get_bwd_kernel(const NVTE_Norm_Type norm_type, const NVTE_Norm_Sta
       lp.dgamma_part_bytes = partial_rows * cols * sizeof(float);
       return;
     }
-    raise_dynamic_lds(reinterpret_cast<const void *>(kernel), smem);
     kernel<<<blocks, threads, smem, lp.stream>>>(lp.params, split);
     NVTE_CHECK_CUDA(hipGetLastError());
     TRANSFORMER_ENGINE_TYPE_SWITCH_NON_FP8ONLY(
