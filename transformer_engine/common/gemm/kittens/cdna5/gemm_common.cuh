@@ -10,6 +10,9 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
+#include <stdexcept>
+#include <string>
 #include <type_traits>
 #include <utility>
 #include "kittens.cuh"
@@ -44,11 +47,47 @@ constexpr int WGM               = 8;
 constexpr int STAGGER_U         = 64;
 constexpr int STAGGER_STEP      = 2;
 constexpr int CU_LDS_BYTES      = 320 * 1024;
+constexpr int MAX_TILE          = 256;
+constexpr int STAGE_PAD         = 16;
+
+#ifdef __gfx1250_strict__
+constexpr bool STRICT_ISA = true;
+#define KITTENS_CLUSTER_DIMS(X, Y, Z)
+#else
+constexpr bool STRICT_ISA = false;
+#define KITTENS_CLUSTER_DIMS(X, Y, Z) __cluster_dims__((X), (Y), (Z))
+#endif
 
 constexpr int STAGGER_KEY_N_MIN_K = 8192;
 
 __host__ __device__ __forceinline__ int stagger_shift(int key, int k_iters) {
     return k_iters < 3 ? 0 : key % STAGGER_U * STAGGER_STEP % (k_iters - 1);
+}
+
+template <typename StT>
+constexpr int stage_stride(int rows) {
+    return rows * int(sizeof(StT)) + STAGE_PAD;
+}
+
+template <typename StT>
+constexpr int stage_bytes(int rows, int cols) {
+    return cols * stage_stride<StT>(rows);
+}
+
+template <typename T>
+constexpr bool tile_offsets_fit_u32(int M) {
+    return M < int((uint64_t(1) << 32) / (MAX_TILE * sizeof(T)));
+}
+
+template <typename F>
+__host__ __device__ __forceinline__ decltype(auto) with_out_type(int dtype, F &&f) {
+    if (dtype == KITTENS_FLOAT32) {
+        return f(float{});
+    }
+    if (dtype == KITTENS_FLOAT16) {
+        return f(_Float16{});
+    }
+    return f(__bf16{});
 }
 
 template <int N, typename F>
@@ -61,6 +100,11 @@ __device__ __forceinline__ void static_for(F &&f) {
 template <typename T>
 __device__ __forceinline__ __attribute__((address_space(3))) T *lds_ptr(uint32_t addr) {
     return reinterpret_cast<__attribute__((address_space(3))) T *>(static_cast<uintptr_t>(addr));
+}
+
+template <typename T>
+__device__ __forceinline__ T *global_ptr(uint64_t addr) {
+    return (T *)reinterpret_cast<T __attribute__((address_space(1))) *>(addr);
 }
 
 template <typename T>
@@ -451,7 +495,7 @@ __device__ __forceinline__ v8f frag8(const RT &t) {
 template <int FM, int FN, typename ACC>
 __device__ __forceinline__ void store_partials(float *ws, const ACC &acc, int row0, int col0, int M, bool edge,
                                                int m_rem, int n_rem) {
-    const bool small = M < (1 << 22);
+    const bool small = tile_offsets_fit_u32<float>(M);
 #pragma unroll
     for (int i = 0; i < FM; i++) {
 #pragma unroll
@@ -534,7 +578,7 @@ __device__ __forceinline__ void stage_acc(uint32_t lds, const ACC &acc, int row0
         for (int i = 0; i < FM; i++) {
 #pragma unroll
             for (int j = 0; j < FN; j++) {
-                const uint32_t addr = lds + (col0 + 16 * j) * (BR * sizeof(StT) + 16) + (row0 + 16 * i) * sizeof(StT);
+                const uint32_t addr = lds + (col0 + 16 * j) * stage_stride<StT>(BR) + (row0 + 16 * i) * sizeof(StT);
                 v8f v = frag8(acc.tiles[i][j]);
                 if constexpr (decltype(SCALE)::value) {
                     v = v * alpha;
@@ -558,7 +602,7 @@ __device__ __forceinline__ void gemm_epilogue(uint32_t lds0, OutT *__restrict__ 
     constexpr bool PLAIN    = !std::is_same_v<StT, float>;
     constexpr bool HAS_BIAS = EPILOGUE == GemmEpilogue::BIAS || EPILOGUE == GemmEpilogue::GELU_AUX_BIAS;
     constexpr bool HAS_GELU = EPILOGUE == GemmEpilogue::GELU_AUX || EPILOGUE == GemmEpilogue::GELU_AUX_BIAS;
-    constexpr int STRIDE      = BLOCK_ROW * sizeof(StT) + 16;
+    constexpr int STRIDE      = stage_stride<StT>(BLOCK_ROW);
     constexpr int ROW_CHUNKS  = BLOCK_ROW / 8;
     constexpr int UNROLL      = HAS_GELU || EPILOGUE == GemmEpilogue::DGELU || EDGE ? 1 : 4;
     constexpr int NUM_THREADS = EPI_THREADS;
@@ -665,8 +709,8 @@ __device__ __forceinline__ void staged_epilogue(uint32_t lds0, const ACC &acc, i
     }
     if constexpr (BC == 256 && EPILOGUE == GemmEpilogue::DEFAULT && !ACCUMULATE && std::is_same_v<StT, OutT> &&
                   sizeof(OutT) == 2) {
-        if (M < (1 << 23)) {
-            w4_copy_out<BR * sizeof(StT) + 16, BR>(lds0, d, M, m_tile, n_tile);
+        if (tile_offsets_fit_u32<OutT>(M)) {
+            w4_copy_out<stage_stride<StT>(BR), BR>(lds0, d, M, m_tile, n_tile);
             return;
         }
     }
@@ -702,30 +746,33 @@ splitk_reduce_kernel(const float *__restrict__ ws, OutT *__restrict__ D, float a
     }
 }
 
-template <typename... KArgs, typename... Args>
-static void launch_kernel(void (*kernel)(KArgs...), dim3 grid, int lds, hipStream_t stream, Args &&...args) {
-    hipFuncSetAttribute(reinterpret_cast<const void *>(kernel), hipFuncAttributeMaxDynamicSharedMemorySize, lds);
-    hipLaunchKernelGGL(kernel, grid, dim3(THREADS), lds, stream, std::forward<Args>(args)...);
+static void check_hip(hipError_t status, const char *call) {
+    if (status != hipSuccess) {
+        throw std::runtime_error(std::string("HipKittens GEMM: ") + call + " failed: " + hipGetErrorString(status));
+    }
+}
+
+template <typename... KArgs>
+static void launch_kernel(void (*kernel)(KArgs...), dim3 grid, int threads, int lds, hipStream_t stream,
+                          std::type_identity_t<KArgs>... args) {
+    const void *fn = reinterpret_cast<const void *>(kernel);
+    void *argv[]   = {const_cast<void *>(static_cast<const void *>(&args))...};
+    if (lds > 0) {
+        check_hip(hipFuncSetAttribute(fn, hipFuncAttributeMaxDynamicSharedMemorySize, lds), "hipFuncSetAttribute");
+    }
+    check_hip(hipLaunchKernel(fn, grid, dim3(threads), argv, lds, stream), "hipLaunchKernel");
 }
 
 template <typename Args>
 static void launch_reduce(const Args &args, const void *workspace, int splits) {
-    auto launch = [&](auto out) {
+    with_out_type(args.out_dtype, [&](auto out) {
         using OutT          = decltype(out);
         const size_t mn     = size_t(args.M) * args.N;
         const size_t blocks = std::min<size_t>((mn / 8 + REDUCE_THREADS - 1) / REDUCE_THREADS, REDUCE_MAX_BLOCKS);
         const auto kernel = args.beta != 0.f ? splitk_reduce_kernel<OutT, true> : splitk_reduce_kernel<OutT, false>;
-        hipLaunchKernelGGL(kernel, dim3(blocks), dim3(REDUCE_THREADS), 0, args.stream,
-                           static_cast<const float *>(workspace), static_cast<OutT *>(args.C), args.alpha, args.beta,
-                           mn, splits);
-    };
-    if (args.out_dtype == KITTENS_FLOAT32) {
-        launch(float{});
-    } else if (args.out_dtype == KITTENS_FLOAT16) {
-        launch(_Float16{});
-    } else {
-        launch(__bf16{});
-    }
+        launch_kernel(kernel, dim3(blocks), REDUCE_THREADS, 0, args.stream, static_cast<const float *>(workspace),
+                      static_cast<OutT *>(args.C), args.alpha, args.beta, mn, splits);
+    });
 }
 
 template <typename... P>
@@ -746,8 +793,11 @@ template <typename Args>
 static bool plan_gemm(const Args &args, GemmPlan *plan) {
     const bool bias = args.bias != nullptr;
     const bool aux  = args.aux_gelu != nullptr;
-    if ((bias && aux && args.bias_dtype != args.aux_dtype) || (args.grad && bias && aux)) {
-        return false;
+    if (bias && aux && args.bias_dtype != args.aux_dtype) {
+        return kittens_decline(args, "bias and GELU aux dtypes differ");
+    }
+    if (args.grad && bias && aux) {
+        return kittens_decline(args, "grad epilogue with both bias and GELU aux");
     }
     GemmEpilogue epilogue = GemmEpilogue::DEFAULT;
     if (args.grad) {
@@ -768,6 +818,10 @@ static bool strict_device() {
     return transformer_engine::cuda::sm_arch_name().find("-strict") != std::string::npos;
 }
 
+static bool reduced_cus(int cu_count) {
+    return cu_count < transformer_engine::cuda::sm_count();
+}
+
 struct TileShape {
     int bm;
     int bn;
@@ -781,6 +835,8 @@ struct SplitRule {
     int reduce_k_per_cu;
     int cluster = 0;
 };
+
+constexpr SplitRule NO_SPLIT = {std::numeric_limits<int>::max(), 0, 0};
 
 template <size_t NT>
 static void plan_tile(const TileShape (&tiles)[NT], const SplitRule &rule, int M, int N, int K, int cu_count,

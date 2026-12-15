@@ -2390,10 +2390,16 @@ bool try_mxfp8_non_tn_transpose_to_tn(const Tensor *inputA, const Tensor *inputB
   return launched;
 }
 
+bool log_gemm_config() {
+  const char *env_p = std::getenv("NVTE_LOG_GEMM_CONFIG");
+  return env_p != nullptr && strcmp(env_p, "1") == 0;
+}
+
 #ifdef USE_HIPKITTENS_GEMM
 void warn_legacy_hipblaslt_env() {
   NVTE_WARN("NVTE_ROCM_USE_HIPBLASLT_MXFP8 is deprecated and will be removed in a future "
-            "release. Please migrate to NVTE_ROCM_USE_HIPBLASLT, which applies to all GEMMs.");
+            "release. Please migrate to NVTE_ROCM_USE_HIPBLASLT, which applies to dense BF16, "
+            "FP16 and MXFP8 GEMMs.");
 }
 
 bool use_hipblaslt() {
@@ -2405,47 +2411,75 @@ bool use_hipblaslt() {
   return getenv<bool>("NVTE_ROCM_USE_HIPBLASLT", false) ||
          (legacy != nullptr && strcmp(legacy, "1") == 0);
 }
+#endif
 
-bool try_kittens_gemm(const Tensor *inputA, cublasOperation_t transa, const Tensor *inputB,
-                      cublasOperation_t transb, Tensor *outputD, const Tensor *inputBias,
-                      Tensor *outputPreGelu, int m, int n, int k, bool grad, float alpha,
-                      float beta, void *workspace, size_t workspaceSize, int cu_count,
-                      hipStream_t stream) {
-  const bool gfx1250 = cuda::sm_arch() == 125;
-  const DType a_dtype = inputA->data.dtype;
-  const bool a_mxfp8  = inputA->scaling_mode == NVTE_MXFP8_1D_SCALING;
-  const bool b_mxfp8  = inputB->scaling_mode == NVTE_MXFP8_1D_SCALING;
-  const bool is_16bit = is_tensor_scaling(inputA->scaling_mode) &&
-                        is_tensor_scaling(inputB->scaling_mode) &&
-                        (a_dtype == DType::kBFloat16 || a_dtype == DType::kFloat16) &&
-                        inputB->data.dtype == a_dtype;
-  const bool is_mxfp8  = a_mxfp8 || b_mxfp8;
-  const bool supported = is_16bit ? kittens_bf16_supported() : is_mxfp8 && kittens_mxfp8_supported();
+// Where a dense GEMM runs. Both backends are described here so that the choice, the fallback
+// and the error for a GEMM that neither can run are decided in one place.
+struct GemmRoute {
+  bool is_16bit = false;                        // BF16 x BF16 or FP16 x FP16, tensor scaling
+  bool is_mxfp8 = false;
+  bool try_kittens = false;                     // run on HipKittens if it accepts the GEMM
+  const char *kittens_skipped = nullptr;        // why HipKittens is not tried
+  const char *hipblaslt_unsupported = nullptr;  // why hipBLASLt cannot run the GEMM
+};
+
+GemmRoute route_gemm(const Tensor *inputA, cublasOperation_t transa, const Tensor *inputB,
+                     cublasOperation_t transb, const Tensor *inputBias, const Tensor *outputPreGelu,
+                     bool grad, float beta) {
+  GemmRoute route;
+  const bool gfx1250   = cuda::sm_arch() == 125;
+  const DType a_dtype  = inputA->data.dtype;
   const bool tn_layout = transa == CUBLAS_OP_T && transb != CUBLAS_OP_T;
   const bool nn_layout = transa != CUBLAS_OP_T && transb != CUBLAS_OP_T;
-  const bool hipblaslt_unsupported =
-      gfx1250 &&
-      ((is_mxfp8 && (inputBias->data.dptr != nullptr || (beta != 0.0f && !tn_layout))) ||
-       (is_16bit && outputPreGelu->data.dptr != nullptr && ((!grad && tn_layout) || (grad && nn_layout))));
-  if (!supported || (!hipblaslt_unsupported && use_hipblaslt())) {
-    return false;
-  }
-  if (is_mxfp8 && gfx1250 &&
-      !(inputA->with_gemm_swizzled_scales && inputB->with_gemm_swizzled_scales)) {
-    NVTE_CHECK(!hipblaslt_unsupported,
-               "MXFP8 GEMM with bias or non-TN accumulation requires GEMM-swizzled scales on gfx1250.");
-    return false;
+  const bool has_bias  = inputBias->data.dptr != nullptr;
+  const bool has_gelu  = outputPreGelu->data.dptr != nullptr;
+  route.is_16bit = is_tensor_scaling(inputA->scaling_mode) && is_tensor_scaling(inputB->scaling_mode) &&
+                   (a_dtype == DType::kBFloat16 || a_dtype == DType::kFloat16) &&
+                   inputB->data.dtype == a_dtype;
+  route.is_mxfp8 = inputA->scaling_mode == NVTE_MXFP8_1D_SCALING ||
+                   inputB->scaling_mode == NVTE_MXFP8_1D_SCALING;
+
+  if (route.is_mxfp8 && has_bias) {
+    route.hipblaslt_unsupported = "MXFP8 GEMMs with bias";
+  } else if (gfx1250 && route.is_mxfp8 && beta != 0.0f && !tn_layout) {
+    route.hipblaslt_unsupported = "MXFP8 NN/NT GEMMs that accumulate into the output on gfx1250";
+  } else if (gfx1250 && route.is_16bit && has_gelu && ((!grad && tn_layout) || (grad && nn_layout))) {
+    route.hipblaslt_unsupported = "BF16/FP16 GEMMs with a GELU epilogue on gfx1250";
   }
 
+#ifdef USE_HIPKITTENS_GEMM
+  const bool available = route.is_16bit ? kittens_bf16_supported()
+                                        : route.is_mxfp8 && kittens_mxfp8_supported();
+  // On gfx1250 a GEMM that hipBLASLt cannot run uses HipKittens even if hipBLASLt is requested.
+  const bool required  = gfx1250 && route.hipblaslt_unsupported != nullptr;
+  if (!available) {
+    route.kittens_skipped = "HipKittens has no kernel for these operand types on this GPU";
+  } else if (!required && use_hipblaslt()) {
+    route.kittens_skipped = "hipBLASLt is requested with NVTE_ROCM_USE_HIPBLASLT";
+  } else {
+    route.try_kittens = true;
+  }
+#else
+  route.kittens_skipped = "TE was built without USE_HIPKITTENS_GEMM";
+#endif
+  return route;
+}
+
+#ifdef USE_HIPKITTENS_GEMM
+bool kittens_gemm(const GemmRoute &route, const Tensor *inputA, cublasOperation_t transa,
+                  const Tensor *inputB, cublasOperation_t transb, Tensor *outputD,
+                  const Tensor *inputBias, Tensor *outputPreGelu, int m, int n, int k, bool grad,
+                  float alpha, float beta, void *workspace, size_t workspaceSize, int cu_count,
+                  hipStream_t stream, KittensGemmInfo *info) {
   const GemmParam p = CanonicalizeGemmInput(*inputA, transa, *inputB, transb, m, n, k);
-  if (is_16bit) {
+  if (route.is_16bit) {
     return kittens_bf16_gemm(p.A, p.B, outputD->data.dptr, m, n, k, transa == CUBLAS_OP_T,
                              transb == CUBLAS_OP_T, static_cast<int>(p.Atype),
                              static_cast<int>(p.Btype), inputBias->data.dptr,
                              static_cast<int>(inputBias->data.dtype), outputPreGelu->data.dptr,
                              static_cast<int>(outputD->data.dtype),
                              static_cast<int>(outputPreGelu->data.dtype), grad, alpha, beta, cu_count,
-                             workspace, workspaceSize, stream);
+                             workspace, workspaceSize, stream, info);
   }
   return kittens_mxfp8_gemm(p.A, p.B, outputD->data.dptr, p.A_scale_inv, p.B_scale_inv, m, n, k,
                             transa == CUBLAS_OP_T, transb == CUBLAS_OP_T,
@@ -2453,9 +2487,25 @@ bool try_kittens_gemm(const Tensor *inputA, cublasOperation_t transa, const Tens
                             inputBias->data.dptr, static_cast<int>(inputBias->data.dtype),
                             outputPreGelu->data.dptr, static_cast<int>(outputD->data.dtype),
                             static_cast<int>(outputPreGelu->data.dtype), grad, alpha, beta, cu_count,
-                            workspace, workspaceSize, stream);
+                            workspace, workspaceSize, stream, info);
 }
 #endif
+
+std::string describe_gemm(const Tensor *inputA, cublasOperation_t transa, const Tensor *inputB,
+                          cublasOperation_t transb, const Tensor *outputD, const Tensor *inputBias,
+                          const Tensor *outputPreGelu, int m, int n, int k, bool grad, float alpha,
+                          float beta) {
+  std::ostringstream os;
+  os << "m=" << m << " n=" << n << " k=" << k << " layout=" << (transa == CUBLAS_OP_T ? "T" : "N")
+     << (transb == CUBLAS_OP_T ? "T" : "N") << " A=" << to_string(inputA->dtype())
+     << " B=" << to_string(inputB->dtype()) << " D=" << to_string(outputD->data.dtype)
+     << " scaling=" << to_string(inputA->scaling_mode) << " bias="
+     << (inputBias->data.dptr != nullptr ? to_string(inputBias->data.dtype) : "none")
+     << " pre_gelu="
+     << (outputPreGelu->data.dptr != nullptr ? to_string(outputPreGelu->data.dtype) : "none")
+     << " grad=" << grad << " alpha=" << alpha << " beta=" << beta;
+  return os.str();
+}
 
 } // namespace
 
@@ -2527,9 +2577,8 @@ void cublas_gemm(const Tensor *inputA, const Tensor *inputB, Tensor *outputD,
                " for MXFP8 scaling (got K=", k, ")");
     NVTE_CHECK((m % 16) == 0, "GEMM M dimension must be multiple of 16 for MXFP8 scaling (got M=", m, ")");
     NVTE_CHECK((n % 16) == 0, "GEMM N dimension must be multiple of 16 for MXFP8 scaling (got N=", n, ")");
-#ifndef USE_HIPKITTENS_GEMM
-    NVTE_CHECK(inputBias->data.dptr == nullptr, "hipBLASlt MXFP8 GEMM does not support bias.");
-#endif
+    NVTE_CHECK(!is_gfx1250 || (inputA->with_gemm_swizzled_scales && inputB->with_gemm_swizzled_scales),
+               "MXFP8 GEMM on gfx1250 requires GEMM-swizzled scales on both operands.");
   }
   // MXFP4 GEMM capability gate. hipBLASLt shipped the MXFP4 kernels in >=1.3.
   if (inputA->scaling_mode == NVTE_MXFP4_1D_SCALING ||
@@ -2655,18 +2704,40 @@ void cublas_gemm(const Tensor *inputA, const Tensor *inputB, Tensor *outputD,
              "Blockwise FP8 GEMM requires the HipKittens GEMM backend "
              "(build with USE_HIPKITTENS_GEMM).");
 #endif
-  bool is_mxfp8 = inputA->scaling_mode == NVTE_MXFP8_1D_SCALING
-               || inputB->scaling_mode == NVTE_MXFP8_1D_SCALING;
-
+  const GemmRoute route = route_gemm(inputA, transa, inputB, transb, inputBias, outputPreGelu, grad, beta);
+  bool kittens_done   = false;
+  std::string decline = route.kittens_skipped != nullptr ? route.kittens_skipped : "";
+  std::string plan;
 #ifdef USE_HIPKITTENS_GEMM
-  const int cu_count = use_service_stream ? math_sm_count : cuda::sm_count();
-  if (!try_kittens_gemm(inputA, transa, inputB, transb, outputD, inputBias, outputPreGelu, m, n, k,
-                        grad, alpha, beta, workspace, workspaceSize, cu_count, gemm_stream)) {
-    if (is_mxfp8) {
-      NVTE_CHECK(inputBias->data.dptr == nullptr,
-                 "hipBLASLt MXFP8 GEMM does not support bias");
+  if (route.try_kittens) {
+    const int cu_count = use_service_stream ? math_sm_count : cuda::sm_count();
+    KittensGemmInfo info;
+    kittens_done = kittens_gemm(route, inputA, transa, inputB, transb, outputD, inputBias, outputPreGelu,
+                                m, n, k, grad, alpha, beta, workspace, workspaceSize, cu_count,
+                                gemm_stream, &info);
+    if (kittens_done) {
+      plan = " tile=" + std::to_string(info.tile_m) + "x" + std::to_string(info.tile_n) +
+             " splits=" + std::to_string(info.splits) + " persistent=" + std::to_string(info.persistent) +
+             " multicast=" + std::to_string(info.multicast);
+    } else {
+      decline = std::string("HipKittens declined: ") + (info.decline != nullptr ? info.decline : "no reason given");
     }
+  }
 #endif
+  if (!kittens_done && route.hipblaslt_unsupported != nullptr) {
+    NVTE_ERROR("No GEMM backend can run this GEMM (",
+               describe_gemm(inputA, transa, inputB, transb, outputD, inputBias, outputPreGelu, m, n, k,
+                             grad, alpha, beta),
+               "). hipBLASLt does not support ", route.hipblaslt_unsupported, ". ", decline, ".");
+  }
+  if (log_gemm_config()) {
+    std::cout << "[GEMM] backend=" << (kittens_done ? "hipkittens" : "hipblaslt") << " "
+              << describe_gemm(inputA, transa, inputB, transb, outputD, inputBias, outputPreGelu, m, n,
+                               k, grad, alpha, beta)
+              << (kittens_done ? plan : " (" + decline + ")") << std::endl;
+  }
+
+  if (!kittens_done) {
     // FIXME(https://amd-hub.atlassian.net/browse/ROCM-26110): Remove this workaround once hipBLASLt supports NN/NT
     // layouts for MXFP8 on gfx1250.
     bool handled = try_mxfp8_non_tn_transpose_to_tn(inputA, inputB, outputD, inputBias,
@@ -2679,9 +2750,7 @@ void cublas_gemm(const Tensor *inputA, const Tensor *inputB, Tensor *outputD,
                      transb, grad, workspace, workspaceSize, alpha, beta, use_split_accumulator,
                      math_sm_count, gemm_stream, handle);
     }
-#ifdef USE_HIPKITTENS_GEMM
   }
-#endif
 
   if (use_service_stream) {
     release_service_stream(stream, ss_ctl);

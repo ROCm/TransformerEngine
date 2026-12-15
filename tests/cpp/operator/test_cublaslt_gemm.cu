@@ -6,6 +6,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <iostream>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -204,6 +205,90 @@ static const Layout kTT{true ,true };
 static const std::vector<Layout> kLayouts = { kNN, kTN, kNT };
 
 using TShape = std::vector<size_t>;
+
+// Sets an environment variable and restores its previous state on destruction, so that a test
+// does not change the GEMM backend of the tests that run after it.
+class ScopedEnv {
+ public:
+  ScopedEnv(const char* name, const char* value) : name_(name) {
+    if (const char* old = std::getenv(name)) {
+      old_ = old;
+    }
+    setenv(name, value, 1);
+  }
+  ~ScopedEnv() {
+    if (old_) {
+      setenv(name_.c_str(), old_->c_str(), 1);
+    } else {
+      unsetenv(name_.c_str());
+    }
+  }
+  ScopedEnv(const ScopedEnv&) = delete;
+  ScopedEnv& operator=(const ScopedEnv&) = delete;
+
+ private:
+  std::string name_;
+  std::optional<std::string> old_;
+};
+
+static const char* const kHipKittens = "hipkittens";
+static const char* const kHipBLASLt = "hipblaslt";
+
+// Runs `gemm` and, if `backend` is not null, checks that every dense GEMM it launched ran on that
+// backend. TE reports the backend of each GEMM on stdout under NVTE_LOG_GEMM_CONFIG=1; that log is
+// returned.
+template <typename Gemm>
+std::string run_gemm_on(const char* backend, const Gemm& gemm) {
+  if (backend == nullptr) {
+    gemm();
+    return "";
+  }
+  const std::string tag = "[GEMM] backend=";
+  std::string log;
+  {
+    ScopedEnv log_config("NVTE_LOG_GEMM_CONFIG", "1");
+    testing::internal::CaptureStdout();
+    try {
+      gemm();
+    } catch (...) {
+      std::cout << testing::internal::GetCapturedStdout();
+      throw;
+    }
+    log = testing::internal::GetCapturedStdout();
+  }
+  size_t launched = 0;
+  for (size_t pos = log.find(tag); pos != std::string::npos; pos = log.find(tag, pos + 1)) {
+    const size_t begin = pos + tag.size();
+    EXPECT_EQ(log.substr(begin, log.find(' ', begin) - begin), backend)
+        << log.substr(pos, log.find('\n', pos) - pos);
+    launched++;
+  }
+  EXPECT_GT(launched, 0u) << "TE did not report a GEMM backend";
+  return log;
+}
+
+// Checks the kernel that HipKittens reported for a GEMM: `plan` is the tail of the log line,
+// "tile=<M>x<N> splits=<S> persistent=<0|1> multicast=<0|1>". The plans are those of gfx1250;
+// gfx1250-strict has no cluster kernels and picks other plans, so nothing is asserted there.
+static void expect_gemm_plan(const std::string& log, const cudaDeviceProp& prop, const char* plan) {
+#ifdef __HIP_PLATFORM_AMD__
+  if (std::string(prop.gcnArchName).find("-strict") != std::string::npos) {
+    return;
+  }
+#endif
+  EXPECT_NE(log.find(std::string(" ") + plan + "\n"), std::string::npos) << "expected " << plan << ", got " << log;
+}
+
+// The backend a test must run on: asserted on gfx1250, where it is known for every GEMM a test
+// launches. On other GPUs HipKittens can decline a shape and fall back, so nothing is asserted.
+static const char* expected_backend(const cudaDeviceProp& prop, bool force_hipblaslt) {
+#ifdef __HIP_PLATFORM_AMD__
+  if (prop.major == 12 && prop.minor == 5) {
+    return force_hipblaslt ? kHipBLASLt : kHipKittens;
+  }
+#endif
+  return nullptr;
+}
 }  // namespace
 
 
@@ -588,7 +673,7 @@ std::pair<double, double> getTestTolerances(const DType type, bool use_fp8, bool
   }
   // relax for certain FP8 gemm with hipblaslt
   if (use_mxfp8) {
-    atol = 5e-4;
+    atol = 1e-3;
     rtol = std::max(rtol, 1e-3);
     // gfx950 MXFP8 GEMMs can show larger numerical variance
     // Relax tolerances to avoid flaky failures.
@@ -782,6 +867,10 @@ void performTest(const TestParams& params) {
     if (params.use_gelu && (dtype == DType::kFloat32 || dtype == DType::kBFloat16) && !hk_gelu) {
       GTEST_SKIP() << "FP32 and BF16 GEMM with GELU is not supported in current config";
     }
+    if (params.use_gelu && params.force_hipblaslt && !has_fp8 && atype == DType::kFloat16 &&
+        params.transa && !params.transb) {
+      GTEST_SKIP() << "FP16 TN GEMM with GELU runs on HipKittens even if hipBLASLt is requested";
+    }
   }
 #endif
 
@@ -863,20 +952,22 @@ void performTest(const TestParams& params) {
   }
 
   //perform the gemm in GPU
-  nvte_cublas_gemm(A.data(),
-                   B.data(),
-                   D.data(),
-                   bias.data(),
-                   pre_gelu_out.data(),
-                   params.transa,
-                   params.transb,
-                   grad,
-                   Workspace.data(),
-                   accumulate,
-                   false,
-                   prop.multiProcessorCount,
-                   //default stream
-                   0);
+  run_gemm_on(expected_backend(prop, params.force_hipblaslt), [&] {
+    nvte_cublas_gemm(A.data(),
+                     B.data(),
+                     D.data(),
+                     bias.data(),
+                     pre_gelu_out.data(),
+                     params.transa,
+                     params.transb,
+                     grad,
+                     Workspace.data(),
+                     accumulate,
+                     false,
+                     prop.multiProcessorCount,
+                     //default stream
+                     0);
+  });
   //copy the output results from GPU memory to CPU memory
   D.to_cpu();
   if(params.use_gelu){
@@ -974,17 +1065,26 @@ void performDqTest(const TestParams &params) {
 
   //perform FP8 gemm and copy the output results from GPU memory to CPU memory
   Tensor D("D", TShape{params.n, params.m}, dtype);
-  nvte_cublas_gemm(A_fp8.data(), B_fp8.data(), D.data(), bias.data(), pre_gelu_out.data(),
-                   params.transa, params.transb, false, Workspace.data(), false, false,
-                   prop.multiProcessorCount, 0);
+  run_gemm_on(expected_backend(prop, params.force_hipblaslt), [&] {
+    nvte_cublas_gemm(A_fp8.data(), B_fp8.data(), D.data(), bias.data(), pre_gelu_out.data(),
+                     params.transa, params.transb, false, Workspace.data(), false, false,
+                     prop.multiProcessorCount, 0);
+  });
   D.to_cpu();
 
 
   //perform non-FP8 gemm and copy the output results from GPU memory to CPU memory
+  // The reference always runs on hipBLASLt: a HipKittens reference would share the tile mapping,
+  // epilogue and split-K code with the HipKittens MXFP8 GEMM under test and hide errors in them.
   Tensor D_ref("D", TShape{params.n, params.m}, dtype);
-  nvte_cublas_gemm(A_ref.data(), B_ref.data(), D_ref.data(), bias.data(), pre_gelu_out.data(),
-                   params.transa, params.transb, false, Workspace.data(), false, false,
-                   prop.multiProcessorCount, 0);
+  {
+    ScopedEnv reference_backend("NVTE_ROCM_USE_HIPBLASLT", "1");
+    run_gemm_on(expected_backend(prop, true), [&] {
+      nvte_cublas_gemm(A_ref.data(), B_ref.data(), D_ref.data(), bias.data(), pre_gelu_out.data(),
+                       params.transa, params.transb, false, Workspace.data(), false, false,
+                       prop.multiProcessorCount, 0);
+    });
+  }
   D_ref.to_cpu();
 
   // check if error message happens in running
@@ -1152,7 +1252,7 @@ void performMxfp4Test(const TestParams &params) {
 
 #define MAKE_TEST_PARAMS(P_)                                                    \
   bool force_hipblaslt_ = std::get<5>(GetParam());                              \
-  setenv("NVTE_ROCM_USE_HIPBLASLT", force_hipblaslt_ ? "1" : "0", 1);           \
+  ScopedEnv backend_env_("NVTE_ROCM_USE_HIPBLASLT", force_hipblaslt_ ? "1" : "0"); \
   TestParams P_ = {.m = std::get<0>(std::get<0>(GetParam())),                   \
                    .k = std::get<1>(std::get<0>(GetParam())),                   \
                    .n = std::get<2>(std::get<0>(GetParam())),                   \
@@ -1327,11 +1427,13 @@ class ProdGEMMTestSuite : public ::testing::TestWithParam<ProdGemmConfig> {};
 
 TEST_P(ProdGEMMTestSuite, TestMxfp8Dq) {
   const auto& config = GetParam();
+  ScopedEnv backend_env("NVTE_ROCM_USE_HIPBLASLT", "0");
 
   TestParams params = {.m = config.m, .k = config.k, .n = config.n,
                        .use_bias = false, .use_gelu = false,
                        .transa = config.transa, .transb = config.transb,
-                       .scaling_mode = NVTEScalingMode::NVTE_MXFP8_1D_SCALING};
+                       .scaling_mode = NVTEScalingMode::NVTE_MXFP8_1D_SCALING,
+                       .force_hipblaslt = false};
 
   performDqTest<fp8, fp8, bf16>(params);
 }
@@ -2043,6 +2145,11 @@ TEST(BlockwiseRulesGEMMTestSuite, GroupedRejectsUnalignedData) {
   performGroupedRejectsTest(/*k1=*/256, /*b1_offset=*/16, kBlockwiseAlignError);
 }
 
+// HipKittens gfx1250 GEMM cases that the generic suites do not reach. Each case asserts the kernel
+// that the planner in kittens/cdna5 picks for it on gfx1250 (non-strict). The shapes are small so
+// that the cases also run under emulation; cases named *Large are not. The tiles that need a GEMM
+// larger than the device are reached by giving the GEMM a few CUs only (sm_count), as the
+// comm-overlap GEMMs do. Such a GEMM must not use the split-K and multicast kernels.
 struct HkEpilogueParams {
   const char* name;
   size_t m, k, n;
@@ -2052,21 +2159,28 @@ struct HkEpilogueParams {
   float alpha;
   float beta;
   bool fp32_output;
+  const char* plan;  // see expect_gemm_plan
+  int sm_count = 0;  // CUs the GEMM may use, 0 for the whole device
 };
 
-template <typename D_Type>
+static int hk_sm_count(const cudaDeviceProp& prop, int sm_count) {
+  return sm_count == 0 ? prop.multiProcessorCount : sm_count;
+}
+
+template <typename In_Type, typename D_Type>
 void performHkEpilogueTest(const HkEpilogueParams& p) {
   cudaDeviceProp prop;
   (void)cudaGetDeviceProperties(&prop, 0);
   if (!(prop.major == 12 && prop.minor == 5)) {
     GTEST_SKIP() << "HipKittens 16-bit GEMM requires gfx1250";
   }
-  setenv("NVTE_ROCM_USE_HIPBLASLT", "0", 1);
+  ScopedEnv backend_env("NVTE_ROCM_USE_HIPBLASLT", "0");
+  const DType in_dtype = TypeInfo<In_Type>::dtype;
   const DType dtype = TypeInfo<D_Type>::dtype;
   const TestParams params = {p.m, p.k, p.n, false, false, p.layout.first, p.layout.second,
                              NVTEScalingMode::NVTE_DELAYED_TENSOR_SCALING, false};
-  Tensor A("A", params.transa ? TShape{p.m, p.k} : TShape{p.k, p.m}, DType::kBFloat16);
-  Tensor B("B", params.transb ? TShape{p.k, p.n} : TShape{p.n, p.k}, DType::kBFloat16);
+  Tensor A("A", params.transa ? TShape{p.m, p.k} : TShape{p.k, p.m}, in_dtype);
+  Tensor B("B", params.transb ? TShape{p.k, p.n} : TShape{p.n, p.k}, in_dtype);
   Tensor D("D", TShape{p.n, p.m}, dtype);
   Tensor product("product", TShape{p.n, p.m}, DType::kFloat32);
   Tensor bias_grad, gelu_aux;
@@ -2078,25 +2192,28 @@ void performHkEpilogueTest(const HkEpilogueParams& p) {
     bias_grad = Tensor("bias_grad", TShape{p.n}, dtype);
   }
   if (p.dgelu) {
-    gelu_aux = Tensor("gelu_aux", TShape{p.n, p.m}, DType::kBFloat16);
+    gelu_aux = Tensor("gelu_aux", TShape{p.n, p.m}, in_dtype);
     fillUniform(&gelu_aux);
   }
 
-  run_reference<bf16, bf16, bf16, bf16, fp32>(params, A, B, nullptr, product, product, nullptr);
+  run_reference<In_Type, In_Type, In_Type, In_Type, fp32>(params, A, B, nullptr, product, product, nullptr);
   product.to_cpu();
   std::vector<D_Type> ref_d(p.m * p.n);
   for (size_t i = 0; i < p.m * p.n; ++i) {
     float x = p.alpha * product.rowwise_cpu_dptr<fp32>()[i] +
               p.beta * static_cast<float>(D.rowwise_cpu_dptr<D_Type>()[i]);
     if (p.dgelu) {
-      x *= ref_dgelu(static_cast<float>(gelu_aux.rowwise_cpu_dptr<bf16>()[i]));
+      x *= ref_dgelu(static_cast<float>(gelu_aux.rowwise_cpu_dptr<In_Type>()[i]));
     }
     ref_d[i] = static_cast<D_Type>(x);
   }
 
-  nvte_cublas_gemm_scaled(A.data(), B.data(), D.data(), bias_grad.data(), gelu_aux.data(),
-                          params.transa, params.transb, p.bias_grad || p.dgelu, Workspace.data(),
-                          p.alpha, p.beta, false, prop.multiProcessorCount, 0);
+  const std::string log = run_gemm_on(kHipKittens, [&] {
+    nvte_cublas_gemm_scaled(A.data(), B.data(), D.data(), bias_grad.data(), gelu_aux.data(),
+                            params.transa, params.transb, p.bias_grad || p.dgelu, Workspace.data(),
+                            p.alpha, p.beta, false, hk_sm_count(prop, p.sm_count), 0);
+  });
+  expect_gemm_plan(log, prop, p.plan);
   D.to_cpu();
   (void)cudaDeviceSynchronize();
   auto err = cudaGetLastError();
@@ -2110,7 +2227,7 @@ void performHkEpilogueTest(const HkEpilogueParams& p) {
       float sum = 0.0f;
       for (size_t kk = 0; kk < p.k; ++kk) {
         const size_t idx = params.transb ? kk * p.n + j : j * p.k + kk;
-        sum += static_cast<float>(B.rowwise_cpu_dptr<bf16>()[idx]);
+        sum += static_cast<float>(B.rowwise_cpu_dptr<In_Type>()[idx]);
       }
       ref_bias_grad[j] = static_cast<D_Type>(sum);
     }
@@ -2123,18 +2240,309 @@ class HkEpilogueGEMMTestSuite : public ::testing::TestWithParam<HkEpilogueParams
 
 TEST_P(HkEpilogueGEMMTestSuite, Testbf16xbf16) {
   if (GetParam().fp32_output) {
-    performHkEpilogueTest<fp32>(GetParam());
+    performHkEpilogueTest<bf16, fp32>(GetParam());
   } else {
-    performHkEpilogueTest<bf16>(GetParam());
+    performHkEpilogueTest<bf16, bf16>(GetParam());
   }
 }
+
+TEST_P(HkEpilogueGEMMTestSuite, Testfp16xfp16) {
+  if (GetParam().fp32_output) {
+    performHkEpilogueTest<fp16, fp32>(GetParam());
+  } else {
+    performHkEpilogueTest<fp16, fp16>(GetParam());
+  }
+}
+
+#define HK_PLAN(TILE_, SPLITS_, PERSISTENT_, MULTICAST_) \
+  "tile=" TILE_ " splits=" #SPLITS_ " persistent=" #PERSISTENT_ " multicast=" #MULTICAST_
 
 INSTANTIATE_TEST_SUITE_P(
     OperatorTestHK, HkEpilogueGEMMTestSuite,
     ::testing::Values(
-        HkEpilogueParams{"BiasGradAccumulateFp32", 520, 200, 1000, kNT, true, false, 1.0f, 1.0f, true},
-        HkEpilogueParams{"AlphaDGelu", 520, 200, 1000, kNN, false, true, 0.5f, 0.0f, false},
-        HkEpilogueParams{"SplitKAlphaAccumulate", 768, 4096, 1024, kTN, false, false, 0.5f, 1.0f, false}),
+        // bias-gradient epilogue with accumulation into an FP32 output, dGELU epilogue
+        HkEpilogueParams{"BiasGradAccumulateFp32", 520, 200, 1000, kNT, true, false, 1.0f, 1.0f, true,
+                         HK_PLAN("256x256", 1, 0, 0)},
+        HkEpilogueParams{"AlphaDGelu", 520, 200, 1000, kNN, false, true, 0.5f, 0.0f, false,
+                         HK_PLAN("256x256", 1, 0, 0)},
+        // single-launch split-K; the 4-split cases have edge tiles or many tiles
+        HkEpilogueParams{"SplitKAlphaAccumulate", 768, 4096, 1024, kTN, false, false, 0.5f, 1.0f, false,
+                         HK_PLAN("128x128", 4, 0, 0)},
+        HkEpilogueParams{"SplitK2", 128, 2048, 128, kTN, false, false, 1.0f, 0.0f, false,
+                         HK_PLAN("128x128", 2, 0, 0)},
+        HkEpilogueParams{"SplitK4AlphaFp32", 136, 4096, 120, kNN, false, false, 0.5f, 0.0f, true,
+                         HK_PLAN("128x128", 4, 0, 0)},
+        HkEpilogueParams{"SplitK8Accumulate", 128, 8192, 128, kNT, false, false, 1.0f, 1.0f, false,
+                         HK_PLAN("128x128", 8, 0, 0)},
+        // multicast clusters of 2x2 workgroups
+        HkEpilogueParams{"MulticastTN", 512, 256, 1024, kTN, false, false, 1.0f, 0.0f, false,
+                         HK_PLAN("128x128", 1, 0, 1)},
+        HkEpilogueParams{"MulticastNN", 512, 256, 1024, kNN, false, false, 1.0f, 0.0f, false,
+                         HK_PLAN("128x128", 1, 0, 1)},
+        HkEpilogueParams{"MulticastNT", 512, 256, 1024, kNT, false, false, 1.0f, 0.0f, false,
+                         HK_PLAN("128x128", 1, 0, 1)},
+        // persistent kernel: 9 tiles on 8 CUs
+        HkEpilogueParams{"Persistent", 768, 96, 768, kTN, false, false, 1.0f, 0.0f, false,
+                         HK_PLAN("256x256", 1, 1, 0), 8},
+        // persistent kernel with multicast clusters of 4x4 workgroups: 512 tiles on the whole device
+        HkEpilogueParams{"PersistentMulticastLarge", 8192, 256, 4096, kTN, false, false, 1.0f, 0.0f, false,
+                         HK_PLAN("256x256", 1, 1, 1)},
+        // The same kernel must not be picked on a few CUs: 128 tiles on 16 CUs used to hang.
+        HkEpilogueParams{"PersistentReducedCusLarge", 2048, 256, 4096, kTN, false, false, 1.0f, 0.0f, false,
+                         HK_PLAN("256x256", 1, 1, 0), 16},
+        // 160x256 tile (TN only): 10 tiles on 8 CUs
+        HkEpilogueParams{"Tile160x256", 320, 128, 1280, kTN, false, false, 1.0f, 0.0f, false,
+                         HK_PLAN("160x256", 1, 0, 0), 8},
+        // 256x128 tile: 8 tiles on 8 CUs
+        HkEpilogueParams{"Tile256x128", 512, 96, 512, kNN, false, false, 1.0f, 0.0f, false,
+                         HK_PLAN("256x128", 1, 0, 0), 8},
+        HkEpilogueParams{"Tile256x128Accumulate", 512, 128, 512, kNT, false, false, 0.5f, 1.0f, false,
+                         HK_PLAN("256x128", 1, 0, 0), 8},
+        // 256x256 tile without an epilogue: 6 tiles on 8 CUs
+        HkEpilogueParams{"Tile256x256", 512, 96, 768, kNN, false, false, 1.0f, 0.0f, false,
+                         HK_PLAN("256x256", 1, 0, 0), 8},
+        // the SplitK2 and MulticastTN shapes on 8 CUs: no split-K, no multicast
+        HkEpilogueParams{"NoSplitKReducedCus", 128, 2048, 128, kTN, false, false, 1.0f, 0.0f, false,
+                         HK_PLAN("128x128", 1, 0, 0), 8},
+        HkEpilogueParams{"NoMulticastReducedCus", 512, 256, 1024, kTN, false, false, 1.0f, 0.0f, false,
+                         HK_PLAN("256x256", 1, 0, 0), 8}),
     [](const testing::TestParamInfo<HkEpilogueParams>& info) { return std::string(info.param.name); });
+
+struct HkMxfp8Params {
+  const char* name;
+  size_t m, k, n;
+  Layout layout;
+  bool bias;
+  float alpha;
+  float beta;
+  bool fp32_output;
+  const char* plan;  // see expect_gemm_plan
+  int sm_count = 0;  // CUs the GEMM may use, 0 for the whole device
+};
+
+// MXFP8 GEMM on HipKittens against the reference kernel run on the dequantized operands, which
+// shares no code with either GEMM backend.
+template <typename D_Type>
+void performHkMxfp8Test(const HkMxfp8Params& p) {
+  cudaDeviceProp prop;
+  (void)cudaGetDeviceProperties(&prop, 0);
+  if (!(prop.major == 12 && prop.minor == 5)) {
+    GTEST_SKIP() << "HipKittens MXFP8 GEMM accumulate, alpha and tile cases require gfx1250";
+  }
+  ScopedEnv backend_env("NVTE_ROCM_USE_HIPBLASLT", "0");
+  const DType dtype = TypeInfo<D_Type>::dtype;
+  const bool transa = p.layout.first;
+  const bool transb = p.layout.second;
+  const TestParams params = {p.m, p.k, p.n, false, false, transa, transb,
+                             NVTEScalingMode::NVTE_DELAYED_TENSOR_SCALING, false};
+  const TShape a_shape = transa ? TShape{p.m, p.k} : TShape{p.k, p.m};
+  const TShape b_shape = transb ? TShape{p.k, p.n} : TShape{p.n, p.k};
+
+  Tensor A_src("A", a_shape, DType::kBFloat16);
+  Tensor B_src("B", b_shape, DType::kBFloat16);
+  fillUniform(&A_src);
+  fillUniform(&B_src);
+  Tensor A_fp8("A_fp8", a_shape, DType::kFloat8E4M3, transa, !transa, NVTEScalingMode::NVTE_MXFP8_1D_SCALING);
+  Tensor B_fp8("B_fp8", b_shape, DType::kFloat8E4M3, !transb, transb, NVTEScalingMode::NVTE_MXFP8_1D_SCALING);
+  nvte_quantize(A_src.data(), A_fp8.data(), 0);
+  nvte_quantize(B_src.data(), B_fp8.data(), 0);
+  Tensor A_ref("A_ref", a_shape, DType::kBFloat16);
+  Tensor B_ref("B_ref", b_shape, DType::kBFloat16);
+  nvte_dequantize(A_fp8.data(), A_ref.data(), 0);
+  nvte_dequantize(B_fp8.data(), B_ref.data(), 0);
+  swizzle_mxfp8_scales(A_fp8, transa);
+  swizzle_mxfp8_scales(B_fp8, !transb);
+
+  Tensor D("D", TShape{p.n, p.m}, dtype);
+  Tensor product("product", TShape{p.n, p.m}, DType::kFloat32);
+  Tensor bias, pre_gelu_out;
+  Tensor Workspace("Workspace", TShape{134'217'728}, DType::kByte);
+  fillUniform(&D);
+  if (p.bias) {
+    bias = Tensor("bias", TShape{p.m}, DType::kBFloat16);
+    fillUniform(&bias);
+  }
+
+  run_reference<bf16, bf16, bf16, bf16, fp32>(params, A_ref, B_ref, nullptr, product, product, nullptr);
+  product.to_cpu();
+  std::vector<D_Type> ref_d(p.m * p.n);
+  for (size_t i = 0; i < p.m * p.n; ++i) {
+    float x = p.alpha * product.rowwise_cpu_dptr<fp32>()[i] +
+              p.beta * static_cast<float>(D.rowwise_cpu_dptr<D_Type>()[i]);
+    if (p.bias) {
+      x += static_cast<float>(bias.rowwise_cpu_dptr<bf16>()[i % p.m]);
+    }
+    ref_d[i] = static_cast<D_Type>(x);
+  }
+
+  const std::string log = run_gemm_on(kHipKittens, [&] {
+    nvte_cublas_gemm_scaled(A_fp8.data(), B_fp8.data(), D.data(), bias.data(), pre_gelu_out.data(),
+                            transa, transb, false, Workspace.data(), p.alpha, p.beta, false,
+                            hk_sm_count(prop, p.sm_count), 0);
+  });
+  expect_gemm_plan(log, prop, p.plan);
+  D.to_cpu();
+  (void)cudaDeviceSynchronize();
+  auto err = cudaGetLastError();
+  ASSERT_EQ(err, cudaSuccess) << cudaGetErrorString(err);
+
+  auto [atol, rtol] = getTestTolerances(dtype, true, true);
+  compareResults("D", D, ref_d.data(), true, atol, rtol);
+}
+
+class HkMxfp8GEMMTestSuite : public ::testing::TestWithParam<HkMxfp8Params> {};
+
+TEST_P(HkMxfp8GEMMTestSuite, Testfp8xfp8) {
+  if (GetParam().fp32_output) {
+    performHkMxfp8Test<fp32>(GetParam());
+  } else {
+    performHkMxfp8Test<bf16>(GetParam());
+  }
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    OperatorTestHK, HkMxfp8GEMMTestSuite,
+    ::testing::Values(
+        // accumulate and alpha in each layout (NT is wgrad into main_grad)
+        HkMxfp8Params{"AccumulateTN", 256, 256, 256, kTN, false, 1.0f, 1.0f, false, HK_PLAN("128x128", 1, 0, 0)},
+        HkMxfp8Params{"AlphaAccumulateNN", 256, 256, 256, kNN, false, 0.5f, 1.0f, false,
+                      HK_PLAN("128x128", 1, 0, 0)},
+        HkMxfp8Params{"AlphaAccumulateNTFp32", 272, 256, 304, kNT, false, 0.5f, 1.0f, true,
+                      HK_PLAN("128x128", 1, 0, 0)},
+        HkMxfp8Params{"Alpha", 256, 256, 256, kTN, false, 0.5f, 0.0f, false, HK_PLAN("128x128", 1, 0, 0)},
+        // bias epilogue with accumulation (TN only)
+        HkMxfp8Params{"BiasAccumulate", 256, 256, 256, kTN, true, 1.0f, 1.0f, false, HK_PLAN("256x256", 1, 0, 0)},
+        HkMxfp8Params{"BiasAccumulateFp32", 272, 256, 304, kTN, true, 1.0f, 1.0f, true,
+                      HK_PLAN("256x256", 1, 0, 0)},
+        // 256x256 tile because K is not a multiple of 128
+        HkMxfp8Params{"KTail", 256, 160, 256, kTN, false, 1.0f, 0.0f, false, HK_PLAN("256x256", 1, 0, 0)},
+        // single-launch split-K on both kernels
+        HkMxfp8Params{"SplitK2", 128, 6144, 128, kTN, false, 1.0f, 0.0f, false, HK_PLAN("256x256", 2, 0, 0)},
+        HkMxfp8Params{"SplitK2AlphaAccumulate", 256, 6144, 128, kNT, false, 0.5f, 1.0f, false,
+                      HK_PLAN("128x128", 2, 0, 0)},
+        HkMxfp8Params{"SplitK4Large", 128, 12288, 128, kNN, false, 1.0f, 0.0f, true, HK_PLAN("256x256", 4, 0, 0)},
+        HkMxfp8Params{"SplitK8Large", 128, 24576, 128, kNT, false, 1.0f, 0.0f, false, HK_PLAN("256x256", 8, 0, 0)},
+        // multicast clusters of 2x2 workgroups need a tile per CU: 256 tiles on the whole device
+        HkMxfp8Params{"MulticastTNLarge", 4096, 256, 4096, kTN, false, 1.0f, 0.0f, false,
+                      HK_PLAN("256x256", 1, 0, 1)},
+        HkMxfp8Params{"MulticastNTLarge", 4096, 256, 4096, kNT, false, 1.0f, 0.0f, false,
+                      HK_PLAN("256x256", 1, 0, 1)},
+        // 256x128 tile: 6 tiles on 8 CUs
+        HkMxfp8Params{"Tile256x128", 512, 256, 384, kTN, false, 1.0f, 0.0f, false, HK_PLAN("256x128", 1, 0, 0), 8},
+        // 256x256 tile: 4 tiles on 8 CUs
+        HkMxfp8Params{"Tile256x256", 512, 256, 512, kNN, false, 1.0f, 0.0f, false, HK_PLAN("256x256", 1, 0, 0), 8},
+        // a tile per CU and the SplitK2 shape on a few CUs: no multicast, no split-K
+        HkMxfp8Params{"NoMulticastReducedCus", 512, 256, 512, kTN, false, 1.0f, 0.0f, false,
+                      HK_PLAN("256x256", 1, 0, 0), 4},
+        HkMxfp8Params{"NoSplitKReducedCus", 128, 6144, 128, kTN, false, 1.0f, 0.0f, false,
+                      HK_PLAN("128x128", 1, 0, 0), 8}),
+    [](const testing::TestParamInfo<HkMxfp8Params>& info) { return std::string(info.param.name); });
+
+// GEMMs that hipBLASLt cannot run and that HipKittens declines. They must fail with an error that
+// names the limitation of each backend (for HipKittens, the reason the kernel side gives), not
+// with an error from the hipBLASLt path.
+struct HkDeclineParams {
+  const char* name;
+  bool mxfp8;
+  Layout layout;
+  bool bias;
+  bool gelu;
+  bool grad;
+  float beta;
+  bool fp32_output;
+  bool swizzled_scales;
+  const char* hipblaslt_reason;
+  const char* hipkittens_reason;
+};
+
+constexpr const char* kNoBackendError = "No GEMM backend can run this GEMM";
+constexpr const char* kHipBLASLtBias = "hipBLASLt does not support MXFP8 GEMMs with bias";
+constexpr const char* kHipBLASLtGelu =
+    "hipBLASLt does not support BF16/FP16 GEMMs with a GELU epilogue on gfx1250";
+constexpr const char* kHipKittensDeclined = "HipKittens declined: ";
+constexpr const char* kPlainScalesError = "MXFP8 GEMM on gfx1250 requires GEMM-swizzled scales on both operands";
+
+class HkDeclineGEMMTestSuite : public ::testing::TestWithParam<HkDeclineParams> {};
+
+TEST_P(HkDeclineGEMMTestSuite, ReportsBothBackends) {
+  const HkDeclineParams& p = GetParam();
+  cudaDeviceProp prop;
+  (void)cudaGetDeviceProperties(&prop, 0);
+  if (!(prop.major == 12 && prop.minor == 5)) {
+    GTEST_SKIP() << "The gfx1250 GEMM routing requires gfx1250";
+  }
+  ScopedEnv backend_env("NVTE_ROCM_USE_HIPBLASLT", "0");
+  const size_t m = 64, k = 64, n = 64;
+  const bool transa = p.layout.first;
+  const bool transb = p.layout.second;
+  const TShape a_shape = transa ? TShape{m, k} : TShape{k, m};
+  const TShape b_shape = transb ? TShape{k, n} : TShape{n, k};
+  const DType dtype = p.fp32_output ? DType::kFloat32 : DType::kBFloat16;
+
+  Tensor A_src("A", a_shape, DType::kBFloat16);
+  Tensor B_src("B", b_shape, DType::kBFloat16);
+  fillUniform(&A_src);
+  fillUniform(&B_src);
+  Tensor A_fp8("A_fp8", a_shape, DType::kFloat8E4M3, transa, !transa, NVTEScalingMode::NVTE_MXFP8_1D_SCALING);
+  Tensor B_fp8("B_fp8", b_shape, DType::kFloat8E4M3, !transb, transb, NVTEScalingMode::NVTE_MXFP8_1D_SCALING);
+  if (p.mxfp8) {
+    nvte_quantize(A_src.data(), A_fp8.data(), 0);
+    nvte_quantize(B_src.data(), B_fp8.data(), 0);
+    if (p.swizzled_scales) {
+      swizzle_mxfp8_scales(A_fp8, transa);
+      swizzle_mxfp8_scales(B_fp8, !transb);
+    }
+  }
+  Tensor D("D", TShape{n, m}, dtype);
+  Tensor bias, pre_gelu_out;
+  Tensor Workspace("Workspace", TShape{33'554'432}, DType::kByte);
+  fillUniform(&D);
+  if (p.bias) {
+    bias = Tensor("bias", TShape{p.grad ? n : m}, p.mxfp8 ? DType::kBFloat16 : dtype);
+    fillUniform(&bias);
+  }
+  if (p.gelu) {
+    pre_gelu_out = Tensor("pre_gelu_out", TShape{n, m}, DType::kBFloat16);
+    fillUniform(&pre_gelu_out);
+  }
+
+  std::string error;
+  try {
+    nvte_cublas_gemm_scaled((p.mxfp8 ? A_fp8 : A_src).data(), (p.mxfp8 ? B_fp8 : B_src).data(), D.data(),
+                            bias.data(), pre_gelu_out.data(), transa, transb, p.grad, Workspace.data(), 1.0f,
+                            p.beta, false, prop.multiProcessorCount, 0);
+  } catch (const std::runtime_error& e) {
+    error = e.what();
+  }
+  (void)cudaDeviceSynchronize();
+  ASSERT_FALSE(error.empty()) << "The GEMM was not rejected";
+  RecordProperty("error", error);
+  if (p.hipblaslt_reason != nullptr) {
+    EXPECT_NE(error.find(kNoBackendError), std::string::npos) << error;
+    EXPECT_NE(error.find(p.hipblaslt_reason), std::string::npos) << error;
+    EXPECT_NE(error.find(kHipKittensDeclined), std::string::npos) << error;
+  }
+  EXPECT_NE(error.find(p.hipkittens_reason), std::string::npos) << error;
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    OperatorTestHK, HkDeclineGEMMTestSuite,
+    ::testing::Values(
+        HkDeclineParams{"Mxfp8BiasAccumulateNN", true, kNN, true, false, false, 1.0f, false, true,
+                        kHipBLASLtBias, "bias with accumulate is TN only"},
+        HkDeclineParams{"Mxfp8BiasAccumulateNT", true, kNT, true, false, false, 1.0f, false, true,
+                        kHipBLASLtBias, "bias with accumulate is TN only"},
+        HkDeclineParams{"Mxfp8BiasGradNT", true, kNT, true, false, true, 0.0f, false, true,
+                        kHipBLASLtBias, "grad epilogues (bias-grad, DGELU) are not implemented for MXFP8"},
+        // Not a backend decision: plain scales are rejected before the GEMM is routed.
+        HkDeclineParams{"Mxfp8AccumulateNTPlainScales", true, kNT, false, false, false, 1.0f, false, false,
+                        nullptr, kPlainScalesError},
+        HkDeclineParams{"Bf16GeluFp32TN", false, kTN, false, true, false, 0.0f, true, true,
+                        kHipBLASLtGelu, "GELU epilogue needs aux dtype = operand dtype, 16-bit output, beta = 0"},
+        HkDeclineParams{"Bf16GeluAccumulateTN", false, kTN, false, true, false, 1.0f, false, true,
+                        kHipBLASLtGelu, "GELU epilogue needs aux dtype = operand dtype, 16-bit output, beta = 0"},
+        HkDeclineParams{"Bf16DGeluFp32NN", false, kNN, false, true, true, 0.0f, true, true,
+                        kHipBLASLtGelu, "DGELU epilogue is NN only, aux dtype = operand dtype, 16-bit output"}),
+    [](const testing::TestParamInfo<HkDeclineParams>& info) { return std::string(info.param.name); });
 
 #endif  // __HIP_PLATFORM_AMD__

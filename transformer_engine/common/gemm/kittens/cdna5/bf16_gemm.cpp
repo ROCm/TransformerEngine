@@ -26,20 +26,12 @@ constexpr int MC_PITCH    = 128;
 constexpr int NARROW_BM   = 160;
 constexpr int NARROW_P1   = 37;
 constexpr int NARROW_P2   = 114;
-#ifdef __gfx1250_strict__
-#define BF16_CLUSTER_DIMS(X, Z)
-constexpr int mc_dim(int, int) { return 1; }
-constexpr bool CLUSTER_SPLIT = false;
-constexpr bool REDUCE_SPLIT  = true;
-#else
-#define BF16_CLUSTER_DIMS(X, Z) __cluster_dims__((X), (X), (Z))
-constexpr int mc_dim(int fm, int fn) { return fm == 8 || fn == 8 ? 4 : fm == 4 && fn == 4 ? 2 : 1; }
-constexpr bool CLUSTER_SPLIT = true;
+constexpr int mc_dim(int fm, int fn) { return STRICT_ISA ? 1 : fm == 8 || fn == 8 ? 4 : fm == 4 && fn == 4 ? 2 : 1; }
+constexpr bool CLUSTER_SPLIT = !STRICT_ISA;
 #ifdef __HIP_DEVICE_COMPILE__
-constexpr bool REDUCE_SPLIT = false;
+constexpr bool REDUCE_SPLIT = STRICT_ISA;
 #else
 constexpr bool REDUCE_SPLIT = true;
-#endif
 #endif
 
 constexpr SplitRule BF_SPLIT_CLUSTER = {1024, 0, 0, SPLIT_CLUSTER};
@@ -73,7 +65,6 @@ __device__ __forceinline__ void tdm_issue(const kittens::v4u32 &g0, const kitten
     kittens::v4u32 g3 = {0, 0, 0, 0};
     kittens::emit_tensor_load_to_lds(g0, g1, g2, g3);
 }
-
 
 template <typename FRAG>
 __device__ __forceinline__ void load_frag16(FRAG &dst, uint32_t addr) {
@@ -111,7 +102,6 @@ __device__ __forceinline__ void row_sum_partial(float &acc, const FRAG &t) {
     }
     acc += s;
 }
-
 
 constexpr int FIRST = 14;
 constexpr int RAW_D = 16;
@@ -162,7 +152,7 @@ struct TileCfg {
     using StT  = std::conditional_t<EPILOGUE == GemmEpilogue::DEFAULT && !ACCUMULATE && std::is_same_v<OutT, in_t<T>>,
                                    OutT, float>;
     static constexpr int OPS = 2 * int(sizeof(ST_A)) + 2 * int(sizeof(ST_B));
-    static constexpr int EPI = BC * (BR * int(sizeof(StT)) + 16);
+    static constexpr int EPI = stage_bytes<StT>(BR, BC);
     static constexpr int LDS = FM == 8 && FN == 8 ? lds_bytes(256, 256) : OPS > EPI ? OPS : EPI;
     static_assert(OPS <= LDS && EPI <= LDS && occ(FM, FN) * LDS <= CU_LDS_BYTES);
     using S = LoadSched<FM, FN, BLOCK_K / K_STEP, R * FM, R * FN, FIRST, RAW_D, GUARD>;
@@ -174,8 +164,9 @@ struct TileCfg {
 
 template <bool TRANSA, bool TRANSB, typename T, GemmEpilogue EPILOGUE, bool ACCUMULATE, typename OutT, typename AuxT,
           int FM, int FN, int R, bool PERSIST = false, bool CLUSTER = false>
-__global__ BF16_CLUSTER_DIMS((!CLUSTER ? 0 : EPILOGUE == GemmEpilogue::SPLIT_K ? 1 : mc_dim(FM, FN)),
-                             (!CLUSTER ? 0 : EPILOGUE == GemmEpilogue::SPLIT_K ? SPLIT_CLUSTER : 1))
+__global__ KITTENS_CLUSTER_DIMS((!CLUSTER ? 0 : EPILOGUE == GemmEpilogue::SPLIT_K ? 1 : mc_dim(FM, FN)),
+                                (!CLUSTER ? 0 : EPILOGUE == GemmEpilogue::SPLIT_K ? 1 : mc_dim(FM, FN)),
+                                (!CLUSTER ? 0 : EPILOGUE == GemmEpilogue::SPLIT_K ? SPLIT_CLUSTER : 1))
 __launch_bounds__(THREADS, (occ(FM, FN))) __attribute__((amdgpu_waves_per_eu((occ(FM, FN)), (occ(FM, FN)))))
 void gemm_kernel(const kittens::gl<T, -1, -1, -1, -1> ga, const kittens::gl<T, -1, -1, -1, -1> gb,
                  OutT *__restrict__ D, AuxT *__restrict__ bias, AuxT *__restrict__ aux, float alpha, float beta,
@@ -447,7 +438,7 @@ void gemm_kernel(const kittens::gl<T, -1, -1, -1, -1> ga, const kittens::gl<T, -
     const int col0  = warp_n * 16 * FN + lane % 16;
     const bool edge = (m_tile + 1) * BR > M || (n_tile + 1) * BC > N || M % 8 != 0;
     if constexpr (PERSIST) {
-        static_assert(BC * (BR * sizeof(StT) + 16) <= sizeof(ST_A) + sizeof(ST_B));
+        static_assert(stage_bytes<StT>(BR, BC) <= sizeof(ST_A) + sizeof(ST_B));
         const uint32_t lds1 = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(As[1]->data));
         int t_cur = t_id;
         asm volatile("" : "+s"(t_cur));
@@ -459,12 +450,12 @@ void gemm_kernel(const kittens::gl<T, -1, -1, -1, -1> ga, const kittens::gl<T, -
         kittens::sync::wait_ds<0>();
         kittens::sync::sync();
         if constexpr (MC) {
-            w4_copy_out<BR * sizeof(StT) + 16>(lds1, D, M, te.m, te.n);
+            w4_copy_out<stage_stride<StT>(BR)>(lds1, D, M, te.m, te.n);
         } else if (e_rem_m < BR || e_rem_n < BC || M % 8 != 0) {
             gemm_epilogue<BR, BC, StT, EPILOGUE, ACCUMULATE, OutT, AuxT, false, true, THREADS>(
                 lds1, D, bias, aux, alpha, beta, M, N, te.m, te.n);
         } else {
-            w4_copy_out<BR * sizeof(StT) + 16>(lds1, D, M, te.m, te.n);
+            w4_copy_out<stage_stride<StT>(BR)>(lds1, D, M, te.m, te.n);
         }
         if (t_cur + int(gridDim.x) / CL >= n_tiles) {
             kittens::sync::wait_tdm<0>();
@@ -545,7 +536,7 @@ static bool mc_pitch(const Bf16GemmArgs &args) {
 
 static bool mc_grid(const Bf16GemmArgs &args, int cl, dim3 grid) {
     return cl > 1 && grid.x % cl == 0 && grid.y % cl == 0 && int(grid.x * grid.y * grid.z) >= MC_CLUSTERS * cl * cl &&
-           mc_pitch(args);
+           mc_pitch(args) && !reduced_cus(args.cu_count);
 }
 
 template <bool TRANSA, bool TRANSB, typename T, GemmEpilogue EPILOGUE, bool ACCUMULATE, typename OutT, typename AuxT,
@@ -558,9 +549,10 @@ static void launch_gemm(const Bf16GemmArgs &args, void *d, int splits, void *wor
                                             TRANSA ? args.M : args.K, TRANSA ? args.K : args.M);
     const kittens::gl<T, -1, -1, -1, -1> gb(static_cast<T *>(const_cast<void *>(args.B)), 1, 1,
                                             TRANSB ? args.K : args.N, TRANSB ? args.N : args.K);
-    auto launch = [&](auto kernel, dim3 grid) {
-        launch_kernel(kernel, grid, TileCfg<TRANSA, TRANSB, T, EPILOGUE, ACCUMULATE, OutT, FM, FN, R>::LDS, args.stream,
-                      ga, gb, static_cast<OutT *>(d), static_cast<AuxT *>(const_cast<void *>(args.bias)),
+    auto launch = [&](auto kernel, dim3 grid, bool persistent, bool multicast) {
+        *args.info = {nullptr, BM, BN, splits, persistent, multicast};
+        launch_kernel(kernel, grid, THREADS, TileCfg<TRANSA, TRANSB, T, EPILOGUE, ACCUMULATE, OutT, FM, FN, R>::LDS,
+                      args.stream, ga, gb, static_cast<OutT *>(d), static_cast<AuxT *>(const_cast<void *>(args.bias)),
                       static_cast<AuxT *>(SKC ? workspace : args.aux_gelu), args.alpha, args.beta, args.M, args.N,
                       args.K, splits);
     };
@@ -572,26 +564,28 @@ static void launch_gemm(const Bf16GemmArgs &args, void *d, int splits, void *wor
     if constexpr (BM == 256 && BN == 256 && TRANSA && !TRANSB && EPILOGUE == GemmEpilogue::DEFAULT && !ACCUMULATE &&
                   sizeof(OutT) == 2) {
         const int cus = std::max(args.cu_count, NUM_XCDS) / NUM_XCDS * NUM_XCDS;
-        if (splits == 1 && tiles > cus && args.M < (1 << 23) && args.alpha == 1.f) {
+        if (splits == 1 && tiles > cus && tile_offsets_fit_u32<OutT>(args.M) && args.alpha == 1.f) {
             if constexpr (CL > 1) {
                 if (mc && args.M % BM == 0 && args.N % BN == 0 && cus % (CL * CL) == 0) {
                     launch(gemm_kernel<TRANSA, TRANSB, T, EPILOGUE, ACCUMULATE, OutT, AuxT, FM, FN, R, true, true>,
-                           dim3(std::min(tiles, cus) / CL, CL));
+                           dim3(std::min(tiles, cus) / CL, CL), true, true);
                     return;
                 }
             }
             launch(gemm_kernel<TRANSA, TRANSB, T, EPILOGUE, ACCUMULATE, OutT, AuxT, FM, FN, R, true>,
-                   dim3(std::min(tiles, cus)));
+                   dim3(std::min(tiles, cus)), true, false);
             return;
         }
     }
     if constexpr (CL > 1 && !ACCUMULATE && EPILOGUE == GemmEpilogue::DEFAULT && sizeof(OutT) == 2) {
         if (mc) {
-            launch(gemm_kernel<TRANSA, TRANSB, T, EPILOGUE, ACCUMULATE, OutT, AuxT, FM, FN, R, false, true>, grid);
+            launch(gemm_kernel<TRANSA, TRANSB, T, EPILOGUE, ACCUMULATE, OutT, AuxT, FM, FN, R, false, true>, grid,
+                   false, true);
             return;
         }
     }
-    launch(gemm_kernel<TRANSA, TRANSB, T, EPILOGUE, ACCUMULATE, OutT, AuxT, FM, FN, R, false, SKC>, grid);
+    launch(gemm_kernel<TRANSA, TRANSB, T, EPILOGUE, ACCUMULATE, OutT, AuxT, FM, FN, R, false, SKC>, grid, false,
+           false);
 }
 
 template <bool TRANSA, bool TRANSB, typename T, int BM, int BN>
@@ -628,7 +622,7 @@ static bool dispatch_gemm(const Bf16GemmArgs &args, const GemmPlan &plan) {
     const bool accumulate = args.beta != 0.f;
     const bool f32        = args.out_dtype == KITTENS_FLOAT32;
     if (!f32 && args.out_dtype != in_dtype) {
-        return false;
+        return kittens_decline(args, "output dtype must be fp32 or the operand dtype");
     }
     switch (plan.epilogue) {
     case GemmEpilogue::DEFAULT:
@@ -645,8 +639,11 @@ static bool dispatch_gemm(const Bf16GemmArgs &args, const GemmPlan &plan) {
         }
         return true;
     case GemmEpilogue::BIAS:
-        if (args.bias_dtype != (f32 ? KITTENS_FLOAT32 : in_dtype) || (accumulate && (f32 || !TRANSA))) {
-            return false;
+        if (args.bias_dtype != (f32 ? KITTENS_FLOAT32 : in_dtype)) {
+            return kittens_decline(args, "bias dtype must be fp32 for fp32 output, else the operand dtype");
+        }
+        if (accumulate && (f32 || !TRANSA)) {
+            return kittens_decline(args, "bias with accumulate needs TN layout and 16-bit output");
         }
         if (f32) {
             launch_gemm<TRANSA, TRANSB, T, GemmEpilogue::BIAS, false, float, float>(args, args.C, 1);
@@ -660,7 +657,7 @@ static bool dispatch_gemm(const Bf16GemmArgs &args, const GemmPlan &plan) {
     case GemmEpilogue::GELU_AUX_BIAS:
         if constexpr (TRANSA) {
             if (args.aux_dtype != in_dtype || accumulate || f32) {
-                return false;
+                return kittens_decline(args, "GELU epilogue needs aux dtype = operand dtype, 16-bit output, beta = 0");
             }
             if (plan.epilogue == GemmEpilogue::GELU_AUX) {
                 launch_gemm<TRANSA, TRANSB, T, GemmEpilogue::GELU_AUX, false, IT, IT>(args, args.C, 1);
@@ -669,7 +666,7 @@ static bool dispatch_gemm(const Bf16GemmArgs &args, const GemmPlan &plan) {
             }
             return true;
         }
-        return false;
+        return kittens_decline(args, "GELU epilogue is TN only");
     case GemmEpilogue::DGELU:
         if constexpr (!TRANSA && !TRANSB) {
             if (args.aux_dtype == in_dtype && !accumulate && !f32) {
@@ -677,11 +674,11 @@ static bool dispatch_gemm(const Bf16GemmArgs &args, const GemmPlan &plan) {
                 return true;
             }
         }
-        return false;
+        return kittens_decline(args, "DGELU epilogue is NN only, aux dtype = operand dtype, 16-bit output, beta = 0");
     case GemmEpilogue::BGRADB:
         if constexpr (TRANSB) {
             if (args.bias_dtype != args.out_dtype) {
-                return false;
+                return kittens_decline(args, "bias-grad dtype must match the output dtype");
             }
             KITTENS_BOOL_SWITCH(accumulate, ACCUMULATE,
                 KITTENS_BOOL_SWITCH(f32, F32,
@@ -690,19 +687,23 @@ static bool dispatch_gemm(const Bf16GemmArgs &args, const GemmPlan &plan) {
             )) // NOLINT(*)
             return true;
         }
-        return false;
+        return kittens_decline(args, "bias-grad epilogue is NT only");
     default:
-        return false;
+        return kittens_decline(args, "unsupported epilogue");
     }
 }
 
 class Bf16GemmCdna5 final : public Bf16GemmBackend {
  public:
     bool gemm(const Bf16GemmArgs &args) override {
-        if (args.a_dtype != args.b_dtype || (args.a_dtype != KITTENS_BFLOAT16 && args.a_dtype != KITTENS_FLOAT16) ||
-            (args.transa && args.transb) || args.M <= 0 || args.N <= 0 || args.K <= 0 ||
-            !aligned16(args.A, args.B, args.C, args.bias, args.aux_gelu)) {
-            return false;
+        if (args.a_dtype != args.b_dtype || (args.a_dtype != KITTENS_BFLOAT16 && args.a_dtype != KITTENS_FLOAT16)) {
+            return kittens_decline(args, "operands must both be bf16 or both fp16");
+        }
+        if ((args.transa && args.transb) || args.M <= 0 || args.N <= 0 || args.K <= 0) {
+            return kittens_decline(args, "TT layout or empty dimension");
+        }
+        if (!aligned16(args.A, args.B, args.C, args.bias, args.aux_gelu)) {
+            return kittens_decline(args, "operand, output, bias and aux pointers must be 16-byte aligned");
         }
         GemmPlan plan;
         if (!plan_gemm(args, &plan)) {
@@ -711,7 +712,9 @@ class Bf16GemmCdna5 final : public Bf16GemmBackend {
         if (plan.epilogue == GemmEpilogue::DEFAULT) {
             const bool mc           = mc_pitch(args) && args.beta == 0.f && args.out_dtype != KITTENS_FLOAT32;
             const TileShape tiles[] = {{256, 256, 1, 8192}, {256, 128, 1, 4096, true}, {128, 128, mc ? 2 : 1}};
-            const SplitRule &rule   = strict_device() ? BF_SPLIT_REDUCE : BF_SPLIT_CLUSTER;
+            const SplitRule &rule   = strict_device()                ? BF_SPLIT_REDUCE
+                                      : reduced_cus(args.cu_count) ? NO_SPLIT
+                                                                   : BF_SPLIT_CLUSTER;
             plan_tile(tiles, rule, args.M, args.N, args.K, args.cu_count, &plan);
             auto rounds = [&](int bm) {
                 return kittens::ceil_div(kittens::ceil_div(args.M, bm) * kittens::ceil_div(args.N, 256),
