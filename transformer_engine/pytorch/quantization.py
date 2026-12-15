@@ -205,9 +205,18 @@ def _compute_fp8_block_scaling_support() -> Tuple[bool, str]:
     """Return if fp8 block scaling support is available"""
     if IS_HIP_EXTENSION:
         gpu_arch = get_device_compute_capability()
-        if gpu_arch in ((9, 4), (9, 5)):  # TODO: enable for gfx1250 when GEMM is available
+        if gpu_arch in ((9, 4), (9, 5)):
             return True, ""
-        return False, "Device arch gfx94x or gfx95x is required for FP8 block scaling execution."
+        if gpu_arch == (12, 5):
+            try:
+                from .flydsl_kernels.gemm import te_generic_gemm_flydsl  # noqa: F401
+            except ImportError as e:
+                return False, f"FP8 block scaling on gfx1250 requires the FlyDSL GEMM backend: {e}"
+            return True, ""
+        return (
+            False,
+            "Device arch gfx94x, gfx95x or gfx1250 is required for FP8 block scaling execution.",
+        )
     if get_device_compute_capability() >= (9, 0) and float(torch.version.cuda) >= 12.9:
         return True, ""
     return (
