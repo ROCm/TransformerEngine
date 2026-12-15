@@ -16,6 +16,8 @@ from .half_prec_gemm import bf16_matmul, fp16_matmul
 from .fp32_gemm import fp32_matmul
 from .fp8_gemm import fp8_matmul
 from .mxfp8_gemm import mxfp8_matmul
+from . import mxfp8_gemm_gfx1250 as _gfx1250
+from .cu_reservation import reserved_cus
 from .mxfp8_gemm_gfx1250 import mxfp8_matmul_gfx1250
 from .mxfp4_gemm import mxfp4_matmul
 from ...tensor.storage.mxfp8_tensor_storage import MXFP8TensorStorage as _MXFP8Storage
@@ -931,6 +933,201 @@ def _run_mxfp8_gfx1250(
         workspace=workspace,
     )
     return D, gelu_input
+
+
+# fast_mxfp8_gfx1250's launch plans by call signature, with the planner functions that made them.
+_FAST_PLANS = {}
+
+
+def _new_fast_plan(planner, key, has_bias, gelu):
+    """Plan the gfx1250 MXFP8 GEMM of fast_mxfp8_gfx1250 call signature `key` and cache it, or
+    return None if te_generic_gemm_flydsl has to handle such calls."""
+    (m, n, k, transa, transb, te_a_fp8, te_b_fp8, output_dtype, bias_dtype, gelu_dtype) = key[:10]
+    epi_alpha, epi_beta, device, ws_bytes, has_workspace = key[10:]
+    out_dtype = _GFX1250_OUTPUT_DTYPES.get(output_dtype)
+    aux_dtype = _GFX1250_GELU_DTYPES.get(gelu_dtype) if gelu else None
+    if _mxfp8_debug_enabled() or get_device_compute_capability() != (12, 5):
+        return None
+    if te_a_fp8 not in _GFX1250_FP8_DTYPES or te_b_fp8 not in _GFX1250_FP8_DTYPES:
+        return None
+    if out_dtype is None or (has_bias and bias_dtype not in _GFX1250_EPILOGUE_DTYPES):
+        return None
+    if gelu and (aux_dtype is None or epi_beta):
+        return None
+    try:
+        _gfx1250.check_mxfp8_gfx1250_shape(m, n, k)
+        plan = _gfx1250._plan_launch(
+            device,
+            m,
+            n,
+            k,
+            bool(transb),
+            not transa,
+            _gfx1250.OUT_KINDS[out_dtype],
+            int(te_b_fp8 == tex.DType.kFloat8E5M2),
+            int(te_a_fp8 == tex.DType.kFloat8E5M2),
+            epi_alpha,
+            epi_beta,
+            _gfx1250.OUT_KINDS[bias_dtype] if has_bias else -1,
+            _gfx1250.OUT_KINDS[aux_dtype] if gelu else -1,
+            0,
+            _gfx1250._max_splits(m, n, ws_bytes, has_workspace, has_bias or gelu),
+        )
+    except (FlyDSLUnsupportedError, ValueError):
+        return None
+    # Scale bytes each operand needs: [ceil(K/128)][M or N][4].
+    entry = (planner, plan, out_dtype, aux_dtype, -(-k // 128) * m * 4, -(-k // 128) * n * 4)
+    _FAST_PLANS[key] = entry
+    return entry
+
+
+def fast_mxfp8_gfx1250(
+    A,
+    transa,
+    B,
+    transb,
+    D,
+    quantizer,
+    output_dtype,
+    bias=None,
+    bias_type=None,
+    gelu=False,
+    gelu_in=None,
+    grad=False,
+    workspace=None,
+    workspaceSize=0,
+    accumulate=False,
+    use_split_accumulator=False,
+    comm_overlap=None,
+    comm_type=None,
+    extra_output=None,
+    bulk_overlap=False,
+    alpha=1.0,
+    beta=0.0,
+):
+    """te_generic_gemm_flydsl for the common gfx1250 MXFP8 GEMM with less host time: MXFP8 operands
+    with GEMM-swizzled scales, no output quantization or comm overlap, no CU reservation. The launch
+    is planned once per call signature (as _run_mxfp8_gfx1250 and mxfp8_matmul_gfx1250 would plan
+    it); each call checks the operands and launches. Returns None for any other call, which
+    te_generic_gemm_flydsl then validates and runs, falls back from or rejects."""
+    del gelu_in, workspaceSize, use_split_accumulator
+    if (
+        not isinstance(A, _MXFP8Storage)
+        or not isinstance(B, _MXFP8Storage)
+        or quantizer is not None
+    ):
+        return None
+    if comm_overlap is not None or comm_type is not None or extra_output is not None:
+        return None
+    if bulk_overlap or (transa and transb):
+        return None
+    if bias is not None and bias.numel() == 0:
+        bias = None
+    if grad and (bias is not None or gelu):
+        return None
+    if beta is None:
+        beta = 1.0 if accumulate else 0.0
+    # Kernel a <- TE B, b <- TE A (see _run_mxfp8): rowwise payloads [MN, K], columnwise [K, MN].
+    if transb:
+        a, a_scale = B._columnwise_data, B._columnwise_scale_inv
+    else:
+        a, a_scale = B._rowwise_data, B._rowwise_scale_inv
+    if transa:
+        b, b_scale = A._rowwise_data, A._rowwise_scale_inv
+    else:
+        b, b_scale = A._columnwise_data, A._columnwise_scale_inv
+    if a is None or b is None or a_scale is None or b_scale is None:
+        return None
+    if not (getattr(A, "_with_gemm_swizzled_scales", False) and B._with_gemm_swizzled_scales):
+        return None
+    a_shape, b_shape = a.shape, b.shape
+    a_lead = a_shape[0] if len(a_shape) == 2 else _product(a_shape[:-1])
+    b_lead = b_shape[0] if len(b_shape) == 2 else _product(b_shape[:-1])
+    m, k = (a_shape[-1], a_lead) if transb else (a_lead, a_shape[-1])
+    n, k_b = (b_lead, b_shape[-1]) if transa else (b_shape[-1], b_lead)
+    device = a.get_device()
+    if k_b != k or reserved_cus(device):
+        return None
+    ws_bytes = workspace.numel() * workspace.element_size() if workspace is not None else 0
+    key = (
+        m,
+        n,
+        k,
+        transa,
+        transb,
+        A._fp8_dtype,
+        B._fp8_dtype,
+        output_dtype,
+        None if bias is None else bias.dtype,
+        bias_type if gelu else None,
+        alpha != 1.0,
+        beta != 0.0,
+        device,
+        ws_bytes,
+        workspace is not None,
+    )
+    planner = (_gfx1250.plan_gemm, _gfx1250._cluster_shape, _gfx1250._stagger_step)
+    entry = _FAST_PLANS.get(key)
+    if entry is None or entry[0] != planner:
+        entry = _new_fast_plan(planner, key, bias is not None, gelu)
+        if entry is None:
+            return None
+    _, plan, out_dtype, aux_dtype, a_scale_bytes, b_scale_bytes = entry
+
+    if not (
+        a.is_contiguous()
+        and b.is_contiguous()
+        and a_scale.is_contiguous()
+        and b_scale.is_contiguous()
+    ):
+        return None
+    if a_scale.dtype is not torch.uint8 or b_scale.dtype is not torch.uint8:
+        return None
+    if a_scale.numel() < a_scale_bytes or b_scale.numel() < b_scale_bytes:
+        return None
+    a_ptr, b_ptr, a_scale_ptr, b_scale_ptr = (
+        a.data_ptr(),
+        b.data_ptr(),
+        a_scale.data_ptr(),
+        b_scale.data_ptr(),
+    )
+    ptrs = a_ptr | b_ptr | a_scale_ptr | b_scale_ptr
+    bias_ptr = 0
+    if bias is not None:
+        if not bias.is_contiguous() or bias.numel() != n:
+            return None
+        bias_ptr = bias.data_ptr()
+    if D is not None:
+        if (
+            D.dtype is not out_dtype
+            or D.numel() != m * n
+            or not D.is_contiguous()
+            or D.get_device() != device
+        ):
+            return None
+        ptrs |= D.data_ptr()
+    ws_ptr = workspace.data_ptr() if plan.splits > 1 else 0
+    if (ptrs | bias_ptr | ws_ptr) % 16:
+        return None
+    if D is None:
+        # TE's logical output shape (_get_gemm_output_shape): B's leading dimensions if B is not
+        # transposed and has more than two.
+        shape = (m, n) if transb or len(a_shape) == 2 else (*a_shape[:-1], n)
+        D = torch.empty(shape, dtype=out_dtype, device=a.device)
+    d_ptr = D.data_ptr()
+    gelu_input, aux_ptr = None, d_ptr
+    if gelu:
+        gelu_input = torch.empty(D.shape, dtype=aux_dtype, device=a.device)
+        aux_ptr = gelu_input.data_ptr()
+    _gfx1250._launch_planned(
+        plan,
+        (d_ptr, a_ptr, b_ptr, a_scale_ptr, b_scale_ptr, bias_ptr or d_ptr, aux_ptr),
+        float(alpha),
+        float(beta),
+        torch._C._cuda_getCurrentRawStream(device),
+        ws_ptr,
+    )
+    return D, None, gelu_input, None
 
 
 def _run_mxfp8(

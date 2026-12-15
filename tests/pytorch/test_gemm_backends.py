@@ -1444,6 +1444,71 @@ def test_flydsl_gfx1250_vs_cpp_mxfp8_epilogue(epilogue):
 
 
 @requires_flydsl_gfx1250_mxfp8_backend
+@pytest.mark.parametrize("epilogue", ["plain", *GFX1250_EPILOGUES])
+@pytest.mark.parametrize("M, K, N", [(544, 1184, 800), (256, 8192, 256)], ids=["edges", "split_k"])
+@pytest.mark.parametrize("input_3d", [False, True], ids=["2d", "3d"])
+@pytest.mark.parametrize("layout", LAYOUTS)
+def test_flydsl_gfx1250_mxfp8_fast_path(layout, input_3d, M, K, N, epilogue, monkeypatch):
+    """general_gemm runs the common gfx1250 MXFP8 GEMMs (epilogues, the planner's split-K, 3-D
+    inputs) through fast_mxfp8_gfx1250, which gives what te_generic_gemm_flydsl gives, bit for
+    bit."""
+    from transformer_engine.pytorch.cpp_extensions import gemm as gemm_module
+
+    alpha, beta, bias_dtype, gelu = {"plain": (1.0, 0.0, None, False), **GFX1250_EPILOGUES}[
+        epilogue
+    ]
+    torch.manual_seed(42)
+    A, B, A_ref, B_ref = create_gfx1250_mxfp8_tensors(M, K, N, layout)
+    if input_3d:
+        _, B_f32 = create_regular_tensors(M, K, N, layout, dtype=torch.float32)
+        B = _mxfp8(B_f32.view(2, B_f32.shape[0] // 2, B_f32.shape[1]), swizzled=True)
+    shape = compute_pytorch_reference(A_ref, B_ref, layout).shape
+    d_init = torch.randn(shape, dtype=torch.bfloat16, device="cuda")
+    bias = None if bias_dtype is None else torch.randn(shape[-1], dtype=bias_dtype, device="cuda")
+
+    def gemm():
+        _set_backend(True, "FLYDSL")
+        (out, _, gelu_input, _), fell_back = _run_capturing_fallback(
+            lambda: general_gemm(
+                A=A,
+                B=B,
+                out_dtype=torch.bfloat16,
+                layout=layout,
+                out=d_init.clone() if beta else None,
+                alpha=alpha,
+                beta=beta if beta else None,
+                accumulate=beta != 0,
+                bias=bias,
+                gelu=gelu,
+            )
+        )
+        _assert_flydsl_ran(True, fell_back)
+        return out, gelu_input
+
+    gemm()  # imports the FlyDSL entry points
+    fast, generic, unsupported = gemm_module._flydsl_gemm_fns
+    taken = []
+
+    def spy(*args, **kwargs):
+        result = fast(*args, **kwargs)
+        taken.append(result is not None)
+        return result
+
+    monkeypatch.setattr(gemm_module, "_flydsl_gemm_fns", (spy, generic, unsupported))
+    fast_out = gemm()
+    assert taken == [True]
+    monkeypatch.setattr(
+        gemm_module, "_flydsl_gemm_fns", (lambda *args, **kwargs: None, generic, unsupported)
+    )
+    general_out = gemm()
+    for fast_t, general_t in zip(fast_out, general_out):
+        assert (fast_t is None) == (general_t is None)
+        if fast_t is not None:
+            assert fast_t.shape == general_t.shape and fast_t.dtype == general_t.dtype
+            assert torch.equal(fast_t, general_t)
+
+
+@requires_flydsl_gfx1250_mxfp8_backend
 @pytest.mark.parametrize("layout", LAYOUTS)
 def test_flydsl_gfx1250_mxfp8_compact_scales(layout):
     """Operands with compact scales (e.g. primary FP8 weights, which are not pre-swizzled) get

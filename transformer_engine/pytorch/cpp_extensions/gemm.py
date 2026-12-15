@@ -980,21 +980,36 @@ def _cudnn_grouped_gemm_nvfp4_ue5m3(
 # Warn only once when NVTE_GEMM_BACKEND=FLYDSL but the flydsl package is missing,
 # so a misconfigured run is surfaced without spamming the per-GEMM hot path.
 _flydsl_import_warned = False
+# (fast_mxfp8_gfx1250, te_generic_gemm_flydsl, FlyDSLUnsupportedError) once imported.
+_flydsl_gemm_fns = None
 
 
-def _try_flydsl_gemm(*args, **kwargs):
-    """Run te_generic_gemm_flydsl; return None if the caller should fall back."""
+def _try_flydsl_gemm(gfx1250, *args, **kwargs):
+    """Run te_generic_gemm_flydsl (on gfx1250 first trying fast_mxfp8_gfx1250); return None if the
+    caller should fall back."""
+    global _flydsl_gemm_fns
+    # FlyDSLUnsupportedError once imported (an empty tuple catches nothing).
+    unsupported = _flydsl_gemm_fns[2] if _flydsl_gemm_fns is not None else ()
     try:
-        # Lazy import keeps FlyDSL off the normal Transformer Engine
-        # import path. It is done inside the try so a wheel built without
-        # flydsl (NVTE_GEMM_BACKEND!=FLYDSL at build time) degrades to the
-        # default backend instead of raising a bare ImportError.
-        from ..flydsl_kernels.gemm import (
-            FlyDSLUnsupportedError,
-            te_generic_gemm_flydsl,
-        )
+        if _flydsl_gemm_fns is None:
+            # Lazy import keeps FlyDSL off the normal Transformer Engine
+            # import path. It is done inside the try so a wheel built without
+            # flydsl (NVTE_GEMM_BACKEND!=FLYDSL at build time) degrades to the
+            # default backend instead of raising a bare ImportError.
+            from ..flydsl_kernels.gemm import (
+                FlyDSLUnsupportedError,
+                te_generic_gemm_flydsl,
+            )
+            from ..flydsl_kernels.gemm.gemm_wrappers import fast_mxfp8_gfx1250
 
-        return te_generic_gemm_flydsl(
+            _flydsl_gemm_fns = (fast_mxfp8_gfx1250, te_generic_gemm_flydsl, FlyDSLUnsupportedError)
+            unsupported = FlyDSLUnsupportedError
+        fast_gemm, generic_gemm, _ = _flydsl_gemm_fns
+        # The common gfx1250 MXFP8 GEMM with less host time, or None for te_generic_gemm_flydsl.
+        result = fast_gemm(*args, **kwargs) if gfx1250 else None
+        if result is not None:
+            return result
+        return generic_gemm(
             *args,
             **kwargs,
         )
@@ -1016,7 +1031,7 @@ def _try_flydsl_gemm(*args, **kwargs):
                 stacklevel=3,
             )
         return None
-    except FlyDSLUnsupportedError as exc:
+    except unsupported as exc:
         warn_fallback = os.environ.get(
             "NVTE_FLYDSL_GEMM_WARN_FALLBACK",
             "0",
@@ -1274,12 +1289,16 @@ def general_gemm(
         from ..triton_kernels.gemm import te_generic_gemm_triton
         out, bias_grad, gelu_input, extra_output = te_generic_gemm_triton(*args, **kwargs)
     elif not _is_nvfp4_row_scaled_tensor(A) and not _is_nvfp4_row_scaled_tensor(B):
-        use_gemm_flydsl = (
-            IS_HIP_EXTENSION
-            and gemm_backend == "flydsl"
-            and get_device_compute_capability() in ((9, 5), (12, 5))
+        flydsl_arch = (
+            get_device_compute_capability()
+            if IS_HIP_EXTENSION and gemm_backend == "flydsl"
+            else None
         )
-        result = _try_flydsl_gemm(*args, **kwargs) if use_gemm_flydsl else None
+        result = (
+            _try_flydsl_gemm(flydsl_arch == (12, 5), *args, **kwargs)
+            if flydsl_arch in ((9, 5), (12, 5))
+            else None
+        )
         if result is not None:
             out, bias_grad, gelu_input, extra_output = result
         else:

@@ -42,6 +42,7 @@ import contextlib
 import ctypes
 import functools
 import itertools
+from typing import NamedTuple, Optional
 
 import torch
 
@@ -98,10 +99,10 @@ _TILE_COST = {
     (256, 256): (0.891, 3.87),
 }
 _SPLIT_COST = (2.19, 0.855e-6)
-# Host time of the split-K reduction's launch (MI455X B0: 17.0 instead of 13.0 us per general_gemm
+# Host time of the split-K reduction's launch (MI455X B0: 12.0 instead of 8.5 us per general_gemm
 # call). Split-K has to save more GPU time than that: small GEMMs are host bound, so their wall time
 # includes it in full.
-_SPLIT_LAUNCH_COST = 4.0
+_SPLIT_LAUNCH_COST = 3.5
 # hipDeviceAttributeAsicRevision (hip_runtime_api.h); TE's C++ reads the same field
 # (asic_revision()).
 _HIP_ATTRIBUTE_ASIC_REVISION = 10012
@@ -1065,6 +1066,100 @@ def _run(launcher, key, ptrs, rest):
         compiled(*ptrs, *rest)
 
 
+class _LaunchPlan(NamedTuple):
+    """A GEMM's launch parameters: the kernel's compile key, (m, n, k, splits, stagger), grid and
+    compile-time arguments, and with split-K the reduction's (compile key, dimensions, grid,
+    compile-time arguments)."""
+
+    key: tuple
+    dims: tuple
+    grid: tuple
+    consts: tuple
+    splits: int
+    reduce: Optional[tuple]
+
+
+def _max_splits(m: int, n: int, ws_bytes: int, has_workspace: bool, epilogue: bool) -> int:
+    """The most K splits plan_gemm() may pick: none with bias or GELU and, like HipKittens, as many
+    partial sums as the workspace holds."""
+    if epilogue:
+        return 1
+    if has_workspace:
+        return max(1, min(SPLITS[-1], ws_bytes // (m * n * 4)))
+    return SPLITS[-1]
+
+
+def _plan_launch(
+    device: int,
+    m: int,
+    n: int,
+    k: int,
+    a_mn_major: bool,
+    b_mn_major: bool,
+    out_kind: int,
+    a_fmt: int,
+    b_fmt: int,
+    epi_alpha: bool,
+    epi_beta: bool,
+    bias_kind: int,
+    aux_kind: int,
+    cus: int,
+    max_splits: int,
+    tiles=None,
+    splits=None,
+) -> _LaunchPlan:
+    """Plan a GEMM launch (tiles and K splits by plan_gemm() unless given, clusters, K stagger).
+    `cus` is the CUs a reservation leaves, 0 for all of them."""
+    num_cus = cus or _num_cus(device)
+    if tiles is None or splits is None:
+        planned = plan_gemm(m, n, k, num_cus, max_splits)
+        tiles = tiles if tiles is not None else planned[:2]
+        splits = splits if splits is not None else planned[2]
+    tile_m, tile_n = tiles
+    if tile_m not in TILES or tile_n not in TILES:
+        raise ValueError(f"FlyDSL gfx1250 MXFP8 tiles must be 128 or 256, got {tile_m}x{tile_n}")
+    if not 1 <= splits <= -(-k // SLOT_K) or (splits > 1 and splits * m * n * 4 >= 2**31):
+        raise ValueError(
+            f"FlyDSL gfx1250 MXFP8 splits must be in [1, ceil(K / {SLOT_K})] with a workspace below"
+            " 2 GiB"
+        )
+    if splits > 1 and (bias_kind >= 0 or aux_kind >= 0):
+        raise ValueError("FlyDSL gfx1250 MXFP8 bias and GELU run without split-K")
+    grid_m, grid_n = -(-m // tile_m), -(-n // tile_n)
+    cm, cn = _cluster_shape(device, grid_m, grid_n, cus)
+    stagger = _stagger_step(grid_m * grid_n * splits, num_cus)
+    gemm_out, gemm_epi, reduce = out_kind, (epi_alpha, epi_beta, bias_kind, aux_kind), None
+    if splits > 1:
+        # FP32 partial sums: the reduction applies alpha and beta.
+        gemm_out, gemm_epi = OUT_KINDS[torch.float32], (False, False, -1, -1)
+        groups = m * n // REDUCE_VEC
+        red = (splits, out_kind, epi_alpha, epi_beta)
+        reduce = (("reduce", device, *red), (groups, m * n), -(-groups // REDUCE_THREADS), red)
+    consts = (a_mn_major, b_mn_major, gemm_out, cm, cn, tile_m, tile_n, a_fmt, b_fmt, *gemm_epi)
+    return _LaunchPlan(
+        (device, *consts), (m, n, k, splits, stagger), (grid_m, grid_n), consts, splits, reduce
+    )
+
+
+def _launch_planned(plan: _LaunchPlan, ptrs, alpha, beta, stream, ws_ptr):
+    """Launch a planned GEMM on raw stream handle `stream`. ptrs: the addresses of D, a, b, a's and
+    b's scales, the bias and the GELU input (D's for unused ones); ws_ptr: the FP32 partial sums of
+    split-K."""
+    key, dims, grid, consts, splits, reduce = plan
+    d_ptr = ptrs[0]
+    if splits > 1:
+        ptrs = (ws_ptr, *ptrs[1:])
+    _run(_launch_mxfp8_gemm, key, ptrs, (*dims, alpha, beta, *grid, stream, *consts))
+    if reduce is not None:
+        rkey, rdims, rgrid, rconsts = reduce
+        _run(
+            _launch_splitk_reduce,
+            rkey,
+            (d_ptr, ws_ptr),
+            (*rdims, alpha, beta, rgrid, stream, *rconsts),
+        )
+
+
 def check_mxfp8_gfx1250_shape(m: int, n: int, k: int):
     """Raise FlyDSLUnsupportedError unless the kernel supports D[m, n] with reduction depth k."""
     if k % 32 or k == 0:
@@ -1158,74 +1253,49 @@ def mxfp8_matmul_gfx1250(
         device = torch.cuda.current_device()
     # A CU reservation (NVTE_EXT_MARGIN_SM) leaves the GEMM `cus` CUs, 0 meaning all of them.
     cus = reserved_cus(device) if stream is None else 0
-    num_cus = cus or _num_cus(device)
     # The raw handle: torch.cuda.current_stream() builds a Stream object per call (~1 us).
     raw_stream = (
         torch._C._cuda_getCurrentRawStream(device) if stream is None else stream.cuda_stream
     )
     ws_bytes = workspace.numel() * workspace.element_size() if workspace is not None else 0
-    max_splits = SPLITS[-1]
-    if bias is not None or gelu:
-        max_splits = 1
-    elif workspace is not None:
-        # Like HipKittens: as many partial sums as the workspace holds.
-        max_splits = max(1, min(max_splits, ws_bytes // (m * n * 4)))
-    plan = None
-    if tiles is None or splits is None:
-        plan = plan_gemm(m, n, k, num_cus, max_splits)
-    tile_m, tile_n = tiles if tiles is not None else plan[:2]
-    splits = splits if splits is not None else plan[2]
-    if tile_m not in TILES or tile_n not in TILES:
-        raise ValueError(f"FlyDSL gfx1250 MXFP8 tiles must be 128 or 256, got {tile_m}x{tile_n}")
-    if not 1 <= splits <= -(-k // SLOT_K) or (splits > 1 and splits * m * n * 4 >= 2**31):
-        raise ValueError(
-            f"FlyDSL gfx1250 MXFP8 splits must be in [1, ceil(K / {SLOT_K})] with a workspace below"
-            " 2 GiB"
-        )
-    if splits > 1 and (bias is not None or gelu):
-        raise ValueError("FlyDSL gfx1250 MXFP8 bias and GELU run without split-K")
-    grid_m, grid_n = -(-m // tile_m), -(-n // tile_n)
-    cm, cn = _cluster_shape(device, grid_m, grid_n, cus)
-    stagger = _stagger_step(grid_m * grid_n * splits, num_cus)
-    epi_alpha, epi_beta = alpha != 1.0, beta != 0.0
-    out_ptr, out_kind = d_ptr, OUT_KINDS[D.dtype]
-    gemm_epi = (
-        epi_alpha,
-        epi_beta,
+    plan = _plan_launch(
+        device,
+        m,
+        n,
+        k,
+        bool(a_mn_major),
+        bool(b_mn_major),
+        OUT_KINDS[D.dtype],
+        int(bool(a_e5m2)),
+        int(bool(b_e5m2)),
+        alpha != 1.0,
+        beta != 0.0,
         OUT_KINDS[bias.dtype] if bias is not None else -1,
         OUT_KINDS[gelu_input.dtype] if gelu else -1,
+        cus,
+        _max_splits(m, n, ws_bytes, workspace is not None, bias is not None or gelu),
+        tuple(tiles) if tiles is not None else None,
+        splits,
     )
-    if splits > 1:
-        # FP32 partial sums: the reduction applies alpha and beta.
-        gemm_epi, out_kind = (False, False, -1, -1), OUT_KINDS[torch.float32]
-        if ws_bytes >= splits * m * n * 4 and workspace.data_ptr() % 16 == 0:
-            out_ptr = workspace.data_ptr()
+    ws_ptr = d_ptr
+    if plan.splits > 1:
+        if ws_bytes >= plan.splits * m * n * 4 and workspace.data_ptr() % 16 == 0:
+            ws_ptr = workspace.data_ptr()
         else:
             # On the launch stream, so the caching allocator does not reuse it while the kernels
             # run.
             with torch.cuda.stream(stream) if stream is not None else contextlib.nullcontext():
-                ws = torch.empty((splits, m, n), dtype=torch.float32, device=D.device)
-            out_ptr = ws.data_ptr()
-    consts = (bool(a_mn_major), bool(b_mn_major), out_kind, cm, cn, tile_m, tile_n)
-    consts += (int(bool(a_e5m2)), int(bool(b_e5m2)), *gemm_epi)
+                ws = torch.empty((plan.splits, m, n), dtype=torch.float32, device=D.device)
+            ws_ptr = ws.data_ptr()
     with reserved_stream(device, cus) if cus else contextlib.nullcontext() as service:
-        launch_stream = service.cuda_stream if cus else raw_stream
-        _run(
-            _launch_mxfp8_gemm,
-            (device, *consts),
-            (out_ptr, a_ptr, b_ptr, sa_ptr, sb_ptr, bias_ptr, aux_ptr),
-            (m, n, k, splits, stagger, alpha, beta, grid_m, grid_n, launch_stream, *consts),
+        _launch_planned(
+            plan,
+            (d_ptr, a_ptr, b_ptr, sa_ptr, sb_ptr, bias_ptr, aux_ptr),
+            alpha,
+            beta,
+            service.cuda_stream if cus else raw_stream,
+            ws_ptr,
         )
-        if splits > 1:
-            groups = m * n // REDUCE_VEC
-            grid = -(-groups // REDUCE_THREADS)
-            red = (splits, OUT_KINDS[D.dtype], epi_alpha, epi_beta)
-            _run(
-                _launch_splitk_reduce,
-                ("reduce", device, *red),
-                (d_ptr, out_ptr),
-                (groups, m * n, alpha, beta, grid, launch_stream, *red),
-            )
     return D
 
 
