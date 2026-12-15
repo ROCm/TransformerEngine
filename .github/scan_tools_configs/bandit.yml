@@ -22,11 +22,33 @@
 
 # Environment and generated-output exclusions support local scans; these
 # paths are absent from clean CI checkouts.
+
+# TransformerEngine's bandit config started from the shared default and
+# replaces it wholesale, so it carries both the generic excludes and
+# TE-specific tuning.
+
 exclude_dirs:
-  - .git
-  - .venv*
-  - venv*
-  - build
-  - dist
+  # Bandit matches entries as plain substrings, globs are not supported
+  # Entries here are slash-anchored:
+  # a bare `dist` would also drop `distributed.py`, `build` - all of
+  # `build_tools/`, `.git` - `.github`, `venv` -> `.venv` and so on.
+  - .git/
+  - venv
+  - build/
+  - dist/
   - node_modules
   - __pycache__
+  # Sample code (top-level `examples/` and `docs/examples/`), not shipped
+  # with the library.
+  - /examples/
+  # Upstream test and benchmark scripts; not used by ROCm CI
+  - /benchmarks/attention/benchmark_attention.py
+  - /tests/pytorch/test_onnx_export.py
+
+# Plugin settings. B101 (assert_used) only matters for code that may run
+# under `python -O`; pytest-style tests and benchmarks rely on assert by
+# design. Patterns are fnmatch globs against the file path.
+assert_used:
+  skips:
+    - '*/tests/*'
+    - '*/benchmarks/*'

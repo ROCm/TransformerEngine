@@ -27,6 +27,11 @@
 
 # Environment and generated-output exclusions support local scans; these
 # paths are absent from clean CI checkouts.
+
+# TransformerEngine's trivy config, started from the shared default and
+# replaces it wholesale, so it carries both the generic skips and
+# TE-specific tuning.
+
 scan:
   skip-dirs:
     - .git
@@ -36,3 +41,6 @@ scan:
     - dist
     - node_modules
     - __pycache__
+    # Sample code with its own pinned requirements.txt files; these are
+    # not TE runtime dependencies.
+    - docs/examples

@@ -27,6 +27,11 @@
 #
 #   3. `[[allowlists]]` below for recurring paths, regexes or stopwords.
 
+#
+# TransformerEngine's gitleaks config started from the shared
+# default and replaces it wholesale, so it carries both the generic
+# allowlists and TE-specific suppressions.
+
 title = "gitleaks config"
 
 [extend]
@@ -69,6 +74,25 @@ regexes = [
   '''(?i)\bdummy_secret\s*=''',
   '''(?i)\bfake_secret\s*=''',
   '''(?i)\bexample_secret\s*='''
+]
+
+[[allowlists]]
+description = "TE-specific identifiers generic-api-key misreads as secrets"
+# generic-api-key keys on the words "token"/"key" in an identifier plus a
+# following assignment-like operator (=, ->, ...), and TE has two recurring,
+# non-secret shapes that trip it:
+#   - `<...>token_dtype =`: the NVTEDType enum value (kNVTEFloat32, ...)
+#     assigned to a dtype variable (e.g. max_token_dtype).
+#   - `<key|value>_mxfp8 ->`: a pointer-member access on an MXFP8Quantizer*
+#     (apply_rope.cpp's `key_mxfp8->with_2d_quantization` /
+#     `value_mxfp8->with_2d_quantization`), where the rule's operator class
+#     also matches `->`, not just `=`.
+# Anchor on each identifier (+ its operator) so real token/key assignments
+# elsewhere still fire.
+regexTarget = "match"
+regexes = [
+  '''(?i)token_dtype\s*=''',
+  '''\b(?:key|value)_mxfp8\s*->''',
 ]
 
 [[allowlists]]
