@@ -12,7 +12,9 @@ private copies. Anything that varies by element type (global-swizzle layouts,
 G2S/S2R loaders, buffer-tensor makers) stays in the per-dtype modules.
 """
 
+import flydsl.compiler as flyc
 import flydsl.expr as fx
+import torch
 from flydsl._mlir import ir
 from flydsl._mlir.dialects import llvm, scf
 from flydsl.expr import arith, const_expr, range_constexpr, rocdl
@@ -123,6 +125,39 @@ def require_launch_size(label, *tensors):
                 f"FlyDSL {label} operand {name} is {nbytes} bytes, which exceeds "
                 f"the int32 launch-argument limit of {_MAX_LAUNCH_BYTES}"
             )
+
+
+# Compiled launchers by variant (see launch_compiled).
+_COMPILED_LAUNCHES = {}
+
+
+def _launch_arg_variant(arg):
+    if isinstance(arg, torch.Tensor):
+        strides = arg.stride()
+        return arg.dtype, arg.device, len(strides), strides.index(1) if 1 in strides else -1
+    return type(arg)
+
+
+def launch_compiled(launcher, key, *args):
+    """Launch the ``@flyc.jit`` function ``launcher`` with the positional ``args``, compiled once
+    per variant.
+
+    flydsl 0.5 traces a ``@flyc.jit`` function on every direct call, even when its kernel is
+    cached (about 0.4 s per gfx1250 MXFP4 GEMM); only a ``flyc.compile`` result skips that. A
+    variant is the launcher, ``key`` (whatever else its code depends on, such as its constexpr
+    arguments, which a compiled launcher ignores) and each argument's type, or a tensor's dtype,
+    device, rank and stride-1 dimension: flydsl compiles torch tensors with dynamic shapes and
+    strides, so one compile serves every shape, as flydsl's own cache does. The compiling call
+    launches the kernel too.
+    """
+    variant = (launcher, key, *map(_launch_arg_variant, args))
+    compiled = _COMPILED_LAUNCHES.get(variant)
+    if compiled is not None:
+        compiled(*args)
+        return
+    compiled = flyc.compile(launcher, *args)
+    if compiled is not None:  # None in flydsl's compile-only mode
+        _COMPILED_LAUNCHES[variant] = compiled
 
 
 def cdiv(numer: int, denom: int) -> int:

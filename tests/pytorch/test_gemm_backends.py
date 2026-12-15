@@ -981,6 +981,20 @@ def _assert_flydsl_ran(use_flydsl, fell_back):
         )
 
 
+def _record_flydsl_compiles(monkeypatch):
+    """Empty launch_compiled's cache and return the list of the launchers compiled from now on."""
+    from transformer_engine.pytorch.flydsl_kernels.gemm import gemm_common_utils
+
+    compiled, compile_ = [], gemm_common_utils.flyc.compile
+    monkeypatch.setattr(gemm_common_utils, "_COMPILED_LAUNCHES", {})
+    monkeypatch.setattr(
+        gemm_common_utils.flyc,
+        "compile",
+        lambda launcher, *args: compiled.append(launcher) or compile_(launcher, *args),
+    )
+    return compiled
+
+
 def flydsl_call_gemm(A, B, layout, out_dtype, use_flydsl=True):
     """Call ``general_gemm`` through either FlyDSL or the native C++ path."""
     _set_backend(use_flydsl, "FLYDSL")
@@ -1097,6 +1111,24 @@ def test_flydsl_vs_pytorch_regular(M, K, N, layout, dtype):
     expected = compute_pytorch_reference(A.float(), B.float(), layout)
 
     assert_gemm_close(output, expected, atol=1e-3, rtol=1e-2)
+
+
+@requires_flydsl_backend
+def test_flydsl_compiles_once_per_variant(monkeypatch):
+    """GEMMs of one kernel variant reuse one compiled launcher, whatever their shape: flydsl 0.5
+    re-traces a launcher on every direct call."""
+    compiled = _record_flydsl_compiles(monkeypatch)
+    torch.manual_seed(42)
+    for M, K, N in [(512, 512, 512), (1024, 512, 1024)]:  # same K: one variant
+        A_shape, B_shape = get_shapes("TN", M, K, N)
+        A = torch.randn(A_shape, dtype=torch.bfloat16, device="cuda") * 0.5
+        B = torch.randn(B_shape, dtype=torch.bfloat16, device="cuda") * 0.5
+
+        output = flydsl_call_gemm(A, B, "TN", out_dtype=torch.bfloat16, use_flydsl=True)
+        expected = compute_pytorch_reference(A.float(), B.float(), "TN")
+
+        assert_gemm_close(output, expected, atol=1e-3, rtol=1e-2)
+    assert len(compiled) == 1
 
 
 @requires_flydsl_backend
@@ -1235,6 +1267,22 @@ def test_flydsl_mxfp4_unsupported_shape_raises():
     A_mxfp4, B_mxfp4, _, _ = create_mxfp4_tensors(128, 512, 256, "TN")
     with pytest.raises(FlyDSLUnsupportedError):
         te_generic_gemm_flydsl(A_mxfp4, True, B_mxfp4, False, None, None, tex.DType.kBFloat16)
+
+
+@requires_flydsl_mxfp4_backend
+def test_flydsl_mxfp4_compiles_once_per_variant(monkeypatch):
+    """MXFP4 GEMMs with the same K remainder and output dtype reuse one compiled launcher,
+    whatever their shape: flydsl 0.5 re-traces a launcher on every direct call (~0.4 s)."""
+    compiled = _record_flydsl_compiles(monkeypatch)
+    torch.manual_seed(42)
+    for M, K, N in [(512, 512, 512), (512, 512, 1024)]:  # same K: one variant
+        A_mxfp4, B_mxfp4, A_deq, B_deq = create_mxfp4_tensors(M, K, N, "TN")
+
+        output = flydsl_call_gemm(A_mxfp4, B_mxfp4, "TN", out_dtype=torch.bfloat16, use_flydsl=True)
+        expected = compute_pytorch_reference(A_deq, B_deq, "TN")
+
+        assert_gemm_close(output, expected, atol=5e-3, rtol=1e-2)
+    assert len(compiled) == 1
 
 
 # --- FlyDSL MXFP8 on gfx1250 --------------------------------------------------

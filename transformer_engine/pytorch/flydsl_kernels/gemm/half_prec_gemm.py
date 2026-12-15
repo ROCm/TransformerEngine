@@ -43,6 +43,7 @@ from .cu_reservation import gemm_stream
 from .exceptions import FlyDSLUnsupportedError
 from .gemm_common_utils import (
     LoopLaneRoots,
+    launch_compiled,
     require_block_tiling,
     require_launch_size,
     scf_for_i32,
@@ -1563,7 +1564,9 @@ def doGemm(
         Aux_arg = torch.zeros(1, dtype=C.dtype, device=A.device)
 
     with gemm_stream(stream) as stream:
-        launch(
+        launch_compiled(
+            launch,
+            (),
             A_arg,
             B_arg,
             C_arg,
@@ -1572,5 +1575,5 @@ def doGemm(
             M_runtime,
             N_runtime,
             K_runtime,
-            stream=stream,
+            stream,
         )
