@@ -38,8 +38,8 @@ def install_requirements() -> List[str]:
         except ImportError:
             pass
     if rocm_build():
-        return ["jax", "flax>=0.7.1", "triton"]
-    return ["jax", "flax>=0.7.1", "nvidia-cudnn-frontend>=1.25.0", "triton"]
+        return ["jax>=0.5.3", "flax>=0.7.1", "triton"]
+    return ["jax>=0.5.3", "flax>=0.7.1", "nvidia-cudnn-frontend>=1.31.0", "triton"]
 
 
 def test_requirements() -> List[str]:

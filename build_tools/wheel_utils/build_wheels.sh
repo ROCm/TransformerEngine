@@ -55,7 +55,7 @@ if $ROCM_BUILD ; then
   pip install dataclasses psutil numpy pandas
   export PATH=$PATH:$ROCM_PATH/bin
 else
-  /opt/python/cp310-cp310/bin/pip install cmake pybind11[global] ninja setuptools wheel 'nvidia-cudnn-frontend>=1.25.0' 'apache-tvm-ffi>=0.1.12'
+  /opt/python/cp310-cp310/bin/pip install cmake pybind11[global] ninja setuptools wheel 'nvidia-cudnn-frontend>=1.31.0' 'apache-tvm-ffi>=0.1.12'
 fi
 
 if $BUILD_METAPACKAGE ; then
