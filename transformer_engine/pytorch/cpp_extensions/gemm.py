@@ -1278,7 +1278,11 @@ def general_gemm(
         if result is not None:
             out, bias_grad, gelu_input, extra_output = result
         else:
-            out, bias_grad, gelu_input, extra_output = tex.generic_gemm(*args, **kwargs)
+            # Pass the trailing arguments positionally, in binding order: on calls with keyword
+            # arguments pybind11 re-interns every parameter name, which costs ~1-2 us per GEMM.
+            out, bias_grad, gelu_input, extra_output = tex.generic_gemm(
+                *args, ub, ub_type, extra_output, bulk_overlap, alpha, beta
+            )
     else:
         assert not gelu, "Row-scaled NVFP4 GEMM currently does not support fused GELU."
         assert (
@@ -1318,9 +1322,9 @@ def general_gemm(
         gemm_args[6] = TE_DType[torch.float32]  # out_dtype
         gemm_args[7] = None  # bias
         gemm_args[14] = False  # accumulate after applying the outer scales
-        gemm_kwargs = dict(kwargs)
-        gemm_kwargs["beta"] = 0.0
-        out, bias_grad, gelu_input, extra_output = tex.generic_gemm(*gemm_args, **gemm_kwargs)
+        out, bias_grad, gelu_input, extra_output = tex.generic_gemm(
+            *gemm_args, ub, ub_type, extra_output, bulk_overlap, alpha, 0.0  # beta
+        )
         out_2d = out.reshape(-1, out.shape[-1])
 
         assert output_row_scales.numel() in (1, out_2d.shape[0])
