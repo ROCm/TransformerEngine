@@ -22,8 +22,8 @@ run without split-K.
 plan_gemm() picks output tiles of 256 or 128 rows by 256 or 128 columns and splits K up to 8 ways
 from a fitted cost model: smaller tiles and split-K fill the GPU on small outputs, and split-K has
 to save more than the host time of its extra launch. Split-K writes FP32 partial sums to a
-workspace that a second kernel reduces into D, and large grids stagger the start of each cluster
-row's K loop. A workgroup has 4 waves (2x2) and LDS slots of 256 K (two 128-K
+workspace that a second kernel reduces into D, and grids of more than one wave stagger the start of
+each cluster row's K loop. A workgroup has 4 waves (2x2) and LDS slots of 256 K (two 128-K
 WMMA steps), as many as fit up to 2 for 256x256 tiles, 3 for mixed ones and 4 for 128x128. Each wave
 owns one TDM descriptor (a, b, a scales or b scales) and refills the slot it consumed behind a split
 barrier. K-contiguous tiles arrive as 256-byte rows padded to 272 bytes. MN-contiguous tiles arrive
@@ -86,10 +86,6 @@ _ELEMS = (fx.Float32, fx.BFloat16, fx.Float16)  # by OUT_KINDS value
 _FP8_ELEMS = (fx.Float8E4M3FN, fx.Float8E5M2)  # operand formats: 0 = E4M3, 1 = E5M2
 CLUSTER_SYNC_REVS = 8
 SPLITS = (1, 2, 3, 4, 6, 8)  # K splits the planner considers
-# HipKittens' K stagger, on grids of more than STAGGER_MIN_WAVES workgroups per CU: each cluster row
-# starts its K loop STAGGER_STEP slot fills further along (row index modulo 64).
-STAGGER_STEP = 2
-STAGGER_MIN_WAVES = 4
 REDUCE_THREADS = 256
 REDUCE_VEC = 8  # outputs per thread of the split-K reduction
 # Planner cost model, fitted on MI455X B0 (256 CUs) to the dense GEMM benchmark's MXFP8 shapes:
@@ -757,8 +753,8 @@ def _launch_mxfp8_gemm(
 
         last_j = SUPERS - 1
         # K stagger (HK's): with i32_stagger set, the workgroups of each cluster row visit slot
-        # fills 1.. rotated by their own shift, spreading the loads of large grids over K. Clusters
-        # keep one shift for their multicasts.
+        # fills 1.. rotated by their own shift, spreading the loads of multi-wave grids over K.
+        # Clusters keep one shift for their multicasts.
         rot_n = (last_j > 0).select(last_j, fx.Int32(1))
         key = fx.Int32(bid_x) // CLUSTER_M
         shift = fx.Int32(rocdl.readfirstlane(T.i32, key % 64 * i32_stagger % rot_n))
@@ -1031,6 +1027,17 @@ def plan_gemm(m: int, n: int, k: int, num_cus: int = 256, max_splits: int = SPLI
     return best[1:]
 
 
+def _stagger_step(workgroups: int, num_cus: int) -> int:
+    """HipKittens' K stagger for a grid of `workgroups` on `num_cus` CUs: each cluster row starts its
+    K loop this many slot fills further along than the one before (row index modulo 64). None for at
+    most one workgroup per CU, 1 up to 4 and 2 beyond. On MI455X B0, 1 instead of none made the
+    dense GEMM benchmark's MXFP8 GEMMs of 1 to 4 waves 0.9% faster; 4 beyond 4 waves was not faster
+    than 2."""
+    if workgroups > 4 * num_cus:
+        return 2
+    return 1 if workgroups > num_cus else 0
+
+
 def _cluster_shape(device_index: int, grid_m: int, grid_n: int, cus: int = 0):
     """2-wide clusters along each grid dimension they divide. None on A0 (cluster kernels hung) or
     under a CU reservation that leaves fewer than half of the CUs: on B0, cluster launches on a
@@ -1179,8 +1186,7 @@ def mxfp8_matmul_gfx1250(
         raise ValueError("FlyDSL gfx1250 MXFP8 bias and GELU run without split-K")
     grid_m, grid_n = -(-m // tile_m), -(-n // tile_n)
     cm, cn = _cluster_shape(device, grid_m, grid_n, cus)
-    big_grid = grid_m * grid_n * splits > STAGGER_MIN_WAVES * num_cus
-    stagger = STAGGER_STEP if big_grid else 0
+    stagger = _stagger_step(grid_m * grid_n * splits, num_cus)
     epi_alpha, epi_beta = alpha != 1.0, beta != 0.0
     out_ptr, out_kind = d_ptr, OUT_KINDS[D.dtype]
     gemm_epi = (

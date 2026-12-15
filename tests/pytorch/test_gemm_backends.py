@@ -1317,13 +1317,13 @@ def test_flydsl_gfx1250_vs_cpp_mxfp8(M, K, N, layout):
 def test_flydsl_gfx1250_mxfp8_tiles_splits(tiles, splits, out_dtype, layout, monkeypatch):
     """Each output tile shape and split-K (uneven K splits, reduced into each output dtype)
     matches the FP32 reference, with both output dims ending mid-tile, a K tail (1184 = 4 * 256 +
-    160) and the K stagger of large grids forced on."""
+    160) and the K stagger forced on (step 1, so the workgroup rows take every rotation)."""
     from transformer_engine.pytorch.flydsl_kernels.gemm import mxfp8_gemm_gfx1250
 
     monkeypatch.setattr(
         mxfp8_gemm_gfx1250, "plan_gemm", lambda m, n, k, num_cus, max_splits: (*tiles, splits)
     )
-    monkeypatch.setattr(mxfp8_gemm_gfx1250, "STAGGER_MIN_WAVES", 0)
+    monkeypatch.setattr(mxfp8_gemm_gfx1250, "_stagger_step", lambda workgroups, num_cus: 1)
     torch.manual_seed(42)
     A, B, A_ref, B_ref = create_gfx1250_mxfp8_tensors(544, 1184, 800, layout)
     output = flydsl_call_gemm(A, B, layout, out_dtype=out_dtype, use_flydsl=True)
