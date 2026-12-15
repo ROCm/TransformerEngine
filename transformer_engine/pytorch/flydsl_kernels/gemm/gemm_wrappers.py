@@ -4,6 +4,7 @@
 
 """TE entry points for the FlyDSL GEMM backend."""
 
+import functools
 import os
 
 import torch
@@ -17,6 +18,7 @@ from .fp8_gemm import fp8_matmul
 from .mxfp8_gemm import mxfp8_matmul
 from .mxfp8_gemm_gfx1250 import mxfp8_matmul_gfx1250
 from .mxfp4_gemm import mxfp4_matmul
+from ...tensor.storage.mxfp8_tensor_storage import MXFP8TensorStorage as _MXFP8Storage
 from ...utils import get_device_compute_capability
 
 # TODO: Some backend-independent GEMM wrapper utilities overlap with the
@@ -239,6 +241,9 @@ def _valid_fp8_transpose(t):
     )
 
 
+# Read once, at the first MXFP8 GEMM (this module is imported for the first FlyDSL GEMM), like
+# NVTE_DEBUG: an environment lookup costs about 0.25 us of host time per call.
+@functools.cache
 def _mxfp8_debug_enabled() -> bool:
     value = os.getenv("DEBUG_FLYDSL_MXFP8_GEMM", "")
     return value.lower() not in ("", "0", "false", "no", "off")
@@ -799,6 +804,13 @@ def _flatten_mxfp8_scale(
     return t
 
 
+_GFX1250_FP8_DTYPES = (tex.DType.kFloat8E4M3, tex.DType.kFloat8E5M2)
+_GFX1250_OUTPUT_DTYPES = {
+    None: torch.float16,
+    tex.DType.kFloat16: torch.float16,
+    tex.DType.kBFloat16: torch.bfloat16,
+    tex.DType.kFloat32: torch.float32,
+}
 _GFX1250_EPILOGUE_DTYPES = (torch.float32, torch.bfloat16, torch.float16)
 _GFX1250_GELU_DTYPES = {
     tex.DType.kFloat32: torch.float32,
@@ -814,12 +826,10 @@ def _gemm_swizzled_scale(t, data, scale, columnwise):
     writes compact scales."""
     if getattr(t, "_with_gemm_swizzled_scales", False):
         return scale
-    from ...tensor.storage.mxfp8_tensor_storage import MXFP8TensorStorage
-
     if columnwise:
-        one = MXFP8TensorStorage(None, None, data, scale, t._fp8_dtype, None, False)
+        one = _MXFP8Storage(None, None, data, scale, t._fp8_dtype, None, False)
     else:
-        one = MXFP8TensorStorage(data, scale, None, None, t._fp8_dtype, None, False)
+        one = _MXFP8Storage(data, scale, None, None, t._fp8_dtype, None, False)
     tex.swizzle_scales_for_gemm_(one)
     return one._columnwise_scale_inv if columnwise else one._rowwise_scale_inv
 
@@ -855,14 +865,13 @@ def _run_mxfp8_gfx1250(
     like TE's C++ GEMM, GELU also returns its input, in ``gelu_dtype`` (TE's bias dtype). Returns
     ``(D, gelu_input)``.
     """
-    e5m2 = {}
-    for name, t in (("A", A), ("B", B)):
-        fp8_dtype = getattr(t, "_fp8_dtype", None)
-        if fp8_dtype not in (tex.DType.kFloat8E4M3, tex.DType.kFloat8E5M2):
-            raise FlyDSLUnsupportedError(
-                f"FlyDSL gfx1250 MXFP8 supports E4M3 and E5M2, {name} is {fp8_dtype}"
-            )
-        e5m2[name] = fp8_dtype == tex.DType.kFloat8E5M2
+    a_fp8 = getattr(A, "_fp8_dtype", None)
+    b_fp8 = getattr(B, "_fp8_dtype", None)
+    if a_fp8 not in _GFX1250_FP8_DTYPES or b_fp8 not in _GFX1250_FP8_DTYPES:
+        name, fp8_dtype = ("B", b_fp8) if a_fp8 in _GFX1250_FP8_DTYPES else ("A", a_fp8)
+        raise FlyDSLUnsupportedError(
+            f"FlyDSL gfx1250 MXFP8 supports E4M3 and E5M2, {name} is {fp8_dtype}"
+        )
     if bias is not None and bias.numel() == 0:
         bias = None
     if bias is not None and bias.dtype not in _GFX1250_EPILOGUE_DTYPES:
@@ -887,25 +896,24 @@ def _run_mxfp8_gfx1250(
     m = a.shape[1] if B_source_colwise else a.shape[0]
     n = b.shape[1] if A_source_colwise else b.shape[0]
 
-    if D is not None:
-        output_shape = torch.Size(D.shape)
+    if D is None:
+        # TE's logical output shape (_get_gemm_output_shape), from the selected payloads, which keep
+        # their tensor's logical shape: [m, n], or B's leading dimensions and n if B is not
+        # transposed and has more than two dimensions.
+        shape = (m, n) if B_source_colwise or B_data.ndim == 2 else (*B_data.shape[:-1], n)
+        D = torch.empty(shape, dtype=output_dtype, device=a.device)
     else:
-        output_shape = _get_gemm_output_shape(
-            _mxfp8_logical_shape(A, "A"), transa, _mxfp8_logical_shape(B, "B"), transb
+        if D.numel() != m * n:
+            raise FlyDSLUnsupportedError(
+                f"FlyDSL gfx1250 MXFP8 logical output shape {tuple(D.shape)} does not match "
+                f"kernel output {(m, n)}"
+            )
+        D = _validate_or_allocate_output(
+            D, shape=D.shape, dtype=output_dtype, device=a.device, backend_name="gfx1250 MXFP8"
         )
-    if _product(output_shape) != m * n:
-        raise FlyDSLUnsupportedError(
-            f"FlyDSL gfx1250 MXFP8 logical output shape {tuple(output_shape)} does not match "
-            f"kernel output {(m, n)}"
-        )
-    D = _validate_or_allocate_output(
-        D, shape=output_shape, dtype=output_dtype, device=a.device, backend_name="gfx1250 MXFP8"
-    )
     gelu_input = None
     if gelu:
-        gelu_input = torch.empty(
-            output_shape, dtype=_GFX1250_GELU_DTYPES[gelu_dtype], device=a.device
-        )
+        gelu_input = torch.empty(D.shape, dtype=_GFX1250_GELU_DTYPES[gelu_dtype], device=a.device)
     mxfp8_matmul_gfx1250(
         a,
         B_scale,
@@ -914,8 +922,8 @@ def _run_mxfp8_gfx1250(
         A_scale,
         A_source_colwise,
         D if D.ndim == 2 else D.view(m, n),
-        a_e5m2=e5m2["B"],
-        b_e5m2=e5m2["A"],
+        a_e5m2=b_fp8 == tex.DType.kFloat8E5M2,
+        b_e5m2=a_fp8 == tex.DType.kFloat8E5M2,
         alpha=alpha,
         beta=beta,
         bias=bias.contiguous() if bias is not None else None,
@@ -1501,13 +1509,18 @@ def te_generic_gemm_flydsl(
     ):
         raise FlyDSLUnsupportedError("FlyDSL GEMM does not support comm+GEMM overlap")
 
-    a_kind, _ = _classify_input(A)
-    b_kind, _ = _classify_input(B)
+    on_gfx1250 = get_device_compute_capability() == (12, 5)
+    if on_gfx1250 and isinstance(A, _MXFP8Storage) and isinstance(B, _MXFP8Storage):
+        # The common gfx1250 case, without _classify_input's per-call imports (an MXFP8Tensor is
+        # an MXFP8TensorStorage).
+        a_kind = b_kind = "mxfp8"
+    else:
+        a_kind, _ = _classify_input(A)
+        b_kind, _ = _classify_input(B)
 
     if transa and transb:
         raise FlyDSLUnsupportedError("FlyDSL GEMM does not support transa=True, transb=True (TT)")
 
-    on_gfx1250 = get_device_compute_capability() == (12, 5)
     if on_gfx1250 and (a_kind == "mxfp8" or b_kind == "mxfp8"):
         if a_kind != b_kind:
             raise ValueError("Mixed MXFP8 and non-MXFP8 FlyDSL GEMM inputs are not supported")
@@ -1521,13 +1534,7 @@ def te_generic_gemm_flydsl(
             raise FlyDSLUnsupportedError(
                 "FlyDSL GEMM fused GELU gradient (DGELU) is not implemented"
             )
-        output_dtypes = {
-            None: torch.float16,
-            tex.DType.kFloat16: torch.float16,
-            tex.DType.kBFloat16: torch.bfloat16,
-            tex.DType.kFloat32: torch.float32,
-        }
-        if output_dtype not in output_dtypes:
+        if output_dtype not in _GFX1250_OUTPUT_DTYPES:
             raise FlyDSLUnsupportedError(
                 f"FlyDSL MXFP8 supports FP16, BF16, or FP32 output, got {output_dtype}"
             )
@@ -1537,7 +1544,7 @@ def te_generic_gemm_flydsl(
             B,
             transb,
             D,
-            output_dtype=output_dtypes[output_dtype],
+            output_dtype=_GFX1250_OUTPUT_DTYPES[output_dtype],
             bias=bias,
             gelu=gelu,
             gelu_dtype=bias_type,

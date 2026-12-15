@@ -1122,15 +1122,17 @@ def mxfp8_matmul_gfx1250(
     gelu = gelu_input is not None
     if gelu and beta != 0.0:
         raise FlyDSLUnsupportedError("FlyDSL gfx1250 MXFP8 GELU needs beta == 0")
-    for name, t, numel in (("bias", bias, n), ("gelu_input", gelu_input, m * n)):
-        if t is not None and (
-            t.dtype not in OUT_KINDS or t.numel() != numel or not t.is_contiguous()
-        ):
-            raise FlyDSLUnsupportedError(
-                f"FlyDSL gfx1250 MXFP8 {name} must be a contiguous FP32, BF16 or FP16 tensor of"
-                f" {numel} elements"
-            )
-    d_ptr, a_ptr, b_ptr, sa_ptr, sb_ptr = (t.data_ptr() for t in (D, a, b, a_scale, b_scale))
+    if bias is not None or gelu:
+        for name, t, numel in (("bias", bias, n), ("gelu_input", gelu_input, m * n)):
+            if t is not None and (
+                t.dtype not in OUT_KINDS or t.numel() != numel or not t.is_contiguous()
+            ):
+                raise FlyDSLUnsupportedError(
+                    f"FlyDSL gfx1250 MXFP8 {name} must be a contiguous FP32, BF16 or FP16 tensor"
+                    f" of {numel} elements"
+                )
+    d_ptr, a_ptr, b_ptr = D.data_ptr(), a.data_ptr(), b.data_ptr()
+    sa_ptr, sb_ptr = a_scale.data_ptr(), b_scale.data_ptr()
     bias_ptr = bias.data_ptr() if bias is not None else d_ptr  # unused without bias / GELU
     aux_ptr = gelu_input.data_ptr() if gelu else d_ptr
     if (d_ptr | a_ptr | b_ptr | sa_ptr | sb_ptr | bias_ptr | aux_ptr) % 16:
@@ -1138,7 +1140,9 @@ def mxfp8_matmul_gfx1250(
             "FlyDSL gfx1250 MXFP8 needs 16-byte aligned operands, scales, bias and outputs"
         )
 
-    device = a.device.index if a.device.index is not None else torch.cuda.current_device()
+    device = a.device.index
+    if device is None:
+        device = torch.cuda.current_device()
     # A CU reservation (NVTE_EXT_MARGIN_SM) leaves the GEMM `cus` CUs, 0 meaning all of them.
     cus = reserved_cus(device) if stream is None else 0
     num_cus = cus or _num_cus(device)
