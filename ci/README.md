@@ -7,7 +7,7 @@ There are 5 executable scripts here:
 * `pytorch.sh` - install prerequisites and run tests/pytorch framework integration tests
 * `rocjitsu.sh` - run a small-shape subset of tests/cpp and tests/pytorch on gfx1250 (MI455X) emulated on the CPU, see [below](#gfx1250-emulation)
 * `run_queue.sh` - run the scripts above as one work queue spread across the GPUs of the box; this is what CI runs
-* `install_deps.sh` - install the packages the tests need into a plain Ubuntu 24.04 container; see [CI test environment](#ci-test-environment)
+* `install_deps.sh` - install the packages the tests need into a plain Ubuntu container; see [CI test environment](#ci-test-environment)
 
 The scripts return 0 in case of test success, and other values for testing errors. Logging is performed on standard output and error streams.
 
@@ -92,7 +92,7 @@ In CI, the `emu_tests` job of [`rocm-ci.yml`](../.github/workflows/rocm-ci.yml) 
 
 ## CI test environment
 
-The tests run in a plain Ubuntu 24.04 container set up by [`install_deps.sh`](install_deps.sh). Every version is in [`deps/pyproject.toml`](deps/pyproject.toml), and [`deps/uv.lock`](deps/uv.lock) pins each package's exact version and sha256. By default it installs PyTorch and JAX into one venv, `/opt/venv`. `--frameworks torch` or `--frameworks jax` installs one framework into its own venv, `/opt/venv-torch` or `/opt/venv-jax`; CI does that for each framework a job needs, so each suite runs without the other framework installed.
+The tests run in a plain Ubuntu container set up by [`install_deps.sh`](install_deps.sh). Every version is in [`deps/pyproject.toml`](deps/pyproject.toml), the base image's too, and [`deps/uv.lock`](deps/uv.lock) pins each package's exact version and sha256. By default it installs PyTorch and JAX into one venv, `/opt/venv`. `--frameworks torch` or `--frameworks jax` installs one framework into its own venv, `/opt/venv-torch` or `/opt/venv-jax`; CI does that for each framework a job needs, so each suite runs without the other framework installed.
 
 | File | What it is |
 |---|---|
@@ -104,11 +104,12 @@ The tests run in a plain Ubuntu 24.04 container set up by [`install_deps.sh`](in
 
 ### Set it up locally
 
-1. Start Ubuntu 24.04 with the GPUs and this repo:
+1. Start the base image with the GPUs and this repo:
    ```sh
+   base_image=$(sed -n 's/^base-image = "\(.*\)"$/\1/p' ci/deps/pyproject.toml)
    docker run -it --network=host --device=/dev/kfd --device=/dev/dri --shm-size=16G \
      --group-add $(getent group video | cut -d: -f3) --group-add $(getent group render | cut -d: -f3) \
-     -v "$PWD:/workspace" -w /workspace ubuntu:24.04
+     -v "$PWD:/workspace" -w /workspace "$base_image"
    ```
 2. Inside it, install PyTorch and JAX for this machine's GPU, and activate the venv:
    ```sh
