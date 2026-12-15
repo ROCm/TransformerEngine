@@ -106,11 +106,10 @@ Fp8TransposeKernel fp8_transpose_kernel(const bool rms, const DType itype, const
   return kernel;
 }
 
-// Sets the dynamic LDS of kernel and returns how many of its blocks of threads fit on a CU.
+// How many blocks of threads of kernel fit on a CU. HIP's default dynamic LDS limit is already the
+// maximum, so these kernels need no hipFuncSetAttribute.
 template <typename Kernel>
 int blocks_per_cu(const Kernel kernel, const int threads, const size_t smem) {
-  NVTE_CHECK_CUDA(hipFuncSetAttribute(reinterpret_cast<const void *>(kernel),
-                                      hipFuncAttributeMaxDynamicSharedMemorySize, smem));
   int blocks = 0;
   NVTE_CHECK_CUDA(hipOccupancyMaxActiveBlocksPerMultiprocessor(&blocks, kernel, threads, smem));
   return blocks;
