@@ -257,7 +257,10 @@ def test_split_reduce_scatter_overlaps(quantization, p2p, use_cublasmp):
     _run_gemm_with_overlap("RS", False, p2p, False, False, quantization, use_cublasmp)
 
 
-@pytest.mark.skipif(not bulk_available, reason="Bulk overlap is not supported on ROCm.")
+@pytest.mark.skipif(
+    not bulk_available,
+    reason="ROCm has bulk overlap only in the fused backend, tested in test_rocm_fused_overlap.py.",
+)
 @pytest.mark.parametrize(
     "comm_type, quantization, connections",
     [
