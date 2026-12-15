@@ -40,6 +40,14 @@ constexpr size_t SHUFFLE_SLICE = 16;
 static_assert(BAND_Y == BLOCK_SIZE, "A band must be one colwise scale block");
 static_assert(BAND_Y == WAVE_SIZE, "A lane per band row writes the rowwise scales");
 
+// Chunks per block in x: without columnwise output, a block's waves share their packed output rows
+// in LDS, so that they are 128 bytes wide; on gfx1250 B0, 64-byte stores reach about half the
+// write bandwidth. Wider blocks, and any with columnwise output, measured slower: they take LDS
+// from the other blocks on the WGP, whose loads and stores would overlap their compute.
+__host__ __device__ constexpr int block_chunks_x(const bool rowwise, const bool colwise) {
+  return rowwise && !colwise ? 2 : 1;
+}
+
 // Where the E8M0 scales of one direction go: scale (row, col) for col < valid_cols, at
 // row * stride + col or, with shuffle, at its compute_scale_shuffle_index within the padding.
 struct ScaleLayout {
@@ -84,29 +92,37 @@ __device__ __forceinline__ float bf16_bits_to_float(const uint32_t bits) {
 }
 #endif  // __GFX12__
 
-// Quantizes chunk (blockIdx.y, blockIdx.x) of the rows x cols BF16 input to the rowwise FP4 data,
-// rows x cols / 2 bytes, and the columnwise FP4 data of its transpose, cols x rows / 2 bytes.
+// Quantizes the block_chunks_x chunks from (blockIdx.y, block_chunks_x * blockIdx.x) of the rows x
+// cols BF16 input to the rowwise FP4 data, rows x cols / 2 bytes, and the columnwise FP4 data of
+// its transpose, cols x rows / 2 bytes. Wave j * WAVES + band quantizes that band of chunk j.
 template <bool ROWWISE, bool COLWISE, bool HADAMARD>
-__global__ void __launch_bounds__(THREADS_PER_CHUNK)
+__global__ void __launch_bounds__(block_chunks_x(ROWWISE, COLWISE) * THREADS_PER_CHUNK)
     quantize_mxfp4_tdm_kernel(const uint16_t *input, uint8_t *rowwise_fp4, uint8_t *colwise_fp4,
                               const ScaleLayout rowwise_scales, const ScaleLayout colwise_scales,
                               const uint32_t rows, const uint32_t cols, const bool shuffle_rowwise,
                               const bool shuffle_colwise) {
 #ifdef __GFX12__
-  __shared__ alignas(128) uint16_t in_sh[WAVES][BAND_Y][CHUNK_DIM_X];
-  __shared__ alignas(128) uint8_t rowwise_sh[ROWWISE ? WAVES : 1][BAND_BYTES];
-  __shared__ alignas(4) uint8_t rowwise_scale_sh[ROWWISE ? WAVES : 1][BAND_Y][SCALES_PER_ROW];
+  constexpr int BX        = block_chunks_x(ROWWISE, COLWISE);
+  constexpr int ROW_BYTES = BX * CHUNK_DIM_X / 2;  // of a packed row of the block
+  __shared__ alignas(128) uint16_t in_sh[BX * WAVES][BAND_Y][CHUNK_DIM_X];
+  // Row band `band` of the block, all BX chunks of it
+  __shared__ alignas(128) uint8_t rowwise_sh[ROWWISE ? WAVES : 1][BX * BAND_BYTES];
+  __shared__ alignas(16) uint8_t rowwise_scale_sh[ROWWISE ? WAVES : 1][BAND_Y]
+                                                 [BX * SCALES_PER_ROW];
   // The transpose of the chunk, so that its rows go out in CHUNK_DIM_Y / 2-byte segments.
   __shared__ alignas(128) uint8_t colwise_sh[COLWISE ? CHUNK_BYTES : 1];
   __shared__ alignas(4) uint8_t colwise_scale_sh[COLWISE ? CHUNK_DIM_X : 1][WAVES];
 
   const int wave = __builtin_amdgcn_readfirstlane(threadIdx.x / WAVE_SIZE);
+  const int cj   = wave / WAVES;
+  const int band = wave % WAVES;
   const int lane = threadIdx.x % WAVE_SIZE;
-  const uint32_t band_offset_Y  = blockIdx.y * CHUNK_DIM_Y + wave * BAND_Y;
-  const uint32_t chunk_offset_X = blockIdx.x * CHUNK_DIM_X;
-  // The columnwise stores need every wave at the barrier.
-  const bool active = band_offset_Y < rows;
-  if (!COLWISE && !active) {
+  const uint32_t band_offset_Y  = blockIdx.y * CHUNK_DIM_Y + band * BAND_Y;
+  const uint32_t block_offset_X = BX * blockIdx.x * CHUNK_DIM_X;
+  const uint32_t chunk_offset_X = block_offset_X + cj * CHUNK_DIM_X;
+  // The columnwise and shared rowwise stores need every wave at the barrier.
+  const bool active = band_offset_Y < rows && chunk_offset_X < cols;
+  if (!COLWISE && BX == 1 && !active) {
     return;
   }
   auto &in = in_sh[wave];
@@ -122,9 +138,9 @@ __global__ void __launch_bounds__(THREADS_PER_CHUNK)
     constexpr int ROWS_PER_STEP = WAVE_SIZE / LANES_PER_ROW;  // 4
     const int lane_offset_Y = lane / LANES_PER_ROW;
     const int lane_offset_X = (lane % LANES_PER_ROW) * ELEMS;
-    const int packed_X      = lane_offset_X / 2;
-    uint8_t *const out = rowwise_sh[wave];
-    auto &scales = rowwise_scale_sh[wave];
+    const int packed_X      = cj * CHUNK_DIM_X / 2 + lane_offset_X / 2;  // in the block's row
+    uint8_t *const out = rowwise_sh[band];
+    auto &scales = rowwise_scale_sh[band];
 #pragma unroll
     for (int step = 0; step < BAND_Y / ROWS_PER_STEP; step++) {
       const int y = step * ROWS_PER_STEP + lane_offset_Y;
@@ -145,37 +161,83 @@ __global__ void __launch_bounds__(THREADS_PER_CHUNK)
       const uint8_t e8m0 = block_scale<BLOCK_SIZE / ELEMS>(x, ELEMS, scale);
       const uint2 packed = make_uint2(cvt_8x_to_fp4(x, scale), cvt_8x_to_fp4(x + 8, scale));
       const int offset = shuffle_rowwise
-                             ? y / SHUFFLE_ROWS * (SHUFFLE_ROWS * CHUNK_DIM_X / 2) +
+                             ? y / SHUFFLE_ROWS * (SHUFFLE_ROWS * ROW_BYTES) +
                                    packed_X / SHUFFLE_SLICE * (SHUFFLE_ROWS * SHUFFLE_SLICE) +
                                    y % SHUFFLE_ROWS * SHUFFLE_SLICE + packed_X % SHUFFLE_SLICE
-                             : y * (CHUNK_DIM_X / 2) + packed_X;
+                             : y * ROW_BYTES + packed_X;
       *reinterpret_cast<uint2 *>(out + offset) = packed;
       if (lane % 2 == 0) {
-        scales[y][lane_offset_X / BLOCK_SIZE] = e8m0;
+        scales[y][(cj * CHUNK_DIM_X + lane_offset_X) / BLOCK_SIZE] = e8m0;
       }
     }
-    const uint32_t packed_cols = cols / 2;
-    if (shuffle_rowwise) {
-      tdm::store_2d(rowwise_fp4,
-                    *reinterpret_cast<uint8_t(*)[BAND_Y / SHUFFLE_ROWS]
-                                                [SHUFFLE_ROWS * CHUNK_DIM_X / 2]>(out),
-                    rows / SHUFFLE_ROWS, packed_cols * SHUFFLE_ROWS, packed_cols * SHUFFLE_ROWS,
-                    band_offset_Y / SHUFFLE_ROWS, chunk_offset_X / 2 * SHUFFLE_ROWS);
-    } else {
-      tdm::store_2d(rowwise_fp4, *reinterpret_cast<uint8_t(*)[BAND_Y][CHUNK_DIM_X / 2]>(out), rows,
-                    packed_cols, packed_cols, band_offset_Y, chunk_offset_X / 2);
-    }
-    // A lane per band row writes the row's scales.
-    const uint32_t row = band_offset_Y + lane;
-    const int first_scale = chunk_offset_X / BLOCK_SIZE;
-    if (row < rows) {
-      if (!rowwise_scales.shuffle) {
-        store_bytes(rowwise_scales.ptr + row * rowwise_scales.stride + first_scale, scales[lane],
-                    rowwise_scales.valid_cols - first_scale);
+    if constexpr (BX == 1) {
+      const uint32_t packed_cols = cols / 2;
+      if (shuffle_rowwise) {
+        tdm::store_2d(rowwise_fp4,
+                      *reinterpret_cast<uint8_t(*)[BAND_Y / SHUFFLE_ROWS]
+                                                  [SHUFFLE_ROWS * CHUNK_DIM_X / 2]>(out),
+                      rows / SHUFFLE_ROWS, packed_cols * SHUFFLE_ROWS, packed_cols * SHUFFLE_ROWS,
+                      band_offset_Y / SHUFFLE_ROWS, chunk_offset_X / 2 * SHUFFLE_ROWS);
       } else {
+        tdm::store_2d(rowwise_fp4, *reinterpret_cast<uint8_t(*)[BAND_Y][CHUNK_DIM_X / 2]>(out),
+                      rows, packed_cols, packed_cols, band_offset_Y, chunk_offset_X / 2);
+      }
+      // A lane per band row writes the row's scales.
+      const uint32_t row = band_offset_Y + lane;
+      const int first_scale = chunk_offset_X / BLOCK_SIZE;
+      if (row < rows) {
+        if (!rowwise_scales.shuffle) {
+          store_bytes(rowwise_scales.ptr + row * rowwise_scales.stride + first_scale,
+                      scales[lane], rowwise_scales.valid_cols - first_scale);
+        } else {
 #pragma unroll
-        for (int s = 0; s < SCALES_PER_ROW; s++) {
-          write_scale(rowwise_scales, row, first_scale + s, scales[lane][s]);
+          for (int s = 0; s < SCALES_PER_ROW; s++) {
+            write_scale(rowwise_scales, row, first_scale + s, scales[lane][s]);
+          }
+        }
+      }
+    }
+  }
+
+  if constexpr (BX > 1) {
+    // The BX waves of a row band store its rows, ROW_BYTES each: plain, BAND_Y / BX rows a wave;
+    // shuffled, a 16-row group a wave. A lane per row writes the scales: compact, the first wave
+    // all of them; shuffled, each wave those of its chunk.
+    static_assert(BX >= BAND_Y / SHUFFLE_ROWS, "A wave per 16-row group");
+    __syncthreads();
+    const uint8_t *const out   = rowwise_sh[band];
+    const uint32_t packed_cols = cols / 2;
+    if (band_offset_Y < rows) {
+      if (shuffle_rowwise) {
+        if (cj < BAND_Y / SHUFFLE_ROWS) {
+          tdm::store_2d(rowwise_fp4,
+                        *reinterpret_cast<const uint8_t(*)[1][SHUFFLE_ROWS * ROW_BYTES]>(
+                            out + cj * SHUFFLE_ROWS * ROW_BYTES),
+                        rows / SHUFFLE_ROWS, packed_cols * SHUFFLE_ROWS, packed_cols * SHUFFLE_ROWS,
+                        band_offset_Y / SHUFFLE_ROWS + cj, block_offset_X / 2 * SHUFFLE_ROWS);
+        }
+      } else {
+        constexpr int OUT_ROWS = BAND_Y / BX;
+        tdm::store_2d(rowwise_fp4,
+                      *reinterpret_cast<const uint8_t(*)[OUT_ROWS][ROW_BYTES]>(
+                          out + cj * OUT_ROWS * ROW_BYTES),
+                      rows, packed_cols, packed_cols, band_offset_Y + cj * OUT_ROWS,
+                      block_offset_X / 2);
+      }
+      const uint32_t row    = band_offset_Y + lane;
+      const int first_scale = block_offset_X / BLOCK_SIZE;
+      const auto &scales    = rowwise_scale_sh[band][lane];
+      if (row < rows && chunk_offset_X < cols) {
+        if (!rowwise_scales.shuffle) {
+          if (cj == 0) {
+            store_bytes(rowwise_scales.ptr + row * rowwise_scales.stride + first_scale, scales,
+                        rowwise_scales.valid_cols - first_scale);
+          }
+        } else {
+#pragma unroll
+          for (int s = cj * SCALES_PER_ROW; s < (cj + 1) * SCALES_PER_ROW; s++) {
+            write_scale(rowwise_scales, row, first_scale + s, scales[s]);
+          }
         }
       }
     }
@@ -280,7 +342,8 @@ bool quantize_tdm(const Tensor &input, Tensor *output, const bool use_hadamard,
                 colwise ? output->columnwise_data.dptr : nullptr})) {
     return false;
   }
-  const dim3 grid(DIVUP(cols, CHUNK_DIM_X), DIVUP(rows, CHUNK_DIM_Y));
+  const int chunks_x = block_chunks_x(rowwise, colwise);
+  const dim3 grid(DIVUP(cols, chunks_x * CHUNK_DIM_X), DIVUP(rows, CHUNK_DIM_Y));
   TRANSFORMER_ENGINE_SWITCH_CONDITION(
       use_hadamard, HADAMARD,
       TRANSFORMER_ENGINE_SWITCH_CONDITION(
@@ -288,7 +351,7 @@ bool quantize_tdm(const Tensor &input, Tensor *output, const bool use_hadamard,
           TRANSFORMER_ENGINE_SWITCH_CONDITION(
               colwise, COLWISE,
               quantize_mxfp4_tdm_kernel<ROWWISE, COLWISE, HADAMARD>
-              <<<grid, THREADS_PER_CHUNK, 0, stream>>>(
+              <<<grid, chunks_x * THREADS_PER_CHUNK, 0, stream>>>(
                   reinterpret_cast<const uint16_t *>(input.data.dptr),
                   reinterpret_cast<uint8_t *>(output->data.dptr),
                   reinterpret_cast<uint8_t *>(output->columnwise_data.dptr), rowwise_scales,

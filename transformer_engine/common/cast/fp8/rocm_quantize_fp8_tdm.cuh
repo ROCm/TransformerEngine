@@ -26,6 +26,7 @@ namespace fp8 {
 namespace tdm_kernel {
 
 using common::use_tdm;
+using common::wide_tdm_blocks;
 
 constexpr size_t CHUNK_DIM_Y       = 128;
 constexpr size_t CHUNK_DIM_X       = 128;
@@ -55,12 +56,29 @@ using common::cvt_4x_to_fp8;
 using common::cvt_from_float;
 #endif  // __GFX12__
 
-// Quantizes chunk (chunk_Y, chunk_X) of a rows x cols tensor into output and, with TRANSPOSE, into
-// its cols x rows transpose output_t. The input holds the first in_rows rows; the rest are zero.
-// Writes the chunk's dbias partials to row chunk_Y of dbias_workspace and raises the amax at its
-// rocm_amax_target.
+// Chunks per block in x and in y (with a transpose): with WIDE (gfx1250 B0), a block's waves share
+// their output tiles in LDS, so that its output rows and transposed rows are 256 bytes, which B0
+// stores at about twice the bandwidth of 128-byte ones. DACT's second input and 32-bit inputs leave
+// no LDS for that. Activations keep 128-byte transposed rows: a 2x2 block fills a WGP's LDS, so no
+// other block's loads and stores overlap their compute.
+__host__ __device__ constexpr size_t block_chunks_x(const bool wide, const bool is_dact,
+                                                    const size_t itype_size) {
+  return !wide || is_dact || itype_size > 2 ? 1 : 2;
+}
+__host__ __device__ constexpr size_t block_chunks_y(const bool wide, const bool is_dact,
+                                                    const bool is_act, const size_t itype_size,
+                                                    const bool transpose) {
+  return transpose && !is_act ? block_chunks_x(wide, is_dact, itype_size) : 1;
+}
+
+// Quantizes the BY x BX chunks from (chunk_Y, chunk_X) of a rows x cols tensor into output and,
+// with TRANSPOSE, into its cols x rows transpose output_t. The input holds the first in_rows rows;
+// the rest are zero. Writes the dbias partials of chunk row chunk_Y + i to row chunk_Y + i of
+// dbias_workspace and raises the amax at the block's rocm_amax_target. Wave
+// (i * BX + j) * WAVES + band quantizes that band of chunk (chunk_Y + i, chunk_X + j).
 template <bool IS_DBIAS, bool IS_DACT, bool IS_ACT, typename ParamOP,
-          float (*OP)(float, const ParamOP &), bool TRANSPOSE, typename IType, typename OType>
+          float (*OP)(float, const ParamOP &), bool TRANSPOSE, typename IType, typename OType,
+          size_t BY = 1, size_t BX = 1>
 __device__ __forceinline__ void quantize_chunk(const IType *input, const IType *act_input,
                                                OType *output, OType *output_t, const float scale,
                                                float *amax_ptr, float *amax_slots,
@@ -68,29 +86,41 @@ __device__ __forceinline__ void quantize_chunk(const IType *input, const IType *
                                                const size_t rows, const size_t cols,
                                                const size_t chunk_Y, const size_t chunk_X) {
 #ifdef __GFX12__
-  constexpr bool FUSED = IS_DBIAS || IS_DACT || IS_ACT;
-  __shared__ alignas(128) band_t<IType> in_sh[WAVES];
+  constexpr bool FUSED       = IS_DBIAS || IS_DACT || IS_ACT;
+  constexpr size_t BLOCK_WAVES = BY * BX * WAVES;
+  constexpr size_t OUT_COLS    = BX * CHUNK_DIM_X;
+  constexpr size_t T_COLS      = BY * CHUNK_DIM_Y;
+  // Transposed rows of a chunk column per wave storing them
+  constexpr size_t T_ROWS = CHUNK_DIM_X / (BY * WAVES);
+  static_assert(BY * BX == 1 || !IS_DACT, "DACT leaves no LDS for shared tiles");
+  static_assert(TRANSPOSE || BY == 1, "Only the transpose spans chunk rows");
+  __shared__ alignas(128) band_t<IType> in_sh[BLOCK_WAVES];
   __shared__ alignas(128)
       IType act_sh[IS_DACT ? WAVES : 1][IS_DACT ? BAND_Y : 1][IS_DACT ? CHUNK_DIM_X : 1];
-  __shared__ alignas(128) band_t<OType> out_sh[WAVES];
-  // Wave w stores rows [w * BAND_Y, (w + 1) * BAND_Y) of the transposed chunk. TDM stores read LDS
-  // densely.
-  __shared__ alignas(128) OType t_sh[TRANSPOSE ? WAVES : 1][BAND_Y][CHUNK_DIM_Y];
+  // Row band (i, band) of the block, all BX chunks of it
+  __shared__ alignas(128) OType out_sh[BY * WAVES][BAND_Y][OUT_COLS];
+  // The transpose of chunk column j, all BY chunks of it. TDM stores read LDS densely.
+  __shared__ alignas(128) OType t_sh[TRANSPOSE ? BX : 1][TRANSPOSE ? CHUNK_DIM_X : 1][T_COLS];
 
   const int wave          = __builtin_amdgcn_readfirstlane(threadIdx.x / WAVE_SIZE);
+  const int chunk         = wave / WAVES;
+  const int ci            = chunk / BX;
+  const int cj            = chunk % BX;
+  const int band          = wave % WAVES;
   const int lane          = threadIdx.x % WAVE_SIZE;
   const int lane_offset_X = lane * COLS_PER_LANE;
-  const size_t chunk_offset_Y = chunk_Y * CHUNK_DIM_Y;
-  const size_t chunk_offset_X = chunk_X * CHUNK_DIM_X;
-  const size_t band_offset_Y  = chunk_offset_Y + wave * BAND_Y;
+  const size_t block_offset_Y = chunk_Y * CHUNK_DIM_Y;
+  const size_t block_offset_X = chunk_X * CHUNK_DIM_X;
+  const size_t chunk_offset_X = block_offset_X + cj * CHUNK_DIM_X;
+  const size_t band_offset_Y  = block_offset_Y + ci * CHUNK_DIM_Y + band * BAND_Y;
   auto &in  = in_sh[wave];
-  auto &out = out_sh[wave];
+  auto &out = out_sh[ci * WAVES + band];
   // Out-of-bounds elements are zero in LDS and every activation (or derivative times a zero
   // gradient) keeps them zero, so they leave the amax and dbias unchanged.
   float amax = 0;
   float partial_dbias[COLS_PER_LANE] = {};
 
-  if (band_offset_Y < rows) {
+  if (band_offset_Y < rows && chunk_offset_X < cols) {
     tdm::load_2d(in, input, in_rows, cols, cols, band_offset_Y, chunk_offset_X);
     if constexpr (IS_DACT) {
       tdm::load_2d(act_sh[wave], act_input, in_rows, cols, cols, band_offset_Y, chunk_offset_X);
@@ -132,13 +162,16 @@ __device__ __forceinline__ void quantize_chunk(const IType *input, const IType *
         }
         packed[i] = cvt_4x_to_fp8<OType, !FUSED>(elt[0] * scale, elt[1] * scale, elt[2] * scale,
                                                  elt[3] * scale);
-        *reinterpret_cast<uint32_t *>(&out[y][lane_offset_X]) = packed[i];
+        *reinterpret_cast<uint32_t *>(&out[y][cj * CHUNK_DIM_X + lane_offset_X]) = packed[i];
       }
       if constexpr (TRANSPOSE) {
-        tdm::store_transposed_quad(t_sh, packed, lane_offset_X, wave * BAND_Y + quad * 4);
+        tdm::store_transposed_quad(t_sh, packed, cj * CHUNK_DIM_X + lane_offset_X,
+                                   ci * CHUNK_DIM_Y + band * BAND_Y + quad * 4);
       }
     }
-    tdm::store_2d(output, out, rows, cols, cols, band_offset_Y, chunk_offset_X);
+    if constexpr (BX == 1) {
+      tdm::store_2d(output, out, rows, cols, cols, band_offset_Y, chunk_offset_X);
+    }
   }
 
   // Every wave leaves its column sums and amax in its consumed in_sh band.
@@ -159,29 +192,47 @@ __device__ __forceinline__ void quantize_chunk(const IType *input, const IType *
     }
   }
   __syncthreads();
+  if constexpr (BX > 1) {
+    // The BX waves of a row band each store BAND_Y / BX of its rows, all OUT_COLS columns.
+    constexpr size_t OUT_ROWS = BAND_Y / BX;
+    const size_t row = band_offset_Y + cj * OUT_ROWS;
+    if (row < rows) {
+      tdm::store_2d(output,
+                    *reinterpret_cast<const OType(*)[OUT_ROWS][OUT_COLS]>(out[cj * OUT_ROWS]),
+                    rows, cols, cols, row, block_offset_X);
+    }
+  }
   if constexpr (TRANSPOSE) {
-    // Rows past the tensor's are garbage in t_sh but outside the transpose's columns.
-    const size_t t_offset_Y = chunk_offset_X + wave * BAND_Y;
+    // The BY * WAVES waves of chunk column cj each store T_ROWS of its transposed rows. Rows past
+    // the tensor's are garbage in t_sh but outside the transpose's columns.
+    const size_t t_row = ci * WAVES + band;
+    const size_t t_offset_Y = chunk_offset_X + t_row * T_ROWS;
     if (t_offset_Y < cols) {
-      tdm::store_2d(output_t, t_sh[wave], cols, rows, rows, t_offset_Y, chunk_offset_Y);
+      tdm::store_2d(output_t,
+                    *reinterpret_cast<const OType(*)[T_ROWS][T_COLS]>(t_sh[cj][t_row * T_ROWS]),
+                    cols, rows, rows, t_offset_Y, block_offset_Y);
     }
   }
   if constexpr (IS_DBIAS) {
-    const size_t col = chunk_offset_X + threadIdx.x;
-    if (col < cols) {
+    // A thread per column of each chunk
+    const int t_chunk = threadIdx.x / CHUNK_DIM_X;
+    const int t_col   = threadIdx.x % CHUNK_DIM_X;
+    const size_t chunk_row = chunk_Y + t_chunk / BX;
+    const size_t col       = block_offset_X + (t_chunk % BX) * CHUNK_DIM_X + t_col;
+    if (chunk_row * CHUNK_DIM_Y < rows && col < cols) {
       float dbias = 0;
 #pragma unroll
       for (int w = 0; w < WAVES; w++) {
-        dbias += reinterpret_cast<const float *>(in_sh[w])[threadIdx.x];
+        dbias += reinterpret_cast<const float *>(in_sh[t_chunk * WAVES + w])[t_col];
       }
-      dbias_workspace[chunk_Y * cols + col] = dbias;
+      dbias_workspace[chunk_row * cols + col] = dbias;
     }
   }
 
   if (amax_ptr != nullptr && threadIdx.x == 0) {
     float block_amax = 0;
 #pragma unroll
-    for (int w = 0; w < WAVES; w++) {
+    for (int w = 0; w < BLOCK_WAVES; w++) {
       block_amax = fmaxf(block_amax, reinterpret_cast<const float *>(in_sh[w])[CHUNK_DIM_X]);
     }
     rocm_raise_amax(amax_ptr, amax_slots, blockIdx.y * gridDim.x + blockIdx.x, block_amax);
@@ -191,20 +242,25 @@ __device__ __forceinline__ void quantize_chunk(const IType *input, const IType *
 }
 
 template <bool IS_DBIAS, bool IS_DACT, bool IS_ACT, typename ParamOP,
-          float (*OP)(float, const ParamOP &), bool TRANSPOSE, typename IType, typename OType>
-__global__ void __launch_bounds__(THREADS_PER_CHUNK)
+          float (*OP)(float, const ParamOP &), bool TRANSPOSE, typename IType, typename OType,
+          bool WIDE>
+__global__ void __launch_bounds__((block_chunks_y(WIDE, IS_DACT, IS_ACT, sizeof(IType), TRANSPOSE) *
+                                   block_chunks_x(WIDE, IS_DACT, sizeof(IType)) *
+                                   THREADS_PER_CHUNK))
     quantize_fp8_tdm_kernel(const IType *input, const IType *act_input, OType *output,
                             OType *output_t, const float *noop, const float *scale_ptr,
                             float *amax_ptr, float *amax_slots, float *scale_inv_ptr,
                             float *dbias_workspace, const size_t rows, const size_t cols) {
+  constexpr size_t BY = block_chunks_y(WIDE, IS_DACT, IS_ACT, sizeof(IType), TRANSPOSE);
+  constexpr size_t BX = block_chunks_x(WIDE, IS_DACT, sizeof(IType));
   // The launcher leaves fused quantizations with a noop flag to the generic kernels.
   if (noop != nullptr && noop[0] == 1.0f) {
     return;
   }
   const float scale = scale_ptr != nullptr ? *scale_ptr : 1.0f;
-  quantize_chunk<IS_DBIAS, IS_DACT, IS_ACT, ParamOP, OP, TRANSPOSE, IType, OType>(
+  quantize_chunk<IS_DBIAS, IS_DACT, IS_ACT, ParamOP, OP, TRANSPOSE, IType, OType, BY, BX>(
       input, act_input, output, output_t, scale, amax_ptr, amax_slots, dbias_workspace, rows, rows,
-      cols, blockIdx.y, blockIdx.x);
+      cols, BY * blockIdx.y, BX * blockIdx.x);
   if (blockIdx.x == 0 && blockIdx.y == 0 && threadIdx.x == 0 && scale_inv_ptr != nullptr) {
     *scale_inv_ptr = __frcp_rn(scale);
   }
@@ -220,14 +276,17 @@ struct MultiCastTransposeArgs {
   uint32_t in_rows[MULTI_MAX_TENSORS];
   uint32_t rows[MULTI_MAX_TENSORS];
   uint32_t cols[MULTI_MAX_TENSORS];
-  // Tensor t owns chunk rows [first_chunk_Y[t], first_chunk_Y[t + 1]).
+  // Tensor t owns the block rows [first_chunk_Y[t], first_chunk_Y[t + 1]) of the grid.
   uint32_t first_chunk_Y[MULTI_MAX_TENSORS + 1];
   int num_tensors;
 };
 
-template <typename IType, typename OType>
-__global__ void __launch_bounds__(THREADS_PER_CHUNK)
+template <typename IType, typename OType, bool WIDE>
+__global__ void __launch_bounds__((block_chunks_y(WIDE, false, false, sizeof(IType), true) *
+                                   block_chunks_x(WIDE, false, sizeof(IType)) * THREADS_PER_CHUNK))
     multi_cast_transpose_fp8_tdm_kernel(const MultiCastTransposeArgs args) {
+  constexpr size_t BY = block_chunks_y(WIDE, false, false, sizeof(IType), true);
+  constexpr size_t BX = block_chunks_x(WIDE, false, sizeof(IType));
   int t  = 0;
   int hi = args.num_tensors - 1;
   while (t < hi) {
@@ -239,15 +298,15 @@ __global__ void __launch_bounds__(THREADS_PER_CHUNK)
     }
   }
   const size_t cols    = args.cols[t];
-  const size_t chunk_Y = blockIdx.y - args.first_chunk_Y[t];
-  if (blockIdx.x * CHUNK_DIM_X >= cols) {
+  const size_t chunk_Y = BY * (blockIdx.y - args.first_chunk_Y[t]);
+  if (BX * blockIdx.x * CHUNK_DIM_X >= cols) {
     return;
   }
   const float scale = args.scale[t] != nullptr ? *args.scale[t] : 1.0f;
-  quantize_chunk<false, false, false, Empty, nullptr, true, IType, OType>(
+  quantize_chunk<false, false, false, Empty, nullptr, true, IType, OType, BY, BX>(
       static_cast<const IType *>(args.input[t]), nullptr, static_cast<OType *>(args.output[t]),
       static_cast<OType *>(args.output_t[t]), scale, args.amax[t], nullptr, nullptr,
-      args.in_rows[t], args.rows[t], cols, chunk_Y, blockIdx.x);
+      args.in_rows[t], args.rows[t], cols, chunk_Y, BX * blockIdx.x);
   if (chunk_Y == 0 && blockIdx.x == 0 && threadIdx.x == 0 && args.scale_inv[t] != nullptr) {
     *args.scale_inv[t] = __frcp_rn(scale);
   }
@@ -818,7 +877,11 @@ bool quantize_tdm(const Tensor &input, const Tensor *act_input, const Tensor *no
   const float *const noop_ptr =
       has_noop ? reinterpret_cast<const float *>(noop->data.dptr) : nullptr;
   float *const amax = reinterpret_cast<float *>(output->amax.dptr);
-  const dim3 grid(DIVUP(cols, CHUNK_DIM_X), chunks_Y);
+  const size_t itype_size = typeToSize(input.dtype());
+  const bool wide = wide_tdm_blocks();
+  const dim3 grid(DIVUP(cols, block_chunks_x(wide, IS_DACT, itype_size) * CHUNK_DIM_X),
+                  DIVUP(rows, block_chunks_y(wide, IS_DACT, IS_ACT, itype_size, transpose) *
+                                  CHUNK_DIM_Y));
   float *const amax_slots = amax != nullptr ? rocm_amax_slots(grid.x * grid.y, stream) : nullptr;
   TRANSFORMER_ENGINE_TYPE_SWITCH_NON_FP8ONLY(
       input.dtype(), IType,
@@ -826,15 +889,21 @@ bool quantize_tdm(const Tensor &input, const Tensor *act_input, const Tensor *no
           output->dtype(), OType,
           TRANSFORMER_ENGINE_SWITCH_CONDITION(
               transpose, TRANSPOSE,
-              quantize_fp8_tdm_kernel<IS_DBIAS, IS_DACT, IS_ACT, ParamOP, OP, TRANSPOSE, IType,
-                                      OType><<<grid, THREADS_PER_CHUNK, 0, stream>>>(
-                  reinterpret_cast<const IType *>(input.data.dptr),
-                  IS_DACT ? reinterpret_cast<const IType *>(act_input->data.dptr) : nullptr,
-                  reinterpret_cast<OType *>(output->data.dptr),
-                  reinterpret_cast<OType *>(output->columnwise_data.dptr), noop_ptr,
-                  reinterpret_cast<const float *>(output->scale.dptr), amax, amax_slots,
-                  reinterpret_cast<float *>(output->scale_inv.dptr), workspace_ptr, rows,
-                  cols);)));  // NOLINT(*)
+              TRANSFORMER_ENGINE_SWITCH_CONDITION(
+                  wide, WIDE,
+                  quantize_fp8_tdm_kernel<IS_DBIAS, IS_DACT, IS_ACT, ParamOP, OP, TRANSPOSE, IType,
+                                          OType, WIDE>
+                  <<<grid,
+                     block_chunks_y(WIDE, IS_DACT, IS_ACT, sizeof(IType), TRANSPOSE) *
+                         block_chunks_x(WIDE, IS_DACT, sizeof(IType)) * THREADS_PER_CHUNK,
+                     0, stream>>>(
+                      reinterpret_cast<const IType *>(input.data.dptr),
+                      IS_DACT ? reinterpret_cast<const IType *>(act_input->data.dptr) : nullptr,
+                      reinterpret_cast<OType *>(output->data.dptr),
+                      reinterpret_cast<OType *>(output->columnwise_data.dptr), noop_ptr,
+                      reinterpret_cast<const float *>(output->scale.dptr), amax, amax_slots,
+                      reinterpret_cast<float *>(output->scale_inv.dptr), workspace_ptr, rows,
+                      cols);))));  // NOLINT(*)
   NVTE_CHECK_CUDA(hipGetLastError());
   if (amax_slots != nullptr) {
     rocm_amax_finalize(amax_slots, amax, noop_ptr, stream);
@@ -868,8 +937,12 @@ bool multi_cast_transpose_tdm(const std::vector<Tensor *> &input_list,
       return false;
     }
   }
+  const bool wide = wide_tdm_blocks();
   for (size_t first = 0; first < num_tensors; first += MULTI_MAX_TENSORS) {
     const size_t count = std::min(num_tensors - first, MULTI_MAX_TENSORS);
+    const size_t itype_size = typeToSize(input_list[0]->dtype());
+    const size_t block_rows = block_chunks_y(wide, false, false, itype_size, true) * CHUNK_DIM_Y;
+    const size_t block_cols = block_chunks_x(wide, false, itype_size) * CHUNK_DIM_X;
     MultiCastTransposeArgs args;
     args.num_tensors = count;
     args.first_chunk_Y[0] = 0;
@@ -888,8 +961,8 @@ bool multi_cast_transpose_tdm(const std::vector<Tensor *> &input_list,
       args.in_rows[j] = valid_num_rows != nullptr ? valid_num_rows[first + j] : rows;
       args.rows[j] = rows;
       args.cols[j] = cols;
-      args.first_chunk_Y[j + 1] = args.first_chunk_Y[j] + DIVUP(rows, CHUNK_DIM_Y);
-      chunks_X = std::max(chunks_X, DIVUP(cols, CHUNK_DIM_X));
+      args.first_chunk_Y[j + 1] = args.first_chunk_Y[j] + DIVUP(rows, block_rows);
+      chunks_X = std::max(chunks_X, DIVUP(cols, block_cols));
     }
     if (args.first_chunk_Y[count] == 0 || chunks_X == 0) {
       continue;
@@ -899,8 +972,13 @@ bool multi_cast_transpose_tdm(const std::vector<Tensor *> &input_list,
         input_list[0]->dtype(), IType,
         TRANSFORMER_ENGINE_TYPE_SWITCH_FP8ONLY(
             output_list[0]->dtype(), OType,
-            multi_cast_transpose_fp8_tdm_kernel<IType, OType>
-            <<<grid, THREADS_PER_CHUNK, 0, stream>>>(args);));  // NOLINT(*)
+            TRANSFORMER_ENGINE_SWITCH_CONDITION(
+                wide, WIDE,
+                multi_cast_transpose_fp8_tdm_kernel<IType, OType, WIDE>
+                <<<grid,
+                   block_chunks_y(WIDE, false, false, sizeof(IType), true) *
+                       block_chunks_x(WIDE, false, sizeof(IType)) * THREADS_PER_CHUNK,
+                   0, stream>>>(args);)));  // NOLINT(*)
     NVTE_CHECK_CUDA(hipGetLastError());
   }
   return true;

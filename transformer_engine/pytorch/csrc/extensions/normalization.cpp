@@ -8,6 +8,9 @@
 
 #include "../extensions.h"
 #include "common/util/system.h"
+#ifdef USE_ROCM
+#include "common/util/cuda_runtime.h"
+#endif
 #include "pybind.h"
 #include "util.h"
 
@@ -148,15 +151,18 @@ std::vector<py::object> layernorm_fwd(py::handle input, py::handle weight, Maybe
       impl =
           quantizer_cpp->optimize_for_gemm ? Impl::FUSED_NORM_QUANT_UNSWIZZLED : Impl::FULLY_FUSED;
     }
+#else
+    // The gfx1250 kernel quantizes 1D blocks as it normalizes
+    if (out.is_none() && !mxfp8_quantizer_cpp->with_2d_quantization &&
+        nvte_norm_fwd_mxfp8_fused_supported(input_nvte.data(), weight_nvte.data())) {
+      impl = Impl::FULLY_FUSED;
+    }
 #endif
   } else if (detail::IsFloat8CurrentScalingQuantizers(quantizer.ptr()) &&
              !transformer_engine::getenv<bool>("NVTE_NORM_FWD_USE_CUDNN")) {
     auto fp8_quantizer_cpp = dynamic_cast<Float8CurrentScalingQuantizer *>(quantizer_cpp.get());
     NVTE_CHECK(fp8_quantizer_cpp != nullptr, "Could not cast to FP8 current scaling quantizer");
     impl = Impl::FUSED_NORM_AMAX_FP8;
-#ifdef USE_ROCM
-  }
-#else
   } else if (detail::IsNVFP4Quantizers(quantizer.ptr())) {
     auto nvfp4_quantizer_cpp = dynamic_cast<NVFP4Quantizer *>(quantizer_cpp.get());
     NVTE_CHECK(nvfp4_quantizer_cpp != nullptr, "Could not cast to NVFP4 quantizer");
@@ -172,11 +178,17 @@ std::vector<py::object> layernorm_fwd(py::handle input, py::handle weight, Maybe
       impl = Impl::FUSED_NORM_AMAX_NVFP4;
     }
   }
-  #endif
 
   // Output tensor
   TensorWrapper out_nvte;
   if (out.is_none()) {
+#ifdef USE_ROCM
+    // Only the gfx1250 MXFP8 kernel writes GEMM swizzled scales
+    if (impl == Impl::FULLY_FUSED &&
+        (!IsMXFP8Quantizers(quantizer.ptr()) || transformer_engine::cuda::sm_arch() != 125)) {
+      quantizer_cpp->optimize_for_gemm = false;
+    }
+#endif
     std::tie(out_nvte, out) = quantizer_cpp->create_tensor(shape, out_dtype);
   } else {
     std::tie(out_nvte, out) = quantizer_cpp->convert_and_update_tensor(out);
@@ -205,14 +217,12 @@ std::vector<py::object> layernorm_fwd(py::handle input, py::handle weight, Maybe
           fp8_quantizer_cpp->create_unquantized_tensor_with_amax(shape, out_dtype);
       kernel_out_nvte = &intermediate_out_nvte;
     } break;
-#ifndef USE_ROCM
     case Impl::FUSED_NORM_AMAX_NVFP4: {
       auto nvfp4_quantizer_cpp = static_cast<NVFP4Quantizer *>(quantizer_cpp.get());
       std::tie(intermediate_out_nvte, unquantized_out) =
           nvfp4_quantizer_cpp->create_unquantized_tensor_with_amax(out_nvte, out_dtype);
       kernel_out_nvte = &intermediate_out_nvte;
     } break;
-#endif
     default: {
     }
   }
@@ -258,12 +268,10 @@ std::vector<py::object> layernorm_fwd(py::handle input, py::handle weight, Maybe
       auto fp8_quantizer_cpp = static_cast<Float8CurrentScalingQuantizer *>(quantizer_cpp.get());
       fp8_quantizer_cpp->quantize_with_amax(intermediate_out_nvte, out_nvte, amax_buf);
     } break;
-#ifndef USE_ROCM
     case Impl::FUSED_NORM_AMAX_NVFP4: {
       auto nvfp4_quantizer_cpp = static_cast<NVFP4Quantizer *>(quantizer_cpp.get());
       nvfp4_quantizer_cpp->quantize_with_amax(intermediate_out_nvte, out_nvte);
     } break;
-#endif
     default: {
     }
   }
@@ -410,7 +418,8 @@ std::vector<py::object> rmsnorm_fwd(const py::handle &input, const py::handle &w
 #ifdef USE_ROCM
       // ROCm's fused RMSNorm + MXFP8 kernel writes compact scales, the layout the gfx950 GEMM
       // reads. A caller-provided output keeps the unfused path, whatever its scale layout.
-      if (out.is_none()) {
+      // gfx1250 does not use that kernel; it fuses below or quantizes into pre-swizzled scales.
+      if (out.is_none() && transformer_engine::cuda::sm_arch() != 125) {
         quantizer_cpp->optimize_for_gemm = false;
         impl = Impl::FULLY_FUSED;
       }
@@ -421,14 +430,18 @@ std::vector<py::object> rmsnorm_fwd(const py::handle &input, const py::handle &w
                                                            : Impl::FULLY_FUSED;
 #endif
     }
+#ifdef USE_ROCM
+    // The gfx1250 kernel quantizes 1D blocks as it normalizes
+    if (out.is_none() && !mxfp8_quantizer_cpp->with_2d_quantization &&
+        nvte_norm_fwd_mxfp8_fused_supported(input_nvte.data(), weight_nvte.data())) {
+      impl = Impl::FULLY_FUSED;
+    }
+#endif
   } else if (detail::IsFloat8CurrentScalingQuantizers(quantizer.ptr()) &&
              !transformer_engine::getenv<bool>("NVTE_NORM_FWD_USE_CUDNN")) {
     auto fp8_quantizer_cpp = dynamic_cast<Float8CurrentScalingQuantizer *>(quantizer_cpp.get());
     NVTE_CHECK(fp8_quantizer_cpp != nullptr, "Could not cast to FP8 current scaling quantizer");
     impl = Impl::FUSED_NORM_AMAX_FP8;
-#ifdef USE_ROCM
-  }
-#else
   } else if (detail::IsNVFP4Quantizers(quantizer.ptr())) {
     auto nvfp4_quantizer_cpp = dynamic_cast<NVFP4Quantizer *>(quantizer_cpp.get());
     NVTE_CHECK(nvfp4_quantizer_cpp != nullptr, "Could not cast to NVFP4 quantizer");
@@ -444,7 +457,6 @@ std::vector<py::object> rmsnorm_fwd(const py::handle &input, const py::handle &w
       impl = Impl::FUSED_NORM_AMAX_NVFP4;
     }
   }
-#endif
 
   // Output tensor
   TensorWrapper out_nvte;
@@ -477,14 +489,12 @@ std::vector<py::object> rmsnorm_fwd(const py::handle &input, const py::handle &w
           fp8_quantizer_cpp->create_unquantized_tensor_with_amax(shape, out_dtype);
       kernel_out_nvte = &intermediate_out_nvte;
     } break;
-#ifndef USE_ROCM
     case Impl::FUSED_NORM_AMAX_NVFP4: {
       auto nvfp4_quantizer_cpp = static_cast<NVFP4Quantizer *>(quantizer_cpp.get());
       std::tie(intermediate_out_nvte, unquantized_out) =
           nvfp4_quantizer_cpp->create_unquantized_tensor_with_amax(out_nvte, out_dtype);
       kernel_out_nvte = &intermediate_out_nvte;
     } break;
-#endif
     default: {
     }
   }
@@ -528,12 +538,10 @@ std::vector<py::object> rmsnorm_fwd(const py::handle &input, const py::handle &w
       auto fp8_quantizer_cpp = static_cast<Float8CurrentScalingQuantizer *>(quantizer_cpp.get());
       fp8_quantizer_cpp->quantize_with_amax(intermediate_out_nvte, out_nvte, amax_buf);
     } break;
-#ifndef USE_ROCM
     case Impl::FUSED_NORM_AMAX_NVFP4: {
       auto nvfp4_quantizer_cpp = static_cast<NVFP4Quantizer *>(quantizer_cpp.get());
       nvfp4_quantizer_cpp->quantize_with_amax(intermediate_out_nvte, out_nvte);
     } break;
-#endif
     default: {
     }
   }
