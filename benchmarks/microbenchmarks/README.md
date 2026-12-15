@@ -58,8 +58,8 @@ launch order; other kernels such as quantization are left out), so a backend tha
 to another one or a kernel pick that changed between runs or versions shows up in the data:
 
 - hipBLASLt: Tensile names cut after the tile and matrix-instruction sizes, plus a
-  `~<crc32>` of the full name (`Cijk_..._MT256x128x64_MI16x16x1~43f075eb`); rocRoller names
-  (`RR_GEMM_*`) in full.
+  `~<crc32>` of the full name (`Cijk_..._MT256x128x64_MI16x16x1~43f075eb`); hand-written
+  kernels (`Custom_Cijk_*`) and rocRoller names (`RR_GEMM_*`) in full.
 - Triton: autotuned kernels with the config they picked, e.g.
   `matmul_kernel[128x256x32 GROUP_SIZE_M=4 waves_per_eu=0 num_warps=8 num_stages=3]`;
   other Triton kernels (the bf16 grouped GEMM, which reads its config from a table) by name.
