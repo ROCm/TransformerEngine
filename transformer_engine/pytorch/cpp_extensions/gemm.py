@@ -22,15 +22,16 @@ if IS_HIP_EXTENSION:
     from ..utils import cast_if_needed
 
 from ..quantized_tensor import QuantizedTensorStorage, Quantizer
-from ..tensor.float8_blockwise_tensor import Float8BlockQuantizer
-from ..tensor.float8_tensor import Float8CurrentScalingQuantizer, Float8Quantizer
-from ..tensor.mxfp8_tensor import MXFP8Quantizer
-from ..tensor.nvfp4_tensor import NVFP4Quantizer
+from ..tensor.float8_blockwise_tensor import Float8BlockQuantizer, Float8BlockwiseQTensor
+from ..tensor.float8_tensor import Float8CurrentScalingQuantizer, Float8Quantizer, Float8Tensor
+from ..tensor.mxfp8_tensor import MXFP8Quantizer, MXFP8Tensor
+from ..tensor.nvfp4_tensor import NVFP4Quantizer, NVFP4Tensor
 from ..tensor.storage.float8_blockwise_tensor_storage import Float8BlockwiseQTensorStorage
 from ..tensor.storage.float8_tensor_storage import Float8TensorStorage
 from ..tensor.storage.grouped_tensor_storage import GroupedTensorStorage
 from ..tensor.storage.hybrid_tensor_storage import HybridQuantizedTensorStorage
 from ..tensor.storage.mxfp8_tensor_storage import MXFP8TensorStorage
+from ..tensor.storage.mxfp4_tensor_storage import MXFP4TensorStorage
 from ..tensor.storage.nvfp4_tensor_storage import NVFP4TensorStorage
 from ..tensor.utils import is_custom
 from ..custom_recipes.gemm import custom_gemm
@@ -355,6 +356,10 @@ _NATIVE_GEMM_INPUT_STORAGES = (
     Float8BlockwiseQTensorStorage,
     NVFP4TensorStorage,
 )
+# The exact native classes (subclasses, e.g. custom tensors, take the full checks): GEMM inputs as is.
+_NATIVE_GEMM_INPUT_TYPES = frozenset(
+    _NATIVE_GEMM_INPUT_STORAGES + (Float8Tensor, MXFP8Tensor, Float8BlockwiseQTensor, NVFP4Tensor)
+)
 
 
 def _unwrap_tensor(
@@ -374,6 +379,10 @@ def _unwrap_tensor(
             f"Ensure {usage}_usage is enabled and the representation has not "
             "been dropped by update_usage()."
         )
+
+    # The common case first: a TE-native quantized tensor.
+    if type(tensor) in _NATIVE_GEMM_INPUT_TYPES:
+        return tensor
 
     # Plain PyTorch tensor
     if not isinstance(tensor, QuantizedTensorStorage):
@@ -400,8 +409,6 @@ def _unwrap_tensor(
     # cannot be dequantized from packed FP4, so preserve the storage here
     # instead of falling through to dequantize() (which raises).
     if IS_HIP_EXTENSION:
-        from ..tensor.storage.mxfp4_tensor_storage import MXFP4TensorStorage
-
         if isinstance(tensor, MXFP4TensorStorage):
             return tensor
 
@@ -1050,8 +1057,6 @@ def general_gemm(
     # "TT" is only supported for MXFP4 (hipBLASLt ships F4F4 kernels for all four layouts); other
     # backends (FP8/BF16/MXFP8) keep the historical TN/NN/NT restriction. For MXFP4+AITER the
     # mxfp4_gemm branch below still rejects TT, so a TT request without hipBLASLt errors there.
-    from ..tensor.storage.mxfp4_tensor_storage import MXFP4TensorStorage
-
     is_mxfp4 = isinstance(A, MXFP4TensorStorage) or isinstance(B, MXFP4TensorStorage)
     allowed_layouts = ("TN", "NN", "NT", "TT") if is_mxfp4 else ("TN", "NN", "NT")
     assert layout in allowed_layouts, f"GEMM layout {layout} not supported."
@@ -1271,8 +1276,8 @@ def general_gemm(
     elif not _is_nvfp4_row_scaled_tensor(A) and not _is_nvfp4_row_scaled_tensor(B):
         use_gemm_flydsl = (
             IS_HIP_EXTENSION
-            and get_device_compute_capability() in ((9, 5), (12, 5))
             and gemm_backend == "flydsl"
+            and get_device_compute_capability() in ((9, 5), (12, 5))
         )
         result = _try_flydsl_gemm(*args, **kwargs) if use_gemm_flydsl else None
         if result is not None:
