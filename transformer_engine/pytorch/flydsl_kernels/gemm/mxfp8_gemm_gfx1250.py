@@ -20,9 +20,10 @@ input and, through GELU, as D. With split-K, the reduction applies alpha and bet
 run without split-K.
 
 plan_gemm() picks output tiles of 256 or 128 rows by 256 or 128 columns and splits K up to 8 ways
-from a fitted cost model: smaller tiles and split-K fill the GPU on small outputs. Split-K writes
-FP32 partial sums to a workspace that a second kernel reduces into D, and large grids stagger the
-start of each cluster row's K loop. A workgroup has 4 waves (2x2) and LDS slots of 256 K (two 128-K
+from a fitted cost model: smaller tiles and split-K fill the GPU on small outputs, and split-K has
+to save more than the host time of its extra launch. Split-K writes FP32 partial sums to a
+workspace that a second kernel reduces into D, and large grids stagger the start of each cluster
+row's K loop. A workgroup has 4 waves (2x2) and LDS slots of 256 K (two 128-K
 WMMA steps), as many as fit up to 2 for 256x256 tiles, 3 for mixed ones and 4 for 128x128. Each wave
 owns one TDM descriptor (a, b, a scales or b scales) and refills the slot it consumed behind a split
 barrier. K-contiguous tiles arrive as 256-byte rows padded to 272 bytes. MN-contiguous tiles arrive
@@ -101,6 +102,10 @@ _TILE_COST = {
     (256, 256): (0.891, 3.87),
 }
 _SPLIT_COST = (2.19, 0.855e-6)
+# Host time of the split-K reduction's launch (MI455X B0: 17.0 instead of 13.0 us per general_gemm
+# call). Split-K has to save more GPU time than that: small GEMMs are host bound, so their wall time
+# includes it in full.
+_SPLIT_LAUNCH_COST = 4.0
 # hipDeviceAttributeAsicRevision (hip_runtime_api.h); TE's C++ reads the same field
 # (asic_revision()).
 _HIP_ATTRIBUTE_ASIC_REVISION = 10012
@@ -1007,8 +1012,9 @@ def plan_gemm(m: int, n: int, k: int, num_cus: int = 256, max_splits: int = SPLI
     """(tile rows, tile columns, K splits) with the least estimated time for D[m, n] over depth k.
 
     The estimate is rounds of workgroups over the CUs times a workgroup's time (per 256-K slot fill
-    and fixed, by tile shape), plus the split-K reduction. Smaller tiles reuse operands less but
-    fill more CUs; split-K fills CUs on small outputs with long K. At most max_splits K splits.
+    and fixed, by tile shape), plus, for split-K, the reduction and the host time of its launch.
+    Smaller tiles reuse operands less but fill more CUs; split-K fills CUs on small outputs with
+    long K. At most max_splits K splits.
     """
     fills = -(-k // SLOT_K)
     best = None
@@ -1019,7 +1025,7 @@ def plan_gemm(m: int, n: int, k: int, num_cus: int = 256, max_splits: int = SPLI
                 break
             est = -(-tiles * splits // num_cus) * (-(-fills // splits) * per_fill + fixed)
             if splits > 1:
-                est += _SPLIT_COST[0] + _SPLIT_COST[1] * splits * m * n
+                est += _SPLIT_COST[0] + _SPLIT_COST[1] * splits * m * n + _SPLIT_LAUNCH_COST
             if best is None or est < best[0]:
                 best = (est, tile_m, tile_n, splits)
     return best[1:]
