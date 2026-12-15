@@ -43,7 +43,7 @@ jobs:
   # paths affect (.github/scripts/change_scope.py, the run's own copy); a manual run's
   # changes are its branch's against dev. Runs on dev and release branches, and manual
   # runs with "full run", run every suite. Then it finds a TE build to reuse and checks
-  # whether the Flash Attention wheel is published.
+  # that the Flash Attention wheel the torch suites install is published.
   scope:
     name: Plan Build and Tests
     runs-on: ubuntu-latest
@@ -56,7 +56,6 @@ jobs:
       run_build: ${{ steps.scope.outputs.run_build }}
       build_key: ${{ steps.wheels.outputs.build_key }}
       wheels_run_id: ${{ steps.wheels.outputs.run_id }}
-      flash_attn_build: ${{ steps.flash_attn.outputs.build }}
       sgpu_suites: ${{ steps.scope.outputs.sgpu_suites }}
       mgpu_suites: ${{ steps.scope.outputs.mgpu_suites }}
       emu_suites: ${{ steps.scope.outputs.emu_suites }}
@@ -168,27 +167,43 @@ jobs:
           echo "TE: $msg"
           echo "- **TE:** $msg" >> "$RUNNER_TEMP/summary-build.md"
 
-      # Whether the Flash Attention wheel the torch suites install is published on
-      # ghcr.io, so a build runner starts only when it has to be built
+      # The torch suites install the Flash Attention wheel published on ghcr.io for this
+      # branch's torch, ROCm and Python. CI doesn't build it: when it is missing, the run
+      # fails here, before the test jobs start, rather than run without Flash Attention.
       - name: Check the Flash Attention wheel
-        id: flash_attn
         if: steps.scope.outputs.run_build == 'true'
         env:
           GHCR_TOKEN: ${{ github.token }}
+          SUITES: ${{ steps.scope.outputs.sgpu_suites }} ${{ steps.scope.outputs.mgpu_suites }}
         run: |
+          # The GPU jobs install torch, and Flash Attention with it, for all but JAX's suites
+          needed=""
+          for suite in $SUITES; do
+            case "$suite" in
+              jax|jax-mgpu) ;;
+              *) needed=1 ;;
+            esac
+          done
+          if [[ -z "$needed" ]]; then
+            echo "Flash Attention: no GPU job installs torch"
+            exit 0
+          fi
           ref=$(ci/deps/build_fa_wheel.sh --ref)
           rc=0
           ci/deps/build_fa_wheel.sh --check || rc=$?
           if [[ $rc == 0 ]]; then
-            echo "build=false" >> "$GITHUB_OUTPUT"
             msg="Found the wheel at \`$ref\`"
+          elif [[ $rc == 1 ]]; then
+            msg="No wheel found at \`$ref\`: run the \"Publish Flash Attention wheel\" workflow on this branch, then re-run this one"
           else
-            # Missing, or not known: the Flash Attention job checks again and builds it
-            echo "build=true" >> "$GITHUB_OUTPUT"
-            msg="No wheel found at \`$ref\`; building it"
+            msg="Could not tell whether the wheel at \`$ref\` is published"
+          fi
+          echo "- **Flash Attention:** $msg" >> "$RUNNER_TEMP/summary-build.md"
+          if [[ $rc != 0 ]]; then
+            echo "::error::Flash Attention: $msg"
+            exit 1
           fi
           echo "Flash Attention: $msg"
-          echo "- **Flash Attention:** $msg" >> "$RUNNER_TEMP/summary-build.md"
 
       # The job summary: what the build steps found, then the test suites
       - name: Write the job summary
@@ -219,25 +234,15 @@ jobs:
       use_ccache: true
       save_ccache: ${{ github.event_name != 'pull_request' }}
 
-  # Builds and publishes the Flash Attention wheel the torch suites install, when the
-  # scope job found this branch's torch, ROCm or Python has none yet
-  flash_attn:
-    name: Flash Attention wheel
-    needs: scope
-    if: needs.scope.outputs.flash_attn_build == 'true'
-    permissions:
-      contents: read
-      packages: write
-    uses: ./.github/workflows/fa-wheel-publish.yml
-
   sgpu_tests:
     name: sGPU Tests (${{ matrix.arch_label }})
-    needs: [scope, build, flash_attn]
-    # build is skipped when an earlier build is reused, flash_attn when the wheel is published
+    needs: [scope, build]
+    # build is skipped when an earlier build is reused. scope fails when the Flash
+    # Attention wheel is missing; its outputs outlive that.
     if: >-
       !cancelled()
+      && needs.scope.result == 'success'
       && (needs.build.result == 'success' || (needs.build.result == 'skipped' && needs.scope.outputs.wheels_run_id != ''))
-      && contains(fromJSON('["success", "skipped"]'), needs.flash_attn.result)
       && needs.scope.outputs.sgpu_suites != ''
     permissions:
       contents: read
@@ -504,12 +509,13 @@ jobs:
   # Each item runs on the whole box, one after another -- see ci/run_queue.sh.
   mgpu_tests:
     name: mGPU Tests (${{ matrix.arch_label }})
-    needs: [scope, build, flash_attn]
-    # build is skipped when an earlier build is reused, flash_attn when the wheel is published
+    needs: [scope, build]
+    # build is skipped when an earlier build is reused. scope fails when the Flash
+    # Attention wheel is missing; its outputs outlive that.
     if: >-
       !cancelled()
+      && needs.scope.result == 'success'
       && (needs.build.result == 'success' || (needs.build.result == 'skipped' && needs.scope.outputs.wheels_run_id != ''))
-      && contains(fromJSON('["success", "skipped"]'), needs.flash_attn.result)
       && needs.scope.outputs.mgpu_suites != ''
     permissions:
       contents: read
@@ -661,9 +667,11 @@ jobs:
   emu_tests:
     name: Emulated gfx1250 Tests
     needs: [scope, build]
-    # build is skipped when an earlier build is reused
+    # build is skipped when an earlier build is reused. scope fails when the Flash
+    # Attention wheel is missing; its outputs outlive that.
     if: >-
       !cancelled()
+      && needs.scope.result == 'success'
       && (needs.build.result == 'success' || (needs.build.result == 'skipped' && needs.scope.outputs.wheels_run_id != ''))
       && needs.scope.outputs.emu_suites != ''
     permissions:

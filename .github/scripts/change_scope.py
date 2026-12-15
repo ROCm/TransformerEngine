@@ -74,7 +74,6 @@ RULES = [
     (".github/workflows/rocm-ci.yml", EVERYTHING, "the CI workflow"),
     (".github/workflows/rocm-ci-dispatch.yml", EVERYTHING, "the CI workflow"),
     (".github/workflows/rocm-wheels-build.yml", EVERYTHING, "the CI build"),
-    (".github/workflows/fa-wheel-publish.yml", EVERYTHING, "the CI's Flash Attention wheel"),
     (".github/scripts/run_examples.sh", frozenset({"examples"}), "examples suite script"),
     (".github/scripts/run_example.py", frozenset({"examples"}), "examples suite helper"),
     # A PR is gated by its own copy of these rules, so one that edits them runs

@@ -128,6 +128,6 @@ The tests run in a plain Ubuntu container set up by [`install_deps.sh`](install_
 
 ### Flash Attention
 
-Flash Attention is built for the exact torch, ROCm and Python, so it isn't in `uv.lock`: `install_deps.sh` installs the wheel of the `flash-attn` release in `pyproject.toml` built for `uv.lock`'s, from its ghcr.io package (`flash-attn-wheels`). CI publishes it: when the wheel isn't published yet, the "Flash Attention wheel" job builds and uploads it next to the TE build, and the tests wait for it. Locally, `install_deps.sh` builds a missing wheel itself, which takes a while; while the package is private, `GHCR_TOKEN` set to a GitHub token with `read:packages` fetches it instead.
+Flash Attention is built for the exact torch, ROCm and Python, so it isn't in `uv.lock`: `install_deps.sh` installs the wheel of the `flash-attn` release in `pyproject.toml` built for `uv.lock`'s, from its ghcr.io package (`flash-attn-wheels`). Locally, `install_deps.sh` builds a missing wheel itself, which takes a while; while the package is private, `GHCR_TOKEN` set to a GitHub token with `read:packages` fetches it instead.
 
-Only the "Publish Flash Attention wheel" workflow run by hand with "override" on replaces a published wheel.
+CI doesn't build it. When the torch suites run and their wheel isn't published, the "Plan Build and Tests" job fails and says so, and no tests run. A change to torch, ROCm, Python or the `flash-attn` release needs a new wheel: run the "Publish Flash Attention wheel" workflow by hand on its branch, then re-run CI. Only that workflow run with "override" on replaces a published wheel.

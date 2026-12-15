@@ -82,6 +82,7 @@ aiter-commit = "77455e3ecf4f0d28756afc452e914940c45b944b"
 aiter-ck-commit = "d5acfd8d5287082794158a60bc47264db06ef81f"
 # Flash Attention depends on the exact torch, ROCm and Python, so it isn't in uv.lock:
 # install_deps.sh installs this release's wheel built for uv.lock's, from the ghcr.io
-# package CI publishes it to, or builds it (see "Flash Attention" in ci/README.md)
+# package the "Publish Flash Attention wheel" workflow publishes it to, or builds it (see
+# "Flash Attention" in ci/README.md)
 flash-attn = "2.8.3.post2"
 flash-attn-wheels = "ghcr.io/rocm/te-ci-fa-wheels"

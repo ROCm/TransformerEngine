@@ -4,13 +4,13 @@
 # The Flash Attention wheel ci/install_deps.sh installs on this branch: the flash-attn
 # release in ci/deps/pyproject.toml, built for ci/deps/uv.lock's torch, ROCm and Python and
 # every GPU arch, published to its ghcr.io package (flash-attn-wheels in pyproject.toml).
-# rocm-ci.yml runs this when the wheel isn't published yet. Run it by hand with "override"
-# to rebuild a published wheel and replace it; only that replaces one.
+# CI doesn't build it, and fails when it is missing: run this by hand on a branch that
+# changes torch, ROCm or Python (or the flash-attn release) to publish its wheel. With
+# "override" it rebuilds a published wheel and replaces it; only that replaces one.
 
 name: Publish Flash Attention wheel
 
 on:
-  workflow_call:
   workflow_dispatch:
     inputs:
       override:

@@ -59,11 +59,11 @@ jobs:
     if: ${{ needs.determine_level.outputs.test_level != '' }}
     needs: determine_level
     name: CI Level ${{ needs.determine_level.outputs.test_level }}
-    # packages: the CI publishes the Flash Attention wheel to ghcr.io when it is missing;
+    # packages: the CI reads the Flash Attention wheel from ghcr.io while it is private;
     # actions: it reuses TE builds of earlier runs
     permissions:
       contents: read
-      packages: write
+      packages: read
       actions: read
     uses: ./.github/workflows/rocm-ci.yml
     secrets: inherit

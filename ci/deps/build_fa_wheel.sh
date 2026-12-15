@@ -5,9 +5,10 @@
 # The Flash Attention wheel the CI test environment installs: the flash-attn release in
 # pyproject.toml, compiled for uv.lock's torch, ROCm and Python and every GPU arch in
 # pyproject.toml, its version labelled with them, e.g.
-# 2.8.3.post2+torch2.13.0.rocm10.1.0.gfx942.gfx950. CI publishes it to the flash-attn-wheels
-# package on ghcr.io, tagged with that version; ci/install_deps.sh fetches it from there, or
-# runs this to build it. Wheels go to /opt/fa-wheels, where later installs find them.
+# 2.8.3.post2+torch2.13.0.rocm10.1.0.gfx942.gfx950. The "Publish Flash Attention wheel"
+# workflow (fa-wheel-publish.yml), run by hand, publishes it to the flash-attn-wheels package
+# on ghcr.io, tagged with that version; ci/install_deps.sh fetches it from there, or runs this
+# to build it. Wheels go to /opt/fa-wheels, where later installs find them.
 #
 # Usage: ci/deps/build_fa_wheel.sh [--upload] [--override] | --name | --ref | --check | --fetch
 #   (default)   build the wheel unless it is published, and install it into the venv
