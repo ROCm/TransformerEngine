@@ -80,7 +80,6 @@ RULES = [
     # every suite rather than trusting the rules it is changing.
     (".github/scripts/change_scope.py", EVERYTHING, "the gating rules"),
     # Scripts of manually triggered workflows
-    (".github/scripts/aiter_prebuild_upload.sh", NOTHING, "aiter-prebuilt-upload.yml"),
     (".github/scripts/check_for_ngc_images.sh", NOTHING, "attach-wheels-to-release.yml"),
     (".github/scripts/**", EVERYTHING, "CI scripts"),
     (".github/**", NOTHING, "other workflows run on their own triggers"),
