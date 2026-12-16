@@ -141,3 +141,37 @@ def test_rmsnorm_fwd_mxfp8_2d_quantization(dtype):
             rtol=0,
             msg=attr,
         )
+
+
+@pytest.mark.skipif(not recipe_available, reason=reason_for_no_recipe)
+@pytest.mark.skipif(
+    os.getenv("NVTE_NORM_FWD_USE_CUDNN", "0") == "1",
+    reason="Tests Transformer Engine's fused kernel, not cuDNN",
+)
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_layernorm_fwd_mxfp8_2d_quantization(dtype):
+    """As test_rmsnorm_fwd_mxfp8_2d_quantization, for LayerNorm, which ROCm's gfx1250 kernel fuses
+    as well."""
+    torch.manual_seed(1234)
+    x = torch.randn(256, 1024, dtype=dtype, device="cuda")
+    weight = torch.randn(1024, dtype=dtype, device="cuda")
+    bias = torch.randn(1024, dtype=dtype, device="cuda")
+
+    quantizer = MXFP8Quantizer(tex.DType.kFloat8E4M3, with_2d_quantization=True)
+    out, _, _ = tex.layernorm_fwd(x, weight, bias, 1e-5, None, quantizer, TE_DType[dtype], 0, False)
+
+    y, _, _ = tex.layernorm_fwd(x, weight, bias, 1e-5, None, None, TE_DType[dtype], 0, False)
+    ref = MXFP8Quantizer(tex.DType.kFloat8E4M3, with_2d_quantization=True)(y)
+    for attr in (
+        "_rowwise_data",
+        "_columnwise_data",
+        "_rowwise_scale_inv",
+        "_columnwise_scale_inv",
+    ):
+        torch.testing.assert_close(
+            getattr(out, attr).view(torch.uint8),
+            getattr(ref, attr).view(torch.uint8),
+            atol=0,
+            rtol=0,
+            msg=attr,
+        )

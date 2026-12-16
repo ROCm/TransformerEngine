@@ -54,14 +54,16 @@ RECIPES = build_recipes()
 # Env recipes to force a dense-GEMM kernel backend (None unsets the var). Per the
 # dispatch: bf16 defaults to hipBLASLt; Triton is NVTE_GEMM_BACKEND=TRITON (PR #676,
 # unified selector) or the legacy NVTE_USE_GEMM_TRITON=1 toggle (PR #667), resolved
-# per build by _triton_gemm_env. mxfp8 defaults to HipKittens, forced to hipBLASLt via
-# NVTE_ROCM_USE_HIPBLASLT_MXFP8 (rocm_gemm.cu). fp8 has a single backend. Blockwise FP8
-# (fp8_block_*) GEMMs only run on HipKittens (rocm_gemm.cu). FlyDSL
+# per build by _triton_gemm_env. mxfp8 defaults to HipKittens; NVTE_ROCM_USE_HIPBLASLT
+# (rocm_gemm.cu) selects hipBLASLt (1) or HipKittens (0) for mxfp8 and, on gfx1250, bf16
+# (legacy NVTE_ROCM_USE_HIPBLASLT_MXFP8=1 forces hipBLASLt). fp8 has a single backend.
+# Blockwise FP8 (fp8_block_*) GEMMs only run on HipKittens (rocm_gemm.cu). FlyDSL
 # (gfx950-only, BF16/FP8/MXFP8) is NVTE_GEMM_BACKEND=FLYDSL (cpp_extensions/gemm.py).
 # mxfp4 has no selector: on gfx1250 every MXFP4 GEMM runs FlyDSL (PR #786, no fallback);
 # on gfx950 it runs AITER a4w4 unless NVTE_ROCM_USE_HIPBLASLT_MXFP4=1 (cpp_extensions/
 # gemm.py); that hipBLASLt path fails in the te.Linear backward, so it isn't benchmarked.
 _GEMM_TRITON = "NVTE_USE_GEMM_TRITON"
+_HIPBLASLT = "NVTE_ROCM_USE_HIPBLASLT"
 _HIPBLASLT_MXFP8 = "NVTE_ROCM_USE_HIPBLASLT_MXFP8"
 _HIPBLASLT_MXFP4 = "NVTE_ROCM_USE_HIPBLASLT_MXFP4"
 _GEMM_BACKEND = "NVTE_GEMM_BACKEND"
@@ -70,15 +72,18 @@ _HIPBLASLT_TUNING = {"TE_HIPBLASLT_TUNING_RUN_COUNT": "10", "TE_HIPBLASLT_TUNING
 
 # Triton's env is resolved at runtime by _triton_gemm_env (mechanism varies by build).
 GEMM_BACKENDS = {
-    "hipblaslt":  {_GEMM_TRITON: None, _HIPBLASLT_MXFP8: "1", _GEMM_BACKEND: None},
-    "hipkittens": {_GEMM_TRITON: None, _HIPBLASLT_MXFP8: None, _GEMM_BACKEND: None},
-    "flydsl":     {_GEMM_TRITON: None, _HIPBLASLT_MXFP8: None, _GEMM_BACKEND: "FLYDSL"},
+    "hipblaslt":  {_GEMM_TRITON: None, _HIPBLASLT: "1", _HIPBLASLT_MXFP8: "1",
+                   _GEMM_BACKEND: None},
+    "hipkittens": {_GEMM_TRITON: None, _HIPBLASLT: "0", _HIPBLASLT_MXFP8: None,
+                   _GEMM_BACKEND: None},
+    "flydsl":     {_GEMM_TRITON: None, _HIPBLASLT: None, _HIPBLASLT_MXFP8: None,
+                   _GEMM_BACKEND: "FLYDSL"},
     "aiter":      {_GEMM_TRITON: None, _HIPBLASLT_MXFP4: None, _GEMM_BACKEND: None},
 }
 
 # Backends with a real choice per precision (the supported-backends table).
 _BACKENDS_BY_PRECISION = {
-    "bf16": ["hipblaslt", "triton", "flydsl"],
+    "bf16": ["hipblaslt", "hipkittens", "triton", "flydsl"],
     "fp8": ["hipblaslt", "flydsl"],
     "fp8_block_e8m0": ["hipkittens"],
     "fp8_block_fp32": ["hipkittens"],
@@ -99,9 +104,10 @@ def _triton_gemm_env():
     #667) use the legacy NVTE_USE_GEMM_TRITON=1 toggle. Prefer the unified selector.
     """
     if te_honors_env(_GEMM_BACKEND):
-        return {_GEMM_BACKEND: "TRITON", _GEMM_TRITON: None, _HIPBLASLT_MXFP8: None}
+        return {_GEMM_BACKEND: "TRITON", _GEMM_TRITON: None, _HIPBLASLT: None,
+                _HIPBLASLT_MXFP8: None}
     if te_honors_env(_GEMM_TRITON):
-        return {_GEMM_TRITON: "1", _GEMM_BACKEND: None, _HIPBLASLT_MXFP8: None}
+        return {_GEMM_TRITON: "1", _GEMM_BACKEND: None, _HIPBLASLT: None, _HIPBLASLT_MXFP8: None}
     return None
 
 
@@ -295,8 +301,12 @@ def test_gemm(microbench, case, monkeypatch):
         pytest.skip("Triton GEMM hangs or crashes on many shapes on gfx1250")
     if case["Backend"] == "hipkittens" and not te_honors_env(_HIPBLASLT_MXFP8):
         pytest.skip("HipKittens GEMM backend not available in this TE build")
+    if case["Backend"] == "hipkittens" and case["Precision"] == "bf16":
+        # The NUL-terminated name matches only builds with the unified selector.
+        if _device_cc() != (12, 5) or not te_honors_env(_HIPBLASLT + "\0"):
+            pytest.skip("HipKittens BF16 GEMM needs gfx1250 and NVTE_ROCM_USE_HIPBLASLT")
     if (case["Backend"] == "hipkittens" and case["Precision"] == "mxfp8"
-            and (case["N"] % 256 or case["K"] % 256)):
+            and _device_cc() == (9, 5) and (case["N"] % 256 or case["K"] % 256)):
         pytest.skip("HipKittens MXFP8 GEMM needs 256-aligned N/K")
     if (case["Backend"] == "flydsl" and case["Precision"] != "mxfp4"
             and not _flydsl_gemm_supported()):
