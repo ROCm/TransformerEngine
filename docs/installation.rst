@@ -29,19 +29,18 @@ If ROCm is installed in a non-standard location, set `ROCM_PATH` to the root of 
 pip - from wheels
 -----------------
 
-Transformer Engine for ROCm 7.0 and newer can be installed from `Manylinux wheels <https://repo.radeon.com/rocm/manylinux>`__. Four files related to Transformer Engine can be found there:
+Transformer Engine for ROCm can be installed from the `Manylinux wheels package index <https://rocm.frameworks-nightlies.amd.com/whl-multi-arch-staging/>`__. Four packages related to Transformer Engine can be found there:
 
 - transformer_engine-\*-py3-none-any.whl - the main TE pure Python metapackage.
-- transformer_engine_rocm-\*-py3-none-manylinux_2_28_x86_64.whl - the core library package.
-- transformer_engine_jax-\*.tar.gz - source tarball (sdist) for the JAX extension.
-- transformer_engine_torch-\*.tar.gz - source tarball (sdist) for the Pytorch extension.
+- transformer_engine_rocm10-\*-manylinux_2_28_x86_64.whl - the core library package.
+- transformer_engine_rocm_jax-\*.tar.gz - source tarball (sdist) for the JAX extension.
+- transformer_engine_rocm_torch-\*.tar.gz - source tarball (sdist) for the Pytorch extension.
 
-Below are the example commands to download and install the wheels published with ROCm 7.2. They install both Pytorch and JAX extensions on the system where both frameworks are installed.
+Below is the example command to install the latest release from the package index. It installs both Pytorch and JAX extensions on the system where both frameworks are installed.
 
 .. code-block:: bash
 
-  wget -r -l1 -nd -A 'transformer_engine*' https://repo.radeon.com/rocm/manylinux/rocm-rel-7.2/
-  pip install ./transformer_engine* --no-build-isolation
+  pip install --index-url https://rocm.frameworks-nightlies.amd.com/whl-multi-arch-staging/ --extra-index-url https://pypi.org/simple transformer_engine_rocm10[pytorch,jax] --no-build-isolation
 
 Starting from version 2.10, core library wheel can be installed by itself or as an extension for TE Python metapackage.
 
@@ -49,21 +48,21 @@ Example of installing ROCm core library wheel without any framework extensions:
 
 .. code-block:: bash
 
-  pip install transformer_engine_rocm7-2.10.0-py3-none-manylinux_2_28_x86_64.whl
+  pip install transformer_engine_rocm10-2.19.0+rocm10.3.0a20261124.5035366-cp312-cp312-manylinux_2_28_x86_64.whl
 
 Additionally install framework extensions using ROCm package name and pip extras syntax.
 
 .. code-block:: bash
 
-  pip install --find-links <url/or/local/directory/with/te/wheels/> transformer_engine_rocm7[pytorch,jax] --no-build-isolation
+  pip install --index-url https://rocm.frameworks-nightlies.amd.com/whl-multi-arch-staging/ --extra-index-url https://pypi.org/simple transformer_engine_rocm10[pytorch,jax] --no-build-isolation
 
 Installing the common library and frameworks extensions as extras for TE Python metapackage
 
 .. code-block:: bash
 
-  pip install ./transformer_engine-2.10.0-py3-none-any.whl[rocm7,rocm_pytorch,rocm_jax] --no-build-isolation
+  pip install --index-url https://rocm.frameworks-nightlies.amd.com/whl-multi-arch-staging/ --extra-index-url https://pypi.org/simple ./transformer_engine-2.19.0+rocm10.3.0a20261124.5035366-py3-none-any.whl[rocm10,rocm_pytorch,rocm_jax] --no-build-isolation
 
-It is not recommended to install TE Python metapackage using just package name transformer_engine because of possible installing of the NVIDIA GPU version. It is recommended to use either transformer_engine_rocm7 or wheel file name to make sure the correct common library is installed.
+It is not recommended to install TE Python metapackage using just package name transformer_engine because of possible installing of the NVIDIA GPU version. It is recommended to use either transformer_engine_rocm10 or wheel file name to make sure the correct common library is installed.
 
 
 Installation from source
