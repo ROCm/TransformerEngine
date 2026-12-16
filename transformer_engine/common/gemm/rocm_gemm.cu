@@ -2068,8 +2068,9 @@ void hipblaslt_gemm(const Tensor *inputA,
     {
       int firstAlgo = getIntEnv("TE_HIPBLASLT_ALGO_SELECTION", 0, 0);
       int tuneLoopCount = getIntEnv("TE_HIPBLASLT_TUNING_RUN_COUNT", 0, 0);
-      // After lower power (idle, or a slower algo), GEMMs first run faster than sustained: on gfx950
-      // up to 7% for ~25 ms, on gfx1250 up to 11% for ~100 ms; after 200 ms both are within ~2%.
+      // After lower power (idle, or a slower algo), power-limited GEMMs first run faster than sustained
+      // (up to 8% for ~25 ms on gfx950, 11% for ~100 ms on gfx1250) and small ones on gfx1250 slower
+      // (up to 7%); after 200 ms all are within ~2% of their sustained times.
       int tuneWarmupMs = getIntEnv("TE_HIPBLASLT_TUNING_WARMUP_MS", 200, 0);
       // Timing the candidates of an accumulating GEMM would add A*B into its output again on every run
       const bool skipTuning = tuneLoopCount > 0 && accumulate;
