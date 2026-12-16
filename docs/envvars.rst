@@ -449,7 +449,7 @@ GEMM Configuration
 
    :Type: ``int``
    :Default: Total SM count
-   :Description: External SM margin for GEMM operations. Specifies the number of SMs to use for GEMM operations. The actual number of SMs used is ``sm_count - NVTE_EXT_MARGIN_SM``.
+   :Description: External SM margin for GEMM operations. Specifies the number of SMs to use for GEMM operations. The actual number of SMs used is ``sm_count - NVTE_EXT_MARGIN_SM``. On ROCm, GEMMs (including those of the FlyDSL backend) run on a stream limited to the first ``sm_count - NVTE_EXT_MARGIN_SM`` CUs; GEMMs captured in a CUDA graph use all CUs.
 
 .. envvar:: NVTE_AG_P2P_MULTI_ATOMIC
 

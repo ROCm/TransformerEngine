@@ -25,9 +25,11 @@ from flydsl.expr import arith, const_expr, gpu, math, range_constexpr, rocdl
 from flydsl.expr.typing import T
 from flydsl.expr.typing import Vector as Vec
 
+from .cu_reservation import gemm_stream
 from .exceptions import FlyDSLUnsupportedError
 from .gemm_common_utils import (
     LoopLaneRoots,
+    launch_compiled,
     require_block_tiling,
     require_launch_size,
     scf_for_i32,
@@ -1201,9 +1203,6 @@ def doGemm(
     elif aux is not None:
         raise ValueError(f"FP8 epilogue {epilogue} does not accept an aux tensor")
 
-    if stream is None:
-        stream = torch.cuda.current_stream()
-
     A_arg = A.view(torch.uint8).contiguous().view(-1)
     B_arg = B.view(torch.uint8).contiguous().view(-1)
     C_arg = C.contiguous().view(-1)
@@ -1227,16 +1226,19 @@ def doGemm(
         bool(use_xcd_remap),
         epilogue,
     )
-    launch(
-        A_arg,
-        B_arg,
-        C_arg,
-        A_scale_arg,
-        B_scale_arg,
-        Bias_arg,
-        Aux_arg,
-        M_runtime,
-        N_runtime,
-        K_runtime,
-        stream=stream,
-    )
+    with gemm_stream(stream) as stream:
+        launch_compiled(
+            launch,
+            (),
+            A_arg,
+            B_arg,
+            C_arg,
+            A_scale_arg,
+            B_scale_arg,
+            Bias_arg,
+            Aux_arg,
+            M_runtime,
+            N_runtime,
+            K_runtime,
+            stream,
+        )

@@ -36,9 +36,11 @@ from flydsl.expr.typing import T
 from flydsl.expr.typing import Vector as Vec
 
 # Transformer Engine-local FlyDSL utilities.
+from .cu_reservation import gemm_stream
 from .exceptions import FlyDSLUnsupportedError
 from .gemm_common_utils import (
     LoopLaneRoots,
+    launch_compiled,
     require_block_tiling,
     require_launch_size,
     scf_for_i32,
@@ -237,21 +239,21 @@ def pack_mx32_scales_for_hk(
         dtype=torch.int32,
         device=scales_u8.device,
     )
-    if stream is None:
-        stream = torch.cuda.current_stream(scales_u8.device)
-
     stride0, stride1 = (int(x) for x in scales_u8.stride())
-    _cached_mx32_scale_pack_launch(
-        dim,
-        qk,
-        bool(source_colwise),
-        stride0,
-        stride1,
-    )(
-        scales_u8,
-        packed,
-        stream=stream,
-    )
+    with gemm_stream(stream, scales_u8.device) as stream:
+        launch_compiled(
+            _cached_mx32_scale_pack_launch(
+                dim,
+                qk,
+                bool(source_colwise),
+                stride0,
+                stride1,
+            ),
+            (),
+            scales_u8,
+            packed,
+            stream,
+        )
     return packed
 
 
@@ -1682,9 +1684,6 @@ def do_gemm(
     elif aux is not None:
         raise ValueError(f"MXFP8 epilogue {epilogue} does not accept an aux tensor")
 
-    if stream is None:
-        stream = torch.cuda.current_stream()
-
     # A non-contiguous output cannot receive the kernel's writes: the flat
     # descriptor below would target a throwaway ``.contiguous()`` copy. Reject
     # it here so ``general_gemm`` falls back rather than silently dropping C.
@@ -1707,26 +1706,29 @@ def do_gemm(
     else:
         Aux_arg = torch.zeros(1, dtype=C.dtype, device=A.device)
 
-    _cached_launch(
-        *k_loop_constexprs(K_runtime),
-        A.dtype,
-        B.dtype,
-        C.dtype,
-        layout,
-        epilogue,
-    )(
-        A_arg,
-        As_arg,
-        B_arg,
-        Bs_arg,
-        C_arg,
-        Bias_arg,
-        Aux_arg,
-        M_runtime,
-        N_runtime,
-        K_runtime,
-        stream=stream,
-    )
+    with gemm_stream(stream) as stream:
+        launch_compiled(
+            _cached_launch(
+                *k_loop_constexprs(K_runtime),
+                A.dtype,
+                B.dtype,
+                C.dtype,
+                layout,
+                epilogue,
+            ),
+            (),
+            A_arg,
+            As_arg,
+            B_arg,
+            Bs_arg,
+            C_arg,
+            Bias_arg,
+            Aux_arg,
+            M_runtime,
+            N_runtime,
+            K_runtime,
+            stream,
+        )
 
 
 def k_loop_constexprs(K):
