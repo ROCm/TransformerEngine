@@ -25,7 +25,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: 'Checkout'
-        uses: actions/checkout@v3
+        uses: actions/checkout@v7
       - name: 'Install dependencies'
         run: |
           pip install sphinx==8.1.3 nvidia-sphinx-theme==0.0.9.post1 pydata-sphinx-theme==0.19.0 nbsphinx==0.9.5 IPython ipython_genutils==0.2.0 ipywidgets==8.0.2 astroid==3.3.2 sphinx-tabs==3.4.7 myst-parser==4.0.1
@@ -41,7 +41,7 @@ jobs:
           cd docs
           make html SPHINXOPTS="-W"
       - name: 'Upload docs'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: te_docs
           path: docs/_build/html
