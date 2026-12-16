@@ -9,10 +9,10 @@
 # missing, too-old, or too-new package raises ImportError here, which
 # general_gemm catches to warn once and fall back to the default backend.
 # flydsl is pre-1.0, so the minor version is the breaking-change axis: only
-# the 0.3.x through 0.5.x series (same API for these kernels) are accepted, since
-# a bump to 0.6.x is expected to change the API.
+# the 0.3.x through 0.6.x series (same API for these kernels) are accepted, since
+# a bump to 0.7.x may change the API.
 _MIN_FLYDSL = (0, 3)
-_MAX_FLYDSL = (0, 6)  # exclusive upper bound
+_MAX_FLYDSL = (0, 7)  # exclusive upper bound
 
 
 def _check_flydsl_version() -> None:
