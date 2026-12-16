@@ -40,7 +40,7 @@ bool is_mi450_backend_supported(
 }  // namespace fused_attn_rocm
 
 void fused_attn_mi450_fwd(
-  size_t b, size_t h_q, size_t h_kv, size_t max_seqlen_q, size_t max_seqlen_kv, size_t d,
+  size_t b, size_t h_q, size_t h_kv, size_t max_seqlen_q, size_t max_seqlen_kv, size_t d_qk, size_t d_v,
   float attn_scale, int64_t window_size_left, int64_t window_size_right, bool bottom_right_diagonal,
   NVTE_QKV_Layout qkv_layout,
   const Tensor* input_Q, const Tensor* input_K, const Tensor* input_V,
@@ -54,7 +54,7 @@ void fused_attn_mi450_fwd(
   cudaStream_t stream);
 
 void fused_attn_mi450_bwd(
-  size_t b, size_t h_q, size_t h_kv, size_t max_seqlen_q, size_t max_seqlen_kv, size_t d,
+  size_t b, size_t h_q, size_t h_kv, size_t max_seqlen_q, size_t max_seqlen_kv, size_t d_qk, size_t d_v,
   float attn_scale, int64_t window_size_left, int64_t window_size_right, bool bottom_right_diagonal,
   bool deterministic,
   NVTE_QKV_Layout qkv_layout,

@@ -486,8 +486,13 @@ _mi450_selection_cases = {
         ModelConfig(2, 256, 8, 128, attn_mask_type="padding"), "bshd_bshd_bshd", torch.bfloat16, False),
     "bshd_fp16": (_mi450_base, "bshd_bshd_bshd", torch.float16, False),
     "bshd_dropout": (ModelConfig(2, 256, 8, 128, dropout_p=0.1), "bshd_bshd_bshd", torch.bfloat16, False),
-    "bshd_mla": (ModelConfig(2, 256, 8, 128, head_dim_v=64), "bshd_bshd_bshd", torch.bfloat16, False),
+    # d_qk != d_v is the library's to accept or reject
+    "bshd_mla": (ModelConfig(2, 256, 8, 128, head_dim_v=64), "bshd_bshd_bshd", torch.bfloat16, True),
+    "bshd_mla_192_128": (
+        ModelConfig(2, 256, 8, 192, head_dim_v=128), "bshd_bshd_bshd", torch.bfloat16, True),
+    # packed QKV / KV reach the kernels as strided views, which they refuse at the call: kept from the library
     "bshd_packed": (_mi450_base, "bs3hd", torch.bfloat16, False),
+    "bshd_kv_packed": (_mi450_base, "bshd_bs2hd", torch.bfloat16, False),
 }
 
 

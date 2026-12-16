@@ -444,7 +444,7 @@ void nvte_fused_attn_fwd(const NVTETensor Q, const NVTETensor K, const NVTETenso
       stream);
   } else if(fused_attention_backend == NVTE_Fused_Attn_Backend::NVTE_MI450){
     fused_attn_mi450_fwd(
-      b, h_q, h_kv, max_seqlen_q, max_seqlen_kv, d_qk,
+      b, h_q, h_kv, max_seqlen_q, max_seqlen_kv, d_qk, d_v,
       attn_scale,
       window_size_left, window_size_right, bottom_right_diagonal,
       qkv_layout,
@@ -578,7 +578,7 @@ void nvte_fused_attn_bwd(const NVTETensor Q, const NVTETensor K, const NVTETenso
       stream);
   } else if(fused_attention_backend == NVTE_Fused_Attn_Backend::NVTE_MI450){
     fused_attn_mi450_bwd(
-      b, h_q, h_kv, max_seqlen_q, max_seqlen_kv, d_qk,
+      b, h_q, h_kv, max_seqlen_q, max_seqlen_kv, d_qk, d_v,
       attn_scale,
       window_size_left, window_size_right, bottom_right_diagonal,
       deterministic,
