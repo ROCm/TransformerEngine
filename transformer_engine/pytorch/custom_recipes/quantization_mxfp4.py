@@ -17,7 +17,7 @@ import torch
 
 import transformer_engine_torch as tex
 
-from transformer_engine.pytorch.custom_recipes import quantization
+from transformer_engine.pytorch.custom_recipes import gemm
 from transformer_engine.pytorch.tensor.mxfp4_tensor import MXFP4Quantizer
 from transformer_engine.pytorch.quantized_tensor import QuantizedTensorStorage, Quantizer
 
@@ -214,7 +214,7 @@ class MXFP4QuantizerRef(Quantizer):
     HIP / Triton kernel behaviour:
 
     * E8M0 scale: ``floor(log2(amax_rounded)) - 2 + 127``
-    * FP4 encoding: threshold-based nearest-neighbour to E2M1 values
+    * FP4 encoding: round-to-nearest-even to E2M1 values (OCP MX roundTiesToEven)
     * Packing: ``(odd_nibble << 4) | even_nibble``
     """
 
@@ -330,13 +330,15 @@ class MXFP4QuantizerRef(Quantizer):
         )
         scaled_blocks = data_blocks * scale_vals
 
-        # --- FP4 encoding (threshold-based) ---
+        # --- FP4 encoding (round to nearest, ties to even) ---
         signs = (scaled_blocks < 0).astype(np.uint8)
         abs_vals = np.abs(scaled_blocks)
         indices = np.zeros_like(abs_vals, dtype=np.uint8)
         for threshold, code in [(0.25, 1), (0.75, 2), (1.25, 3),
                                 (1.75, 4), (2.5, 5), (3.5, 6), (5.0, 7)]:
-            indices = np.where(abs_vals >= threshold, code, indices)
+            # a tie only rounds up into an even code
+            above = abs_vals > threshold if code % 2 else abs_vals >= threshold
+            indices = np.where(above, code, indices)
         fp4_flat = ((signs << 3) | indices).reshape(M, N)
 
         # --- Pack two nibbles per byte ---
@@ -473,16 +475,17 @@ class MXFP4QuantizerRef(Quantizer):
         self,
         qx: torch.Tensor,
         qw: torch.Tensor,
-        m_params: quantization.MMParams,  # pylint: disable=unused-argument
+        m_params: gemm.MMParams,  # pylint: disable=unused-argument
         out_dtype: torch.dtype,
         sx: torch.Tensor,
         sw: torch.Tensor,
         bias: torch.Tensor | None = None,
         out: torch.Tensor | None = None,
         accumulate: bool = False,
-        gemm_type: quantization.GEMMType = quantization.GEMMType.FPROP,  # pylint: disable=unused-argument
+        gemm_type: gemm.GEMMType = gemm.GEMMType.FPROP,  # pylint: disable=unused-argument
         qresult_x: QuantizedTensorStorage | None = None,  # pylint: disable=unused-argument
         qresult_w: QuantizedTensorStorage | None = None,  # pylint: disable=unused-argument
+        layout: str = "TN",  # pylint: disable=unused-argument
     ) -> torch.Tensor:
         """Reference MXFP4 GEMM: ``Y = dequant(qx, sx) @ dequant(qw, sw)^T``.
 
@@ -495,7 +498,7 @@ class MXFP4QuantizerRef(Quantizer):
             uint8 ``(M, K/2)`` packed FP4 activations.
         qw : torch.Tensor
             uint8 ``(N, K/2)`` packed FP4 weights.
-        m_params : quantization.MMParams
+        m_params : gemm.MMParams
             Matmul parameters (unused by the reference; kept for API parity
             with the NVFP4 reference and ``custom_gemm`` dispatcher).
         out_dtype : torch.dtype
@@ -511,7 +514,7 @@ class MXFP4QuantizerRef(Quantizer):
         accumulate : bool
             If True, add the GEMM result to ``out`` (in float32) before
             casting to ``out_dtype``.
-        gemm_type : quantization.GEMMType
+        gemm_type : gemm.GEMMType
             Which GEMM this call represents (FPROP/DGRAD/WGRAD). Unused by
             the reference but accepted for API parity.
         qresult_x, qresult_w : QuantizedTensorStorage, optional
@@ -519,6 +522,11 @@ class MXFP4QuantizerRef(Quantizer):
             accepted for API parity with NVFP4.
         """
         assert bias is None, "Bias not yet supported in MXFP4 reference GEMM."
+        # ``layout`` selects which quantized buffer the caller extracted for each operand
+        # (row-wise for a transposed operand, column-wise for a non-transposed one). Both buffers
+        # are physically ``(rows, K/2)`` with block scales along K, so both ``qx`` and ``qw`` reach
+        # this reference already contraction-last and the math is ``qx @ qw^T`` for every layout.
+        assert layout in ("TN", "NN", "NT", "TT"), f"Unsupported MXFP4 reference layout {layout}."
 
         hp_x = mxfp4_to_f32(qx)
         hp_w = mxfp4_to_f32(qw)

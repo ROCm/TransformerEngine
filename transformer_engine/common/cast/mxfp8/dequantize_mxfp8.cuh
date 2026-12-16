@@ -27,6 +27,11 @@
 #include "swizzle.cuh"
 
 #ifdef __HIP_PLATFORM_AMD__
+#include "../../util/cuda_runtime.h"
+#include "../../util/ptx_arch_spec.cuh"
+#include "../../util/system.h"
+#include "../core/rocm_quantize_common.cuh"
+#include "./rocm_quantize_mxfp8_tdm.cuh"
 #include "./rocm_vectorized_2d.cuh"
 #endif
 
@@ -36,6 +41,7 @@ namespace mxfp8 {
 namespace dequantize_kernel {
 #ifdef __HIP_PLATFORM_AMD__
 #include "rocm_dequantize_mxfp8.cuh"
+#include "rocm_dequantize_mxfp8_tdm.cuh"
 #else
 constexpr size_t CHUNK_DIM_Y = 128;
 constexpr size_t CHUNK_DIM_X = 128;
@@ -223,10 +229,17 @@ __global__ void __launch_bounds__(THREADS_PER_CHUNK)
       ptx::cp_async_bulk_commit_group();
 
       // Wait for TMA transfer to have finished reading shared memory.
-      ptx::cp_async_bulk_wait_group_read<1>();
+      ptx::cp_async_bulk_wait_group_read<BUFFERS_NUM - 1>();
+    }
+    // The bulk async-group is owned by the issuing thread. Hand its completion
+    // off to all cooperative writers before the output ring can be reused.
+    if (next_iter < ITERATIONS && next_iter >= BUFFERS_NUM) {
+      __syncthreads();
     }
   }
-  ptx::cp_async_bulk_wait_group_read<0>();
+  if (is_master_thread) {
+    ptx::cp_async_bulk_wait_group();
+  }
   __syncthreads();
 
   parity ^= 1;
@@ -270,6 +283,12 @@ inline void dequantize(const Tensor &input, Tensor *output, cudaStream_t stream)
 
   const bool with_gemm_swizzled_scales = input.with_gemm_swizzled_scales;
 
+#ifdef __HIP_PLATFORM_AMD__
+  // This kernel only decodes the gfx1250 MX pre-swizzle layout; reject swizzled scales elsewhere.
+  NVTE_CHECK(!with_gemm_swizzled_scales || cuda::sm_arch() == 125,
+             "Dequantizing GEMM-swizzled MXFP8 scales is only supported on gfx1250.");
+#endif
+
   // TODO: Make more general
   const size_t scale_dim_X_rowwise = use_rowwise_scaling ? 32 : 1;
   const size_t scale_dim_Y_colwise = use_colwise_scaling ? 32 : 1;
@@ -300,7 +319,13 @@ inline void dequantize(const Tensor &input, Tensor *output, cudaStream_t stream)
       use_rowwise_scaling ? reinterpret_cast<e8m0_t *>(input.scale_inv.dptr)
                           : reinterpret_cast<e8m0_t *>(input.columnwise_scale_inv.dptr);
 
+#ifdef __HIP_PLATFORM_AMD__
+  // gfx1250 pads the scale dims to multiples of 4, so take the stride from the checked shape.
+  const size_t scales_stride = use_rowwise_scaling ? input.scale_inv.shape[1]
+                                                   : input.columnwise_scale_inv.shape[1];
+#else
   const size_t scales_stride = use_rowwise_scaling ? scales_X_rowwise : scales_X_colwise;
+#endif
 
   const size_t num_scale_tiles_X = use_rowwise_scaling ? DIVUP(cols, static_cast<size_t>(128))
                                                        : DIVUP(rows, static_cast<size_t>(128));
@@ -309,6 +334,18 @@ inline void dequantize(const Tensor &input, Tensor *output, cudaStream_t stream)
 
   const dim3 block(THREADS_PER_CHUNK);
   const dim3 grid(chunks_X, chunks_Y);
+
+#ifdef __HIP_PLATFORM_AMD__
+  // The MX pre-swizzle producer (swizzle_scaling_factors_mx) lays scales out using the actual
+  // padded scale-tensor dimension, so read it back with the same value: rowwise uses the scale
+  // rows, colwise uses the columnwise-scale cols.
+  const size_t mx_swizzle_padded_dim =
+      use_rowwise_scaling ? input.scale_inv.shape[0] : input.columnwise_scale_inv.shape[1];
+  if (dequantize_tdm(input, input_data, output, scales_ptr, scales_stride, mx_swizzle_padded_dim,
+                     stream)) {
+    return;
+  }
+#endif
 
   TRANSFORMER_ENGINE_MX_SCALE_DIM_SWITCH(
       scale_dim_Y_colwise, SCALE_DIM_Y,
@@ -320,10 +357,13 @@ inline void dequantize(const Tensor &input, Tensor *output, cudaStream_t stream)
                   output->dtype(), OType,
 #ifdef __HIP_PLATFORM_AMD__
               TRANSFORMER_ENGINE_SWITCH_CONDITION(
+                  with_gemm_swizzled_scales, WITH_GEMM_SWIZZLED_SCALES,
+              TRANSFORMER_ENGINE_SWITCH_CONDITION(
                   !(cols % (32 * sizeof(OType))), IS_ALIGNED,
-                  dequantize_mxfp8_kernel<IType, OType, SCALE_DIM_Y, SCALE_DIM_X, IS_ALIGNED>
+                  dequantize_mxfp8_kernel<IType, OType, SCALE_DIM_Y, SCALE_DIM_X, IS_ALIGNED,
+                                          WITH_GEMM_SWIZZLED_SCALES>
                   <<<grid, block, 0, stream>>>(reinterpret_cast<const IType *>(input_data.dptr), reinterpret_cast<OType *>(output->data.dptr), scales_ptr,
-                                               rows, cols, scales_stride););  // NOLINT(*)
+                                               rows, cols, scales_stride, mx_swizzle_padded_dim);););  // NOLINT(*)
 #else // #ifdef __HIP_PLATFORM_AMD__
                   TRANSFORMER_ENGINE_SWITCH_CONDITION(
                       with_gemm_swizzled_scales, WITH_GEMM_SWIZZLED_SCALES,

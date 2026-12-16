@@ -35,7 +35,7 @@ def is_fp8_supported():
     """Return if FP8 has hardware supported"""
     gpu_arch = get_device_compute_capability(0)
     if is_hip_extension():
-        # only GFX9.4+ and GFX12+ machines support fp8, that excludes GFX10 and GFX11
+        # only GFX9.4+ GPUs support fp8, excluding GFX10 and GFX11
         return 100 > gpu_arch >= 94 or gpu_arch >= 120
     return gpu_arch >= 90
 
@@ -45,18 +45,18 @@ def is_mxfp8_supported():
     """Return if FP8 has hardware supported"""
     gpu_arch = get_device_compute_capability(0)
     if is_hip_extension():
-        # only GFX9.5 and GFX12+ machines support fp8, that excludes GFX10 and GFX11
-        return 100 > gpu_arch >= 95 or gpu_arch >= 120
+        # only GFX9.5 and GFX12.5+ GPUs support mxfp8
+        return gpu_arch == 95 or gpu_arch >= 125
     return gpu_arch >= 100
 
 
 @lru_cache
 def is_nvfp4_supported():
-    """Return if FP8 has hardware supported"""
+    """Return if FP4 has hardware supported"""
     gpu_arch = get_device_compute_capability(0)
     if is_hip_extension():
-        # only GFX12.5 machines support nvfp4
-        return False #TODO add gfx1250 (gpu_arch == 125) when ready
+        # only GFX12.5 and newer GPUs natively support nvfp4
+        return gpu_arch >= 125
     return gpu_arch >= 100
 
 
@@ -185,3 +185,22 @@ def unpack_cached_datasets_if_available() -> None:
     artifacts_dir = _get_example_artifacts_dir()
     _unpack_cached_dataset(artifacts_dir, "mnist")
     _unpack_cached_dataset(artifacts_dir, "encoder")
+
+
+def _restore_eager_dataset_columns() -> None:
+    """datasets>=4 returns a lazy Column for ds["col"]; return the formatted column like before."""
+    import datasets
+
+    column_cls = getattr(datasets.arrow_dataset, "Column", None)
+    if column_cls is None:
+        return
+    lazy_getitem = datasets.Dataset.__getitem__
+
+    def eager_getitem(self, key):
+        item = lazy_getitem(self, key)
+        return item[:] if isinstance(item, column_cls) else item
+
+    datasets.Dataset.__getitem__ = eager_getitem
+
+
+_restore_eager_dataset_columns()

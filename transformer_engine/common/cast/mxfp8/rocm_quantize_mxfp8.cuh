@@ -24,6 +24,8 @@ struct MultiQuantizeMXFP8Args {
   float *amax_list[kMultiQuantizeMXFP8MaxTensors];
   int rows_list[kMultiQuantizeMXFP8MaxTensors];
   int cols_list[kMultiQuantizeMXFP8MaxTensors];
+  int scale_stride_rowwise_list[kMultiQuantizeMXFP8MaxTensors];
+  int scale_stride_colwise_list[kMultiQuantizeMXFP8MaxTensors];
   int block_range[kMultiQuantizeMXFP8MaxTensors + 1];
   int num_tensors;
 };
@@ -33,18 +35,34 @@ struct MultiQuantizeMXFP8Args {
 typedef short mxfp8_v2i16_t __attribute__((ext_vector_type(2)));
 #endif  // #ifdef HAS_CVT_4xFLOAT8
 
+constexpr e8m0_t MXFP8_SCALE_IDENTITY = 127;  // E8M0 encoding of 1.0
+
+// Fills a scale buffer with a constant (used for the padding of swizzled scales).
+static __global__ void __launch_bounds__(256)
+    fill_scales_kernel(e8m0_t *const ptr, const size_t size, const e8m0_t value, const float *noop) {
+  if (noop != nullptr && noop[0] == 1.0f) {
+    return;
+  }
+  const size_t stride = static_cast<size_t>(gridDim.x) * blockDim.x;
+  for (size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x; idx < size; idx += stride) {
+    ptr[idx] = value;
+  }
+}
+
 // Single tensor quantize
 template <bool IS_DBIAS, bool IS_DACT, bool IS_ACT, typename ParamOP,
           float (*OP)(float, const ParamOP &), typename IType, typename OType, size_t SCALE_DIM_Y,
           size_t SCALE_DIM_X, bool IS_ALIGNED,
-          size_t CHUNK_DIM_Y = 64, size_t CHUNK_DIM_X = 64, size_t THREADS_PER_CHUNK = 64>
+          size_t CHUNK_DIM_Y = 64, size_t CHUNK_DIM_X = 64, size_t THREADS_PER_CHUNK = 64,
+          bool IS_2D_SCALING = false>
 __global__ void __launch_bounds__(THREADS_PER_CHUNK)
     quantize_mxfp8_kernel(
       const IType *input_ptr, const IType *act_input_ptr,
       OType *output_rowwise, OType *output_colwise,
       e8m0_t *scales_rowwise, e8m0_t *scales_colwise,
       const float *noop, float *const dbias_workspace, float *amax_ptr,
-      size_t rows, size_t cols, size_t scale_stride_rowwise, size_t scale_stride_colwise) {
+      size_t rows, size_t cols, size_t scale_stride_rowwise, size_t scale_stride_colwise,
+      size_t swizzle_dim_rowwise, size_t swizzle_dim_colwise) {
   if constexpr (!IS_DBIAS && !IS_DACT && !IS_ACT) {
     if (noop != nullptr && noop[0] == 1.0f) return;
   }
@@ -58,7 +76,8 @@ __global__ void __launch_bounds__(THREADS_PER_CHUNK)
 template <bool IS_DBIAS, bool IS_DACT, bool IS_ACT, typename ParamOP,
           float (*OP)(float, const ParamOP &), typename IType, typename OType, size_t SCALE_DIM_Y,
           size_t SCALE_DIM_X, bool IS_ALIGNED,
-          size_t CHUNK_DIM_Y = 64, size_t CHUNK_DIM_X = 64, size_t THREADS_PER_CHUNK = 64>
+          size_t CHUNK_DIM_Y = 64, size_t CHUNK_DIM_X = 64, size_t THREADS_PER_CHUNK = 64,
+          bool IS_2D_SCALING = false>
 __global__ void __launch_bounds__(THREADS_PER_CHUNK)
     grouped_quantize_mxfp8_kernel(
       const IType *input_ptr, const IType *act_input_ptr,
@@ -68,7 +87,7 @@ __global__ void __launch_bounds__(THREADS_PER_CHUNK)
       size_t rows, size_t cols, size_t scale_stride_rowwise, size_t scale_stride_colwise,
       const size_t num_tensors, const int64_t *const offsets_ptr,
       const int64_t *const first_dims_ptr, const int64_t *const last_dims_ptr,
-      const size_t first_logical_dim) {
+      const size_t first_logical_dim, const bool swizzle_scales) {
   if constexpr (!IS_DBIAS && !IS_DACT && !IS_ACT) {
     if (noop != nullptr && noop[0] == 1.0f) return;
   }
@@ -148,6 +167,9 @@ __global__ void __launch_bounds__(THREADS_PER_CHUNK)
     if (scales_colwise) scales_colwise += colwise_offset;
   }
 
+  // Swizzled scales: one block per tensor, at the compact base above.
+  const size_t swizzle_dim_rowwise = swizzle_scales ? rows : 0;
+  const size_t swizzle_dim_colwise = swizzle_scales ? cols : 0;
   const int dbias_y_offset = blockIdx.y;
 #include "rocm_quantize_mxfp8_body.inc"
 }
@@ -177,6 +199,7 @@ __global__ void __launch_bounds__(THREADS_PER_CHUNK)
   constexpr bool IS_DBIAS = false;
   constexpr bool IS_DACT  = false;
   constexpr bool IS_ACT   = false;
+  constexpr bool IS_2D_SCALING = false;
   using ParamOP = Empty;
   constexpr float (*OP)(float, const Empty &) = nullptr;
 
@@ -188,8 +211,10 @@ __global__ void __launch_bounds__(THREADS_PER_CHUNK)
   e8m0_t *scales_colwise       = reinterpret_cast<e8m0_t *>(args.scales_colwise_list[tensor_id]);
   float *dbias_workspace       = nullptr;
   float *amax_ptr              = args.amax_list[tensor_id];
-  const size_t scale_stride_rowwise = DIVUP(cols, SCALE_DIM_X);
-  const size_t scale_stride_colwise = cols;
+  const size_t scale_stride_rowwise = args.scale_stride_rowwise_list[tensor_id];
+  const size_t scale_stride_colwise = args.scale_stride_colwise_list[tensor_id];
+  constexpr size_t swizzle_dim_rowwise = 0;
+  constexpr size_t swizzle_dim_colwise = 0;
   const int dbias_y_offset     = block_id_Y;
 #include "rocm_quantize_mxfp8_body.inc"
 }
