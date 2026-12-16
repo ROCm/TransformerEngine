@@ -3,6 +3,7 @@
  *
  * License for AMD contributions = MIT. See LICENSE for more information
  ************************************************************************/
+#include <algorithm>
 #include <type_traits>
 #include <transformer_engine/gemm.h>
 #include <transformer_engine/multi_stream.h>
@@ -2067,6 +2068,10 @@ void hipblaslt_gemm(const Tensor *inputA,
     {
       int firstAlgo = getIntEnv("TE_HIPBLASLT_ALGO_SELECTION", 0, 0);
       int tuneLoopCount = getIntEnv("TE_HIPBLASLT_TUNING_RUN_COUNT", 0, 0);
+      // After lower power (idle, or a slower algo), power-limited GEMMs first run faster than sustained
+      // (up to 8% for ~25 ms on gfx950, 11% for ~100 ms on gfx1250) and small ones on gfx1250 slower
+      // (up to 7%); after 200 ms all are within ~2% of their sustained times.
+      int tuneWarmupMs = getIntEnv("TE_HIPBLASLT_TUNING_WARMUP_MS", 200, 0);
       // Timing the candidates of an accumulating GEMM would add A*B into its output again on every run
       const bool skipTuning = tuneLoopCount > 0 && accumulate;
       if (skipTuning)
@@ -2114,35 +2119,15 @@ void hipblaslt_gemm(const Tensor *inputA,
         using tuning_clock = std::chrono::steady_clock;
         tuning_clock::now(); //the first call takes little longer so do it outside the loop
         tuning_clock::duration bestTime = tuning_clock::duration::max();
-
-        for (int algo=firstAlgo; algo<algoTuneCount; algo++)
+        // Time per run in us, to 0.1 us
+        auto usPerRun = [&](tuning_clock::duration time)
         {
-            if (algoArr[algo].state != HIPBLAS_STATUS_SUCCESS)
-            {
-              continue;
-            }
-            // Warm-up call
-            NVTE_CHECK_HIPBLASLT(hipblasLtMatmul(handle,
-                                            operationDesc,
-                                            alpha_ptr,                                /* alpha */
-                                            param.A,                                      /* A */
-                                            Adesc,
-                                            param.B,                                      /* B */
-                                            Bdesc,
-                                            beta_ptr,                                 /* beta */
-                                            C,                                      /* C */
-                                            Cdesc,
-                                            D,                                      /* D */
-                                            Ddesc,
-                                            &algoArr[algo].algo,                    /* algo */
-                                            workspace,                              /* workspace */
-                                            workspaceSize,
-                                            profilingStream));                       /* stream */
-          NVTE_CHECK_CUDA(hipStreamSynchronize(profilingStream));
-
-          //Profiling loop
-          tuning_clock::time_point startTime = tuning_clock::now();
-          for (int loop=0; loop<tuneLoopCount; loop++)
+          const int64_t tenths = std::chrono::duration_cast<std::chrono::nanoseconds>(time).count() / tuneLoopCount / 100;
+          return std::to_string(tenths / 10) + "." + std::to_string(tenths % 10);
+        };
+        auto runAlgo = [&](int algo, int64_t count)
+        {
+          for (int64_t loop=0; loop<count; loop++)
           {
             NVTE_CHECK_HIPBLASLT(hipblasLtMatmul(handle,
                                             operationDesc,
@@ -2162,7 +2147,37 @@ void hipblaslt_gemm(const Tensor *inputA,
                                             profilingStream));                       /* stream */
           }
           NVTE_CHECK_CUDA(hipStreamSynchronize(profilingStream));
+        };
+
+        for (int algo=firstAlgo; algo<algoTuneCount; algo++)
+        {
+            if (algoArr[algo].state != HIPBLAS_STATUS_SUCCESS)
+            {
+              continue;
+            }
+          tuning_clock::time_point warmupStart = tuning_clock::now();
+          // Warm-up call; it may load the kernel, so tuneWarmupMs starts after it
+          runAlgo(algo, 1);
+          // Run for tuneWarmupMs (syncing ~every 10 ms) so timing sees this algo's own power-limited clock
+          const tuning_clock::time_point warmupEnd = tuning_clock::now() + std::chrono::milliseconds(tuneWarmupMs);
+          for (int64_t batch = 1; tuning_clock::now() < warmupEnd;)
+          {
+            const tuning_clock::time_point batchStart = tuning_clock::now();
+            runAlgo(algo, batch);
+            const tuning_clock::duration perCall = (tuning_clock::now() - batchStart) / batch;
+            batch = std::max<int64_t>(1, std::chrono::milliseconds(10) / std::max(perCall, tuning_clock::duration(1)));
+          }
+
+          //Profiling loop
+          tuning_clock::time_point startTime = tuning_clock::now();
+          runAlgo(algo, tuneLoopCount);
           tuning_clock::duration algoTime = tuning_clock::now() - startTime; 
+          if (logTuning) {
+            std::cout << "[INFO] hipBLASLt algo [" << algo << "] " << cached_algo.getAlgoId(algoArr[algo].algo)
+                      << ": warm-up "
+                      << std::chrono::duration_cast<std::chrono::milliseconds>(startTime - warmupStart).count()
+                      << " ms, " << usPerRun(algoTime) << " us per run" << std::endl;
+          }
           if (algoTime < bestTime)
           {
             bestAlgo = algo;
@@ -2173,9 +2188,8 @@ void hipblaslt_gemm(const Tensor *inputA,
         if (bestAlgo >= 0)
         {
           if (logTuning)
-            std::cout << "[INFO] Select hipBLASLt algo " << bestAlgo << " with time "
-                      << std::chrono::duration_cast<std::chrono::nanoseconds>(bestTime).count() / tuneLoopCount
-                      << " ns" << std::endl;
+            std::cout << "[INFO] Select hipBLASLt algo " << bestAlgo << " with time " << usPerRun(bestTime)
+                      << " us" << std::endl;
         }
       }
       else if (firstAlgo < algoTuneCount)
