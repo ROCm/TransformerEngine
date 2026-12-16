@@ -2068,8 +2068,9 @@ void hipblaslt_gemm(const Tensor *inputA,
     {
       int firstAlgo = getIntEnv("TE_HIPBLASLT_ALGO_SELECTION", 0, 0);
       int tuneLoopCount = getIntEnv("TE_HIPBLASLT_TUNING_RUN_COUNT", 0, 0);
-      // gfx942/gfx950 reach their power limit within ~20 ms; gfx1250 runs above it for ~100 ms
-      int tuneWarmupMs = getIntEnv("TE_HIPBLASLT_TUNING_WARMUP_MS", cuda::sm_arch() == 125 ? 200 : 25, 0);
+      // After lower power (idle, or a slower algo), GEMMs first run faster than sustained: on gfx950
+      // up to 7% for ~25 ms, on gfx1250 up to 11% for ~100 ms; after 200 ms both are within ~2%.
+      int tuneWarmupMs = getIntEnv("TE_HIPBLASLT_TUNING_WARMUP_MS", 200, 0);
       // Timing the candidates of an accumulating GEMM would add A*B into its output again on every run
       const bool skipTuning = tuneLoopCount > 0 && accumulate;
       if (skipTuning)
@@ -2117,6 +2118,12 @@ void hipblaslt_gemm(const Tensor *inputA,
         using tuning_clock = std::chrono::steady_clock;
         tuning_clock::now(); //the first call takes little longer so do it outside the loop
         tuning_clock::duration bestTime = tuning_clock::duration::max();
+        // Time per run in us, to 0.1 us
+        auto usPerRun = [&](tuning_clock::duration time)
+        {
+          const int64_t tenths = std::chrono::duration_cast<std::chrono::nanoseconds>(time).count() / tuneLoopCount / 100;
+          return std::to_string(tenths / 10) + "." + std::to_string(tenths % 10);
+        };
         auto runAlgo = [&](int algo, int64_t count)
         {
           for (int64_t loop=0; loop<count; loop++)
@@ -2167,10 +2174,8 @@ void hipblaslt_gemm(const Tensor *inputA,
           if (logTuning) {
             std::cout << "[INFO] hipBLASLt algo [" << algo << "] " << cached_algo.getAlgoId(algoArr[algo].algo)
                       << ": warm-up "
-                      << std::chrono::duration_cast<std::chrono::microseconds>(startTime - warmupStart).count()
-                      << " us, "
-                      << std::chrono::duration_cast<std::chrono::nanoseconds>(algoTime).count() / tuneLoopCount
-                      << " ns per run" << std::endl;
+                      << std::chrono::duration_cast<std::chrono::milliseconds>(startTime - warmupStart).count()
+                      << " ms, " << usPerRun(algoTime) << " us per run" << std::endl;
           }
           if (algoTime < bestTime)
           {
@@ -2182,9 +2187,8 @@ void hipblaslt_gemm(const Tensor *inputA,
         if (bestAlgo >= 0)
         {
           if (logTuning)
-            std::cout << "[INFO] Select hipBLASLt algo " << bestAlgo << " with time "
-                      << std::chrono::duration_cast<std::chrono::nanoseconds>(bestTime).count() / tuneLoopCount
-                      << " ns" << std::endl;
+            std::cout << "[INFO] Select hipBLASLt algo " << bestAlgo << " with time " << usPerRun(bestTime)
+                      << " us" << std::endl;
         }
       }
       else if (firstAlgo < algoTuneCount)
