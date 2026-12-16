@@ -179,7 +179,7 @@ def _compute_mxfp8_support() -> Tuple[bool, str]:
         if os.getenv("NVTE_ROCM_ENABLE_MXFP8", "0") == "0":
             return False, "MXFP8 support is not enabled."
         gpu_arch = get_device_compute_capability()
-        if gpu_arch in ((9, 5),): #TODO: enable for gfx1250 when GEMM is available
+        if gpu_arch in ((9, 5), (12, 5)):
             return True, ""
         return False, "Device arch gfx95x or newer is required for MXFP8 execution."
     if get_device_compute_capability() >= (12, 0):
@@ -220,9 +220,15 @@ def _compute_mxfp4_support() -> Tuple[bool, str]:
     """Return if mxfp4 support is available"""
     if IS_HIP_EXTENSION:
         gpu_arch = get_device_compute_capability()
-        if gpu_arch in ((9, 5),):  # TODO: enable for gfx1250 when GEMM is available
+        if gpu_arch == (9, 5):
             return True, ""
-        return False, "Device arch gfx95x is required for MXFP4 execution."
+        if gpu_arch == (12, 5):
+            try:
+                from .flydsl_kernels.gemm import te_generic_gemm_flydsl  # noqa: F401
+            except ImportError as e:
+                return False, f"MXFP4 on gfx1250 requires the FlyDSL GEMM backend: {e}"
+            return True, ""
+        return False, "Device arch gfx950 or gfx1250 is required for MXFP4 execution."
     return False, "Only ROCm supports MXFP4"
 
 
@@ -279,7 +285,9 @@ def check_fp8_ue5m3_support() -> Tuple[bool, str]:
 
         def _check_support() -> Tuple[bool, str]:
             if IS_HIP_EXTENSION:
-                return False, "FP8 UE5M3 is not supported on ROCm."
+                # UE5M3 scales work wherever NVFP4 does: gfx1250 runs the GEMM natively where
+                # hipBLASLt has the kernels, otherwise (and on gfx950) TE dequantizes to BF16.
+                return check_nvfp4_support()
             if get_device_compute_capability() != (10, 7):  # Rubin
                 return False, "Device compute capability 10.7 is required for FP8 UE5M3 support."
             if float(torch.version.cuda) < 13.4:
@@ -383,13 +391,9 @@ def get_align_size_for_quantization(recipe: Recipe) -> int:
     if recipe.mxfp4():
         return 256
     if IS_HIP_EXTENSION and recipe.float8_block_scaling():
-        # CDNA3 (gfx942) blockwise FP8 GEMM needs K padded to 128; the Triton path
-        # (NVTE_USE_BLOCKWISE_GMM_TRITON) pads K internally, so it stays 16-aligned.
-        if (
-            get_device_compute_capability() == (9, 4)
-            and os.environ.get("NVTE_USE_BLOCKWISE_GMM_TRITON", "0") != "1"
-        ):
-            return 128
+        # ROCm blockwise FP8 GEMMs need K % 128 == 0, and the split size is K in grouped wgrad.
+        # Triton GroupedLinear pads K itself but falls back to these GEMMs when ineligible.
+        return 128
     return 16
 
 
@@ -1856,19 +1860,26 @@ class MXFP4BlockScalingRecipeState(RecipeState):
         # scales are plain (VEC32_UE8M0) by default, but can optionally be pre-swizzled into
         # the 32x8 tile order that hipBLASLt's BLK32_UE8M0_32_8_EXT (mode 1001) reads in place
         # -- opt in via the recipe's use_swizzled_scales flag. The AITER a4w4 backend always
-        # needs the 16x16 weight shuffle and swizzled scales.
-        use_hipblaslt = bool(int(os.environ.get("NVTE_ROCM_USE_HIPBLASLT_MXFP4", "0")))
+        # needs the 16x16 weight shuffle and swizzled scales. FlyDSL (gfx1250) takes plain data
+        # and scales.
+        use_flydsl = IS_HIP_EXTENSION and get_device_compute_capability() == (12, 5)
+        use_hipblaslt = not use_flydsl and bool(
+            int(os.environ.get("NVTE_ROCM_USE_HIPBLASLT_MXFP4", "0"))
+        )
         use_swizzled = use_hipblaslt and self.recipe.use_swizzled_scales
         # AITER path swizzles scales; hipBLASLt path swizzles only when the recipe opts in.
         # FP4 data shuffle stays off on the hipBLASLt path regardless
-        swizzled_scales = use_swizzled if use_hipblaslt else True
+        if use_flydsl:
+            swizzled_scales = False
+        else:
+            swizzled_scales = use_swizzled if use_hipblaslt else True
 
         if self.mode == "forward":
 
             def _make_quantizer(idx: int):
                 is_activation = idx % 3 == 0
                 is_weight = idx % 3 == 1
-                if use_hipblaslt:
+                if use_hipblaslt or use_flydsl:
                     shuffle_rowwise_data = False
                     shuffle_columnwise_data = False
                 elif is_activation:

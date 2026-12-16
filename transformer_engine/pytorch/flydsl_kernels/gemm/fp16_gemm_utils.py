@@ -85,7 +85,8 @@ class G2SLoader:
         self.gl_src = gl_src
         self.gl_offsets = gl_offsets
         self.n_load_steps = n_load_steps
-        self.wave_id = wave_id
+        # readfirstlane keeps the LDS destination (M0) scalar and loop-invariant.
+        self.wave_id = fx.Int32(fx.rocdl.readfirstlane(fx.Int32.ir_type, fx.Int32(wave_id)))
         self.n_waves = fx.block_dim.x // 64
 
     def _lds_dst_at(self, lds_dst, step):
