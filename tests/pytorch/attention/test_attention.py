@@ -4,6 +4,7 @@
 #
 # See LICENSE for license information.
 import collections
+import contextlib
 import logging
 import os
 import re
@@ -12,7 +13,7 @@ import sys
 import pathlib
 import copy
 from dataclasses import replace
-from typing import Any, Dict, List, NamedTuple, Tuple, Union
+from typing import Any, Dict, List, NamedTuple, Optional, Tuple, Union
 
 from packaging.version import Version as PkgVersion
 import pytest
@@ -125,8 +126,48 @@ if IS_HIP_EXTENSION:
     def reset_attn_backend():
         env = EnvVarCleaner(["NVTE_FLASH_ATTN", "NVTE_FUSED_ATTN", "NVTE_UNFUSED_ATTN",
                             "NVTE_FUSED_ATTN_CK", "NVTE_FUSED_ATTN_AOTRITON",
+                            "NVTE_FUSED_ATTN_MI450",
                             "NVTE_CK_USES_FWD_V3", "NVTE_CK_USES_BWD_V3", "NVTE_FP8_DPA_BWD"])
         yield
+
+
+@contextlib.contextmanager
+def fused_attn_backend_env(backend: str):
+    """ROCm: enable only the fused-attn ``backend`` (CK, AOTRITON or MI450) inside the block."""
+    names = [f"NVTE_FUSED_ATTN_{b}" for b in ("CK", "AOTRITON", "MI450")]
+    saved = {name: os.environ.get(name) for name in names}
+    for name in names:
+        os.environ[name] = "1" if name == f"NVTE_FUSED_ATTN_{backend}" else "0"
+    try:
+        yield
+    finally:
+        for name, value in saved.items():
+            if value is None:
+                os.environ.pop(name, None)
+            else:
+                os.environ[name] = value
+        _attention_backends["backend_selection_requires_update"] = True
+
+
+def mi450_is_training(config: ModelConfig, is_training: bool, **probe_kwargs) -> Optional[bool]:
+    """ROCm: how the opt-in MI450 (gfx1250) fused-attn backend runs ``config``, to test it next to
+    the backends a test compares: with ``is_training`` if it supports that, else forward-only
+    (False) when ``is_training`` asks for a backward it does not have, else None (not at all).
+
+    Not thd: ``run_dot_product_attention`` always passes ``cu_seqlens_*_padded`` as their own tensors, which reach
+    the library as ``seq_offsets_*`` (padding between sequences), and its kernels refuse that at the call."""
+    if not IS_HIP_EXTENSION:
+        return None
+    layout = probe_kwargs.get("qkv_layout") or ""
+    if layout.startswith("t") or "_t" in layout:  # thd_thd_thd, t3hd, th3d, thd_t2hd, ...
+        return None
+    for training in dict.fromkeys((is_training, False)):
+        _, _, backends = get_available_attention_backends(
+            config, is_training=training, include_mi450=True, **probe_kwargs
+        )
+        if FusedAttnBackend["MI450"] in backends:
+            return training
+    return None
 
 
 @pytest.mark.parametrize(
@@ -448,11 +489,27 @@ def test_dot_product_attention(
     ):
         flash_attn_supported = True
 
+    # The opt-in MI450 backend, run on its own and checked against the others (forward-only when
+    # the comparison trains but MI450 has no backward for this config).
+    mi450_training = mi450_is_training(
+        config,
+        is_training,
+        qkv_dtype=dtype,
+        qkv_layout=qkv_layout,
+        pad_between_seqs=pad_between_seqs,
+        deterministic=_deterministic,
+        num_tokens_q=num_tokens_q,
+        num_tokens_kv=num_tokens_kv,
+    )
+
     # Skip if only unfused backend is supported
     # Double-count the CK backend since we want to compare V2/V3 kernels
     has_ck_backend = IS_HIP_EXTENSION and FusedAttnBackend["CK"] in fused_attn_backends
     if not has_ck_backend and (
-        len(fused_attn_backends) + flash_attn_supported + unfused_attn_supported
+        len(fused_attn_backends)
+        + flash_attn_supported
+        + unfused_attn_supported
+        + (mi450_training is not None)
     ) < 2:
         pytest.skip("Less than two backends to compare.")
 
@@ -551,8 +608,39 @@ def test_dot_product_attention(
             declarative_packed=declarative_packed,
         )
 
+    # MI450 FusedAttention backend
+    if mi450_training is not None:
+        with fused_attn_backend_env("MI450"):
+            mi450_attn_fwd, _, mi450_attn_bwd = run_dot_product_attention(
+                dtype,
+                config,
+                "FusedAttention",
+                ckpt_attn,
+                qkv_layout,
+                pad_between_seqs,
+                mi450_training,
+                declarative_packed=declarative_packed,
+            )
+
     # Compare results
     logging.info(f"[test_dot_product_attention]: is_training = {is_training}")
+    if mi450_training is not None:
+        mi450_refs = []
+        if fused_attn_supported:
+            mi450_refs.append(("fused", fused_attn_fwd, fused_attn_bwd))
+        if unfused_attn_supported:
+            mi450_refs.append(("unfused", unfused_attn_fwd, unfused_attn_bwd))
+        if flash_attn_supported:
+            mi450_refs.append(("flash", flash_attn_fwd, flash_attn_bwd))
+        for name, ref_fwd, ref_bwd in mi450_refs:
+            logging.info(
+                f"[test_dot_product_attention]: MI450 fused attn vs {name} attn"
+                f" ({'fwd+bwd' if mi450_training else 'fwd'})"
+            )
+            torch.testing.assert_close(mi450_attn_fwd, ref_fwd, **tols)
+            if mi450_training:
+                for i, _ in enumerate(ref_bwd):
+                    torch.testing.assert_close(mi450_attn_bwd[i], ref_bwd[i], **tols)
     if unfused_attn_supported and flash_attn_supported:
         logging.info("[test_dot_product_attention]: unfused attn vs flash attn")
         torch.testing.assert_close(flash_attn_fwd, unfused_attn_fwd, **tols)
@@ -2517,11 +2605,27 @@ def test_transformer_layer(
         )
         flash_attn_supported, fused_attn_supported, unfused_attn_supported = available_backends
 
+    # The opt-in MI450 backend, run on its own and checked against the others.
+    mi450_training = mi450_is_training(
+        config,
+        is_training,
+        qkv_dtype=dtype,
+        qkv_layout=(
+            qkv_format.replace("hd", "h3d") if fused_qkv_params else qkv_format.replace("hd", "3hd")
+        ),
+        deterministic=_deterministic,
+        num_tokens_q=num_tokens_q,
+        num_tokens_kv=num_tokens_kv,
+    )
+
     # Skip if only unfused backend is supported
     # Double-count the CK backend since we want to compare V2/V3 kernels
     has_ck_backend = IS_HIP_EXTENSION and FusedAttnBackend["CK"] in fused_attn_backends
     if not has_ck_backend and (
-        len(fused_attn_backends) + flash_attn_supported + unfused_attn_supported
+        len(fused_attn_backends)
+        + flash_attn_supported
+        + unfused_attn_supported
+        + (mi450_training is not None)
     ) < 2:
         pytest.skip("Less than two backends to compare.")
     # Skip if qkv_format = thd and "padding" not in attn_mask_type
@@ -2609,7 +2713,37 @@ def test_transformer_layer(
             is_training,
         )
 
+    # MI450 FusedAttention backend
+    if mi450_training is not None:
+        with fused_attn_backend_env("MI450"):
+            mi450_attn_fwd, mi450_attn_bwd = _run_transformer_layer(
+                dtype,
+                config,
+                "FusedAttention",
+                ckpt_attn,
+                qkv_format,
+                fused_qkv_params,
+                RoPE,
+                mi450_training,
+            )
+
     logging.info(f"[test_transformer_layer]: is_training = {is_training}")
+    if mi450_training is not None:
+        mi450_refs = []
+        if fused_attn_supported:
+            mi450_refs.append(("fused", fused_attn_fwd, fused_attn_bwd))
+        if unfused_attn_supported:
+            mi450_refs.append(("unfused", unfused_attn_fwd, unfused_attn_bwd))
+        if flash_attn_supported:
+            mi450_refs.append(("flash", flash_attn_fwd, flash_attn_bwd))
+        for name, ref_fwd, ref_bwd in mi450_refs:
+            logging.info(
+                f"[test_transformer_layer]: MI450 fused attn vs {name} attn"
+                f" ({'fwd+bwd' if mi450_training else 'fwd'})"
+            )
+            torch.testing.assert_close(mi450_attn_fwd, ref_fwd, **tols)
+            if mi450_training:
+                torch.testing.assert_close(mi450_attn_bwd, ref_bwd, **tols)
     if unfused_attn_supported and fused_attn_supported:
         logging.info("[test_transformer_layer]: unfused attn vs fused attn")
         torch.testing.assert_close(fused_attn_fwd, unfused_attn_fwd, **tols)
