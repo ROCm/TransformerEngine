@@ -157,12 +157,10 @@ static inline bool has_sufficient_workspace(const GroupedGemmRunContext& ctx) {
   return true;
 }
 
-template <typename Kernel, typename DescContainer>
+template <typename Kernel, int kBlockPerCu = 1, typename DescContainer>
 static inline bool launch_grouped_gemm_kernel(const DescContainer& descs,
                                               const GroupedGemmRunContext& ctx,
                                               const ck_tile::stream_config& stream_cfg) {
-  constexpr int kBlockPerCu = 1;
-
   const dim3 blocks = Kernel::BlockSize();
   const dim3 grids  = Kernel::GridSize(descs);
   auto kargs = Kernel::MakeKargs(descs);
