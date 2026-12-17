@@ -88,6 +88,12 @@ def pytest_addoption(parser):
              "benchmarks, then round 2, ...; shuffled within a round), each with 1/R of the "
              "timing budget, and pool the rounds (default: 1).",
     )
+    # TODO: Remove with the old shape set (after 2027-01-31).
+    group.addoption(
+        "--old-shapes", action="store_true", default=False,
+        help="Run the GEMM and grouped GEMM benchmarks on the old shape set, to compare "
+             "with runs from before the shapes changed.",
+    )
     group.addoption(
         "--dashboard-run", action="store_true", default=False,
         help="Collect all families into one run dir (born-tagged CSVs + samples/ + "

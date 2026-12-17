@@ -40,6 +40,8 @@ import pytest
 import torch
 import transformer_engine.pytorch as te
 from utils import (
+    M_SIZE_LIST,
+    OLD_MODEL_CONFIGS,
     PRECISION_ENV,
     build_recipes,
     generate_gemm_test_cases,
@@ -163,10 +165,12 @@ def _flydsl_fell_back(fn):
             os.environ["NVTE_FLYDSL_GEMM_WARN_FALLBACK"] = prev
 
 
-def generate_cases():
+def generate_cases(old_shapes=False):
     """Cross the shared dense GEMM shapes with each precision, backend, direction."""
     cases = []
-    for base in generate_gemm_test_cases():
+    # TODO: Remove the old shape set after 2027-01-31.
+    shapes = (OLD_MODEL_CONFIGS, M_SIZE_LIST) if old_shapes else ()
+    for base in generate_gemm_test_cases(*shapes):
         for precision in RECIPES:
             for backend in _backends_for(precision):
                 for direction in ("fwd", "bwd"):
@@ -187,6 +191,7 @@ def _case_id(c):
     return f"{c['Case']}-{c['Precision']}-{c['Backend']}-{c['Direction']}-M{c['M']}"
 
 
+# TODO: Remove with the old shape set (after 2027-01-31); only it has these M values.
 def _known_hipblaslt_qkv_xfail(c):
     """Llama3.1-405B/TP8-QKV bf16/nvfp4 hipBLASLt GEMM hits a hipBLASLt algo bug --
     the top heuristic algo returns HIPBLASLT status 6 (INTERNAL_ERROR) at small M on
@@ -251,7 +256,7 @@ def bench_gemm(Case, Precision, Direction, M, N, K, dtype):
 
 def pytest_generate_tests(metafunc):
     if "case" in metafunc.fixturenames:
-        cases = generate_cases()
+        cases = generate_cases(metafunc.config.getoption("--old-shapes"))
         params = [
             pytest.param(c, id=_case_id(c), marks=_marks_for(c))
             for c in cases
