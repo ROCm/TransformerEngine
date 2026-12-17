@@ -142,6 +142,8 @@ void persistent_rs_mxfp8_gemm(const gl<fp8e4m3, 1, 1, -1, -1> A, const gl<fp8e4m
                                                             HALF_COL * b_row_stride, b_row_stride, Bs);
         const ScaleLoad s_dma = prefill_scale_load(scale_A_gl, scale_B_gl, sa_batch, 2 * sb_batch, sa_stride,
                                                    2 * sb_stride, scale_smem);
+        const TileLoad &a_k0 = a_dma;
+        const TileLoad &b_k0 = b_dma;
 
 #include "../mxfp8_tn_preload.inc"
 

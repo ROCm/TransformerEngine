@@ -27,6 +27,8 @@
     uint32_t sw_A[copies_A], sw_B[copies_B];
     G::prefill_swizzled_offsets(As[0][0], A_local, sw_A);
     G::prefill_swizzled_offsets(Bs[0][0], B_local, sw_B);
+    uint32_t (&sw_A0)[copies_A] = sw_A;
+    uint32_t (&sw_B0)[copies_B] = sw_B;
 
     const T *a_base = (const T *)&A_local[{0, 0, 0, 0}];
     const T *b_base = (const T *)&B_local[{0, 0, 0, 0}];
