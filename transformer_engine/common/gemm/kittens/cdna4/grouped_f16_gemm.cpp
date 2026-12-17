@@ -10,13 +10,6 @@
 #include <utility>
 #include <vector>
 
-static void warn_fallback(const char *reason) {
-    const char *v = std::getenv("NVTE_CUTLASS_GROUPED_GEMM_WARN_FALLBACK");
-    if (v && v[0] == '1') {
-        fprintf(stderr, "[HK-grouped_f16] falling back: %s\n", reason);
-    }
-}
-
 bool kittens_grouped_f16_gemm_cdna4(const GroupedF16GemmArgs &args) {
     using namespace te_kittens::cdna4;
     using namespace te_kittens::cdna4::grouped_f16;
@@ -25,11 +18,11 @@ bool kittens_grouped_f16_gemm_cdna4(const GroupedF16GemmArgs &args) {
     const int N = args.N;
     const int K = args.K;
     if (args.out_dtype != args.in_dtype && args.out_dtype != KITTENS_FLOAT32) {
-        warn_fallback("output must be the input type or fp32");
+        kittens_warn_fallback("HK-grouped_f16", "output must be the input type or fp32");
         return false;
     }
     if (N <= 0 || K <= 0 || N % BLOCK_ROW != 0 || K % BLOCK_COL != 0) {
-        warn_fallback("weight dims must be multiples of 256");
+        kittens_warn_fallback("HK-grouped_f16", "weight dims must be multiples of 256");
         return false;
     }
     bool bias = false;
@@ -40,19 +33,19 @@ bool kittens_grouped_f16_gemm_cdna4(const GroupedF16GemmArgs &args) {
     }
     if (bias) {
         if (!transa && !transb) {
-            warn_fallback("bias with NN");
+            kittens_warn_fallback("HK-grouped_f16", "bias with NN");
             return false;
         }
         if (transa == args.grad) {
-            warn_fallback("bias is fprop's (TN) or dbias is wgrad's (NT, grad)");
+            kittens_warn_fallback("HK-grouped_f16", "bias is fprop's (TN) or dbias is wgrad's (NT, grad)");
             return false;
         }
         if (transa && args.bias_dtype != args.in_dtype) {
-            warn_fallback("bias type must be the input type");
+            kittens_warn_fallback("HK-grouped_f16", "bias type must be the input type");
             return false;
         }
         if (transb && args.bias_dtype != args.out_dtype) {
-            warn_fallback("dbias type must be the output type");
+            kittens_warn_fallback("HK-grouped_f16", "dbias type must be the output type");
             return false;
         }
     }
@@ -61,7 +54,7 @@ bool kittens_grouped_f16_gemm_cdna4(const GroupedF16GemmArgs &args) {
     const size_t lim     = size_t(1) << 31;
     const size_t max_row = size_t(std::max(N, K)) * es_max;
     if (size_t(N) * K * es_max >= lim) {
-        warn_fallback("weight extent >= 2 GiB");
+        kittens_warn_fallback("HK-grouped_f16", "weight extent >= 2 GiB");
         return false;
     }
 
@@ -72,18 +65,18 @@ bool kittens_grouped_f16_gemm_cdna4(const GroupedF16GemmArgs &args) {
         const void *bias_g = bias ? args.bias_array[g] : nullptr;
         if (m == 0) {
             if (transb && ((!args.accumulate && args.D_array[g] == nullptr) || (bias && bias_g == nullptr))) {
-                warn_fallback("null output of an empty expert");
+                kittens_warn_fallback("HK-grouped_f16", "null output of an empty expert");
                 return false;
             }
             continue;
         }
         if (size_t(m) * max_row >= lim) {
-            warn_fallback("activation extent >= 2 GiB");
+            kittens_warn_fallback("HK-grouped_f16", "activation extent >= 2 GiB");
             return false;
         }
         if (args.A_array[g] == nullptr || args.B_array[g] == nullptr || args.D_array[g] == nullptr ||
             (bias && bias_g == nullptr)) {
-            warn_fallback("null operand");
+            kittens_warn_fallback("HK-grouped_f16", "null operand");
             return false;
         }
         keyed.push_back({transb ? -int(m) : 0, g});
@@ -91,7 +84,7 @@ bool kittens_grouped_f16_gemm_cdna4(const GroupedF16GemmArgs &args) {
     const uintptr_t base = reinterpret_cast<uintptr_t>(args.workspace);
     int *ctr = reinterpret_cast<int *>(kittens_align_up(base, 256));
     if (args.workspace == nullptr || reinterpret_cast<uintptr_t>(ctr) - base + 256 > args.workspace_size) {
-        warn_fallback("workspace too small");
+        kittens_warn_fallback("HK-grouped_f16", "workspace too small");
         return false;
     }
     std::sort(keyed.begin(), keyed.end());

@@ -16,25 +16,21 @@ void grouped_f16_nt_kernel(const GroupedTab tab, int num_experts, int N, int K, 
     using RT_C  = kittens::rt_fl<REG_M, REG_N, kittens::col_l, kittens::rt_16x16_s>;
     using R     = raw16_t<T>;
     __shared__ alignas(16) unsigned char s_tiles[LDS_TILES];
-    __shared__ int s_unit;
+    __shared__ int s_wgid;
+    __shared__ XcdBuckets buckets;
     static_assert(8 * sizeof(ST_AB) == LDS_TILES, "NT tiles must fill the region");
     ST_AB(&As)[2][2] = *reinterpret_cast<ST_AB(*)[2][2]>(s_tiles);
     ST_AB(&Bs)[2][2] = *reinterpret_cast<ST_AB(*)[2][2]>(s_tiles + 4 * sizeof(ST_AB));
 
     const int tiles   = tab.tile_off[num_experts];
     const int nb      = N / BLOCK_ROW;
-    const int units   = tiles + (BGRAD ? num_experts * nb : 0);
+    const int num_tiles = tiles + (BGRAD ? num_experts * nb : 0);
     const int w_tiles = K / BLOCK_COL;
-#pragma unroll 1
-    for (;;) {
-        const int u = claim(ctr, units, &s_unit);
-        if (u >= units) {
-            break;
-        }
-        if (BGRAD && u >= tiles) {
+#include "xcd_sched.inc"
+        if (BGRAD && wgid >= tiles) {
             typedef __attribute__((address_space(1))) const u32x4_t gu4;
-            const int e    = (u - tiles) / nb;
-            const int cb   = u - tiles - e * nb;
+            const int e    = (wgid - tiles) / nb;
+            const int cb   = wgid - tiles - e * nb;
             const int rows = tab.rows[e];
             const int tid  = opaque_tid();
             const int c = tid & 31, g = tid >> 5;
@@ -69,10 +65,10 @@ void grouped_f16_nt_kernel(const GroupedTab tab, int num_experts, int N, int K, 
             }
             continue;
         }
-        const int e    = hk_upper_bound(tab.tile_off, num_experts, u);
+        const int e    = hk_upper_bound(tab.tile_off, num_experts, wgid);
         const int rows = tab.rows[e];
         int mblk, nblk;
-        unit_tile(u - tab.tile_off[e], w_tiles, nb, mblk, nblk);
+        unit_tile(wgid - tab.tile_off[e], w_tiles, nb, mblk, nblk);
         const int k_real  = (rows + BLOCK_K - 1) / BLOCK_K;
         // The pipeline retires k-steps in pairs; for an odd k_real the extra step reloads k-step k_real - 1 (never
         // read) and is drained, not computed: epi_staged's first barrier orders its DMAs before the LDS reuse

@@ -8,7 +8,7 @@
 #include "kittens.cuh"
 #include "../kittens_common.h"
 #include "../kittens_kernel_common.cuh"
-#include "grouped_f16_sched.cuh"
+#include "xcd_sched_common.cuh"
 #include <cstdint>
 #include <type_traits>
 
@@ -26,6 +26,7 @@ constexpr int HALF_COL    = BLOCK_COL / 2;
 constexpr int REG_M       = BLOCK_ROW / WARPS_ROW / 2;
 constexpr int REG_N       = BLOCK_COL / WARPS_COL / 2;
 constexpr int LDS_TILES   = 131072;
+constexpr int WALK_GM     = 4;
 
 typedef uint32_t u32x4_t __attribute__((ext_vector_type(4)));
 typedef uint32_t u32x2_t __attribute__((ext_vector_type(2)));
@@ -201,6 +202,18 @@ __device__ __forceinline__ void epi_t16(kittens::i32x4 srd, const CT &ct, int m0
         }
     }
     const uint32_t lo = (uint32_t)((m0 + (lane & 15)) * ld + n0 + c8) * (uint32_t)sizeof(O);
+    // D loads go ahead of every store: a load issued after a store to D waits for that store
+    u32x4_t d0[CT::width], d1[CT::width];
+    if constexpr (ACCUMULATE) {
+#pragma unroll
+        for (int mb = 0; mb < CT::width; mb++) {
+            const uint32_t off = lo + (uint32_t)(mb * 16 * ld) * (uint32_t)sizeof(O);
+            d0[mb] = buf_load_v4(srd, off, 0, 0);
+            if constexpr (std::is_same_v<O, float>) {
+                d1[mb] = buf_load_v4(srd, off + 16, 0, 0);
+            }
+        }
+    }
 #pragma unroll
     for (int mb = 0; mb < CT::width; mb++) {
         const float a[4] = {ct.tiles[0][mb].data[0].x, ct.tiles[0][mb].data[0].y, ct.tiles[0][mb].data[1].x,
@@ -217,19 +230,17 @@ __device__ __forceinline__ void epi_t16(kittens::i32x4 srd, const CT &ct, int m0
         const uint32_t off = lo + (uint32_t)(mb * 16 * ld) * (uint32_t)sizeof(O);
         if constexpr (ACCUMULATE) {
             if constexpr (std::is_same_v<O, float>) {
-                const f32x4_t d0 = __builtin_bit_cast(f32x4_t, buf_load_v4(srd, off, 0, 0));
-                const f32x4_t d1 = __builtin_bit_cast(f32x4_t, buf_load_v4(srd, off + 16, 0, 0));
+                const f32x4_t f0 = __builtin_bit_cast(f32x4_t, d0[mb]), f1 = __builtin_bit_cast(f32x4_t, d1[mb]);
 #pragma unroll
                 for (int i = 0; i < 4; i++) {
-                    v[i] += d0[i];
-                    v[4 + i] += d1[i];
+                    v[i] += f0[i];
+                    v[4 + i] += f1[i];
                 }
             } else {
-                const u32x4_t d0 = buf_load_v4(srd, off, 0, 0);
 #pragma unroll
                 for (int i = 0; i < 4; i++) {
-                    v[2 * i] += lo16<O>(d0[i]);
-                    v[2 * i + 1] += hi16<O>(d0[i]);
+                    v[2 * i] += lo16<O>(d0[mb][i]);
+                    v[2 * i + 1] += hi16<O>(d0[mb][i]);
                 }
             }
         }
@@ -300,9 +311,10 @@ template <typename O, bool ACCUMULATE, typename RT>
 __device__ __forceinline__ void epi_staged(unsigned char *lds, const RT &c00, const RT &c01, const RT &c10,
                                            const RT &c11, int rf0, int cf0, int lane, kittens::i32x4 srd, int ld) {
     static_assert(2 * RT::rows == HALF_ROW && 8 * RT::cols == BLOCK_COL, "tile geometry");
-    __syncthreads();
+    constexpr int HK = HALF_ROW * BLOCK_COL / 4 / NUM_THREADS;
     int tid_c = (int)threadIdx.x;
     asm volatile("" : "+v"(tid_c));
+    __syncthreads();
     if constexpr (!std::is_same_v<O, float> && !ACCUMULATE) {
         auto *st = (__attribute__((address_space(3))) uint16_t *)(lds_u8 *)lds;
         lds_put16<O>(st, c00, rf0, cf0, BLOCK_COL, lane);
@@ -326,26 +338,39 @@ __device__ __forceinline__ void epi_staged(unsigned char *lds, const RT &c00, co
             }
             lds_put32(st, h ? c10 : c00, rf0, cf0, BLOCK_COL, lane);
             lds_put32(st, h ? c11 : c01, rf0, cf0 + WARPS_COL, BLOCK_COL, lane);
+            u32x4_t d[HK];
+            if constexpr (ACCUMULATE) {
+#pragma unroll
+                for (int k = 0; k < HK; k++) {
+                    const int q = tid_c + k * NUM_THREADS, r = q >> 6, ch = q & 63;
+                    const uint32_t off = (uint32_t)(((h * HALF_ROW + r) * ld + ch * 4) * (int)sizeof(O));
+                    if constexpr (std::is_same_v<O, float>) {
+                        d[k] = buf_load_v4(srd, off, 0, 0);
+                    } else {
+                        const u32x2_t t = buf_load_v2(srd, off, 0, 0);
+                        d[k] = u32x4_t{t[0], t[1], 0, 0};
+                    }
+                }
+            }
             __syncthreads();
 #pragma unroll
-            for (int k = 0; k < HALF_ROW * BLOCK_COL / 4 / NUM_THREADS; k++) {
+            for (int k = 0; k < HK; k++) {
                 const int q = tid_c + k * NUM_THREADS, r = q >> 6, ch = q & 63;
                 const f32x2_t x = sv[2 * q], y = sv[2 * q + 1];
                 float v[4] = {x[0], x[1], y[0], y[1]};
                 const uint32_t off = (uint32_t)(((h * HALF_ROW + r) * ld + ch * 4) * (int)sizeof(O));
                 if constexpr (ACCUMULATE) {
                     if constexpr (std::is_same_v<O, float>) {
-                        const f32x4_t d = __builtin_bit_cast(f32x4_t, buf_load_v4(srd, off, 0, 0));
+                        const f32x4_t f = __builtin_bit_cast(f32x4_t, d[k]);
 #pragma unroll
                         for (int i = 0; i < 4; i++) {
-                            v[i] += d[i];
+                            v[i] += f[i];
                         }
                     } else {
-                        const u32x2_t d = buf_load_v2(srd, off, 0, 0);
-                        v[0] += lo16<O>(d[0]);
-                        v[1] += hi16<O>(d[0]);
-                        v[2] += lo16<O>(d[1]);
-                        v[3] += hi16<O>(d[1]);
+                        v[0] += lo16<O>(d[k][0]);
+                        v[1] += hi16<O>(d[k][0]);
+                        v[2] += lo16<O>(d[k][1]);
+                        v[3] += hi16<O>(d[k][1]);
                     }
                 }
                 if constexpr (std::is_same_v<O, float>) {
@@ -359,6 +384,15 @@ __device__ __forceinline__ void epi_staged(unsigned char *lds, const RT &c00, co
             }
         }
     }
+}
+
+__device__ __forceinline__ void unit_tile(int li, int w_tiles, int d_tiles, int &tw, int &td) {
+    const int band  = li / (WALK_GM * w_tiles);
+    const int first = band * WALK_GM;
+    const int gsz   = d_tiles - first < WALK_GM ? d_tiles - first : WALK_GM;
+    const int q     = li - band * WALK_GM * w_tiles;
+    td = first + q % gsz;
+    tw = q / gsz;
 }
 
 void launch_grouped_f16_tn(const GroupedTab &tab, int num_experts, int N, int K, int grid, int *ctr, int in_dtype,

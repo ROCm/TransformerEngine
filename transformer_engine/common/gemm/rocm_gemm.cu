@@ -2734,35 +2734,19 @@ static bool kittens_env_set(const char *name) {
     return v && v[0] == '1';
 }
 
-static bool kittens_grouped_mxfp8_enabled() {
-    static bool enabled = [] {
-        if (!kittens_mxfp8_supported() || cuda::sm_arch() != 95) {
-            return false;
-        }
-        bool use    = kittens_env_set("NVTE_USE_CUTLASS_GROUPED_GEMM");
-        bool use_hk = kittens_env_set("NVTE_USE_HIPKITTENS_GROUPED_GEMM");
-        bool use_ck = kittens_env_set("NVTE_USE_CK_GROUPED_GEMM");
-        if (use_hk && use_ck) {
-            fprintf(stderr, "[HK-grouped] both NVTE_USE_HIPKITTENS_GROUPED_GEMM and "
-                    "NVTE_USE_CK_GROUPED_GEMM set; defaulting to HipKittens\n");
-        }
-        return use_hk || (use && !use_ck);
-    }();
-    return enabled;
-}
-
-static bool kittens_grouped_warn_fallback() {
-    static bool warn = kittens_env_set("NVTE_CUTLASS_GROUPED_GEMM_WARN_FALLBACK");
-    return warn;
+// Read per call: tests switch the grouped backend within one process
+static bool kittens_grouped_enabled() {
+    return kittens_env_set("NVTE_USE_HIPKITTENS_GROUPED_GEMM") ||
+           (kittens_env_set("NVTE_USE_CUTLASS_GROUPED_GEMM") && !kittens_env_set("NVTE_USE_CK_GROUPED_GEMM"));
 }
 
 bool try_kittens_grouped_mxfp8_gemm(const NVTETensor *A, const NVTETensor *B, NVTETensor *D,
     int num_gemms, bool transa, bool transb, NVTETensor *workspace,
     bool accumulate, cudaStream_t stream) {
     if (accumulate || num_gemms <= 1) return false;
-    if (!kittens_grouped_mxfp8_enabled()) return false;
-
-    const bool warn_fallback = kittens_grouped_warn_fallback();
+    if (!kittens_grouped_enabled() || !kittens_mxfp8_supported() || cuda::sm_arch() != 95) {
+        return false;
+    }
 
     std::vector<const void *> a_ptrs(num_gemms), b_ptrs(num_gemms), c_ptrs(num_gemms);
     std::vector<const void *> sa_ptrs(num_gemms), sb_ptrs(num_gemms);
@@ -2782,9 +2766,7 @@ bool try_kittens_grouped_mxfp8_gemm(const NVTETensor *A, const NVTETensor *B, NV
         const void *b_scale = transb ? tB->columnwise_scale_inv.dptr : tB->scale_inv.dptr;
 
         if (!a_data || !b_data) {
-            if (warn_fallback) {
-                fprintf(stderr, "[HK-grouped] null data pointer at expert %d\n", i);
-            }
+            kittens_warn_fallback("HK-grouped", "null data pointer");
             return false;
         }
 
@@ -2802,9 +2784,7 @@ bool try_kittens_grouped_mxfp8_gemm(const NVTETensor *A, const NVTETensor *B, NV
             b_dtype = static_cast<int>(transb ? tB->columnwise_data.dtype : tB->data.dtype);
         } else {
             if (m_i != ref_m || k_i != ref_k) {
-                if (warn_fallback) {
-                    fprintf(stderr, "[HK-grouped] M or K varies across experts\n");
-                }
+                kittens_warn_fallback("HK-grouped", "M or K varies across experts");
                 return false;
             }
         }
@@ -2831,10 +2811,7 @@ bool try_kittens_grouped_mxfp8_gemm(const NVTETensor *A, const NVTETensor *B, NV
         size_t sb_actual = (const uint8_t *)sb_ptrs[i] - (const uint8_t *)sb_ptrs[0];
 
         if (b_actual != b_expect || c_actual != c_expect || sb_actual != sb_expect) {
-            if (warn_fallback) {
-                fprintf(stderr, "[HK-grouped] non-contiguous activation/output at expert %d, "
-                        "falling back\n", i);
-            }
+            kittens_warn_fallback("HK-grouped", "non-contiguous activation/output");
             return false;
         }
         n_offset += n_arr[i];
@@ -2858,9 +2835,9 @@ bool try_kittens_grouped_mxfp8_wgrad(const NVTETensor *A, const NVTETensor *B, N
     if (transa || !transb) return false;
     if (num_gemms <= 1) return false;
 
-    if (!kittens_grouped_mxfp8_enabled()) return false;
-
-    const bool warn_fallback = kittens_grouped_warn_fallback();
+    if (!kittens_grouped_enabled() || !kittens_mxfp8_supported() || cuda::sm_arch() != 95) {
+        return false;
+    }
 
     std::vector<const void *> a_ptrs(num_gemms), b_ptrs(num_gemms);
     std::vector<void *>       d_ptrs(num_gemms);
@@ -2897,9 +2874,7 @@ bool try_kittens_grouped_mxfp8_wgrad(const NVTETensor *A, const NVTETensor *B, N
         }
 
         if (!a_data || !b_data) {
-            if (warn_fallback) {
-                fprintf(stderr, "[HK-wgrad] null data pointer at expert %d\n", i);
-            }
+            kittens_warn_fallback("HK-wgrad", "null data pointer");
             return false;
         }
 
@@ -2911,9 +2886,7 @@ bool try_kittens_grouped_mxfp8_wgrad(const NVTETensor *A, const NVTETensor *B, N
             b_dtype   = static_cast<int>(tB->columnwise_data.dtype);
         } else {
             if (N_i != ref_n || K_i != ref_k) {
-                if (warn_fallback) {
-                    fprintf(stderr, "[HK-wgrad] N or K varies across experts\n");
-                }
+                kittens_warn_fallback("HK-wgrad", "N or K varies across experts");
                 return false;
             }
         }
@@ -2939,19 +2912,14 @@ bool try_kittens_grouped_mxfp8_wgrad(const NVTETensor *A, const NVTETensor *B, N
         ws->data.dptr, ws->data.shape[0], stream);
 }
 
-// BF16/FP16 grouped GEMM (TN fprop, NN dgrad, NT wgrad); the selection flags are read per call since tests toggle them
+// BF16/FP16 grouped GEMM (TN fprop, NN dgrad, NT wgrad)
 bool try_kittens_grouped_f16_gemm(const NVTETensor *A, const NVTETensor *B, NVTETensor *D, const NVTETensor *bias,
     int num_gemms, bool transa, bool transb, bool grad, NVTETensor *workspace,
     bool accumulate, int math_sm_count, cudaStream_t stream) {
     if (num_gemms <= 1) {
         return false;
     }
-    const bool use_hk = kittens_env_set("NVTE_USE_HIPKITTENS_GROUPED_GEMM");
-    if (!use_hk && (!kittens_env_set("NVTE_USE_CUTLASS_GROUPED_GEMM") ||
-                    kittens_env_set("NVTE_USE_CK_GROUPED_GEMM"))) {
-        return false;
-    }
-    if (!kittens_grouped_f16_gemm_supported(cuda::sm_arch())) {
+    if (!kittens_grouped_enabled() || !kittens_grouped_f16_gemm_supported(cuda::sm_arch())) {
         return false;
     }
 
@@ -2962,14 +2930,10 @@ bool try_kittens_grouped_f16_gemm(const NVTETensor *A, const NVTETensor *B, NVTE
         return false;
     }
 
-    const bool warn_fallback = kittens_env_set("NVTE_CUTLASS_GROUPED_GEMM_WARN_FALLBACK");
-
     // Uniform weight [N][K]: A for TN and NN, D for NT
     const auto *tW0 = convertNVTETensorCheck((transa || !transb) ? A[0] : D[0]);
     if (tW0->data.shape.size() != 2 || tW0->data.shape[0] > INT32_MAX || tW0->data.shape[1] > INT32_MAX) {
-        if (warn_fallback) {
-            fprintf(stderr, "[HK-grouped_f16] weight is not 2D or exceeds int\n");
-        }
+        kittens_warn_fallback("HK-grouped_f16", "weight is not 2D or exceeds int");
         return false;
     }
     const size_t ref_n = tW0->data.shape[0];
@@ -2993,9 +2957,7 @@ bool try_kittens_grouped_f16_gemm(const NVTETensor *A, const NVTETensor *B, NVTE
         if (!is_delayed_tensor_scaling(tA->scaling_mode) || !is_delayed_tensor_scaling(tB->scaling_mode) ||
             !tA->has_data() || !tB->has_data() || !tD->has_data() ||
             tA->data.dtype != in_dtype || tB->data.dtype != in_dtype || tD->data.dtype != out_dtype) {
-            if (warn_fallback) {
-                fprintf(stderr, "[HK-grouped_f16] scaled, missing or mixed-type operand at expert %d\n", i);
-            }
+            kittens_warn_fallback("HK-grouped_f16", "scaled, missing or mixed-type operand");
             return false;
         }
 
@@ -3017,9 +2979,7 @@ bool try_kittens_grouped_f16_gemm(const NVTETensor *A, const NVTETensor *B, NVTE
             shapes_ok = false;
         }
         if (!shapes_ok) {
-            if (warn_fallback) {
-                fprintf(stderr, "[HK-grouped_f16] layout or shapes not covered at expert %d\n", i);
-            }
+            kittens_warn_fallback("HK-grouped_f16", "layout or shapes not covered");
             return false;
         }
 
@@ -3029,16 +2989,12 @@ bool try_kittens_grouped_f16_gemm(const NVTETensor *A, const NVTETensor *B, NVTE
         }
         if (tBias->has_data() != with_bias ||
             (with_bias && (tBias->data.dtype != bias_dtype || tBias->data.numel() != ref_n))) {
-            if (warn_fallback) {
-                fprintf(stderr, "[HK-grouped_f16] bias missing, misshaped or mixed-type at expert %d\n", i);
-            }
+            kittens_warn_fallback("HK-grouped_f16", "bias missing, misshaped or mixed-type");
             return false;
         }
         if (m_i > 0 && (!is_aligned_tensor_data(*tA, 16) || !is_aligned_tensor_data(*tB, 16) ||
                         !is_aligned_tensor_data(*tD, 16) || (with_bias && !is_aligned_tensor_data(*tBias, 16)))) {
-            if (warn_fallback) {
-                fprintf(stderr, "[HK-grouped_f16] operand not 16 B aligned at expert %d\n", i);
-            }
+            kittens_warn_fallback("HK-grouped_f16", "operand not 16 B aligned");
             return false;
         }
 

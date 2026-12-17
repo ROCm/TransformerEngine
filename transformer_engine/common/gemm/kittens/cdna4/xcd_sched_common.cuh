@@ -9,6 +9,7 @@
 namespace te_kittens::cdna4 {
 
 constexpr int SCHED_ROUNDS = 2;
+constexpr int SCHED_CHUNK  = 64;
 constexpr int NUM_XCDS_AFF = 8;
 constexpr int MAX_TAB_EXPERTS = 128;
 

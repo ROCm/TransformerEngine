@@ -17,7 +17,8 @@ void grouped_f16_nn_kernel(const GroupedTab tab, int num_experts, int N, int K, 
     using R    = raw16_t<T>;
     constexpr int B_HALF = HALF_COL * BLOCK_K;
     __shared__ alignas(16) unsigned char s_tiles[LDS_TILES];
-    __shared__ int s_unit;
+    __shared__ int s_wgid;
+    __shared__ XcdBuckets buckets;
     static_assert(4 * sizeof(ST_A) + 4 * B_HALF * sizeof(T) == LDS_TILES, "NN tiles must fill the region");
     ST_A(&As)[2][2] = *reinterpret_cast<ST_A(*)[2][2]>(s_tiles);
     T(&Bs)[2][2][B_HALF] = *reinterpret_cast<T(*)[2][2][B_HALF]>(s_tiles + 4 * sizeof(ST_A));
@@ -36,18 +37,13 @@ void grouped_f16_nn_kernel(const GroupedTab tab, int num_experts, int N, int K, 
     const uint32_t b_lds_11 = __builtin_amdgcn_readfirstlane(static_cast<uint32_t>(reinterpret_cast<uintptr_t>(&Bs[1][1][0]) + lds_warp_off));
     uint32_t sw_A[2], sw_A1[2];
 
-    const int units   = tab.tile_off[num_experts];
+    const int num_tiles = tab.tile_off[num_experts];
     const int w_tiles = K / BLOCK_COL;
-#pragma unroll 1
-    for (;;) {
-        const int u = claim(ctr, units, &s_unit);
-        if (u >= units) {
-            break;
-        }
-        const int e    = hk_upper_bound(tab.tile_off, num_experts, u);
+#include "xcd_sched.inc"
+        const int e    = hk_upper_bound(tab.tile_off, num_experts, wgid);
         const int rows = tab.rows[e];
         int block_col, block_row;
-        unit_tile(u - tab.tile_off[e], w_tiles, (rows + BLOCK_ROW - 1) / BLOCK_ROW, block_col, block_row);
+        unit_tile(wgid - tab.tile_off[e], w_tiles, (rows + BLOCK_ROW - 1) / BLOCK_ROW, block_col, block_row);
         const int rows_left = min(rows - block_row * BLOCK_ROW, BLOCK_ROW);
         const int k_tiles   = N / BLOCK_K;
         const uint32_t a_row_bytes = (uint32_t)N * sizeof(T);

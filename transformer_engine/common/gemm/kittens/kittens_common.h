@@ -308,5 +308,7 @@ struct GroupedF16GemmArgs {
     hipStream_t stream;
 };
 
+void kittens_warn_fallback(const char *tag, const char *reason);
+
 bool kittens_grouped_f16_gemm_supported(int sm_arch);
 bool kittens_grouped_f16_gemm(const GroupedF16GemmArgs &args);

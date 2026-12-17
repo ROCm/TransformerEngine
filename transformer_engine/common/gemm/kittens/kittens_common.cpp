@@ -152,6 +152,13 @@ bool kittens_fused_rs_gemm_mxfp8(const KittensRsGemmArgs &args) {
 #endif
 }
 
+void kittens_warn_fallback(const char *tag, const char *reason) {
+    const char *v = std::getenv("NVTE_CUTLASS_GROUPED_GEMM_WARN_FALLBACK");
+    if (v && v[0] == '1') {
+        fprintf(stderr, "[%s] falling back: %s\n", tag, reason);
+    }
+}
+
 bool kittens_grouped_f16_gemm_supported(int sm_arch) {
 #ifdef KITTENS_HAVE_CDNA4
     if (sm_arch == 95) {

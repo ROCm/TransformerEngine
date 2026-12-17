@@ -18,7 +18,8 @@ void grouped_f16_tn_kernel(const GroupedTab tab, int num_experts, int N, int K, 
     using R    = raw16_t<T>;
     __shared__ ST_A As[2][2];
     __shared__ ST_B Bs[2][2];
-    __shared__ int s_unit;
+    __shared__ int s_wgid;
+    __shared__ XcdBuckets buckets;
     constexpr int SZA = sizeof(ST_A);  // As[p][q] = As[0][0] + (2p + q) SZA: the fragment loads' immediate
     constexpr int SZB = sizeof(ST_B);
     static_assert(std::is_same_v<ST_A, ST_B>, "B's lane offsets are A's");
@@ -35,18 +36,13 @@ void grouped_f16_tn_kernel(const GroupedTab tab, int num_experts, int N, int K, 
     const uint32_t b_lds_11 = __builtin_amdgcn_readfirstlane(static_cast<uint32_t>(reinterpret_cast<uintptr_t>(&Bs[1][1].data[0]) + lds_warp_off));
     uint32_t sw_A[2], sw_A1[2], sw_B[2];
 
-    const int units   = tab.tile_off[num_experts];
+    const int num_tiles = tab.tile_off[num_experts];
     const int w_tiles = N / BLOCK_COL;
-#pragma unroll 1
-    for (;;) {
-        const int u = claim(ctr, units, &s_unit);
-        if (u >= units) {
-            break;
-        }
-        const int e    = hk_upper_bound(tab.tile_off, num_experts, u);
+#include "xcd_sched.inc"
+        const int e    = hk_upper_bound(tab.tile_off, num_experts, wgid);
         const int rows = tab.rows[e];
         int block_col, block_row;
-        unit_tile(u - tab.tile_off[e], w_tiles, (rows + BLOCK_ROW - 1) / BLOCK_ROW, block_col, block_row);
+        unit_tile(wgid - tab.tile_off[e], w_tiles, (rows + BLOCK_ROW - 1) / BLOCK_ROW, block_col, block_row);
         const int rows_left = min(rows - block_row * BLOCK_ROW, BLOCK_ROW);
         const int k_tiles   = K / BLOCK_K;
         const uint32_t row_bytes = (uint32_t)K * sizeof(T);

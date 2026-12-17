@@ -813,18 +813,6 @@ static bool mxfp8_gemm(
     return result;
 }
 
-// Traces why a grouped launch was declined
-static void warn_fallback(const char *tag, const char *reason) {
-    static bool enabled = [] {
-        const char *v = std::getenv("NVTE_CUTLASS_GROUPED_GEMM_WARN_FALLBACK");
-        return v && v[0] == '1';
-    }();
-    if (enabled) {
-        fprintf(stderr, "[%s] falling back: %s\n", tag, reason);
-    }
-}
-
-constexpr int SCHED_CHUNK      = 64;
 constexpr int SCHED_CTR_GLOBAL = NUM_XCDS_AFF;
 constexpr int SCHED_CTR_BYTES  = 256;
 
@@ -1211,11 +1199,11 @@ static bool grouped_mxfp8_gemm(
     bool transa, bool transb, int a_dtype, int b_dtype, int out_dtype,
     void *workspace, size_t workspace_size, hipStream_t stream) {
 
-    if (transa && transb) { warn_fallback("HK-grouped", "TT layout not supported"); return false; }
-    if (!transa && transb) { warn_fallback("HK-grouped", "NT layout: use grouped_mxfp8_wgrad"); return false; }
-    if (M % BLOCK_ROW != 0) { warn_fallback("HK-grouped", "M not 256-aligned"); return false; }
-    if (K % BLOCK_K != 0 || K < 256) { warn_fallback("HK-grouped", "K not 128-aligned or < 256"); return false; }
-    if (num_experts <= 0) { warn_fallback("HK-grouped", "num_experts <= 0"); return false; }
+    if (transa && transb) { kittens_warn_fallback("HK-grouped", "TT layout not supported"); return false; }
+    if (!transa && transb) { kittens_warn_fallback("HK-grouped", "NT layout: use grouped_mxfp8_wgrad"); return false; }
+    if (M % BLOCK_ROW != 0) { kittens_warn_fallback("HK-grouped", "M not 256-aligned"); return false; }
+    if (K % BLOCK_K != 0 || K < 256) { kittens_warn_fallback("HK-grouped", "K not 128-aligned or < 256"); return false; }
+    if (num_experts <= 0) { kittens_warn_fallback("HK-grouped", "num_experts <= 0"); return false; }
     if (out_dtype != KITTENS_BFLOAT16 && out_dtype != KITTENS_FLOAT16 && out_dtype != KITTENS_FLOAT32) {
         return false;
     }
@@ -1223,7 +1211,7 @@ static bool grouped_mxfp8_gemm(
     int total_N = 0;
     int max_N   = 0;
     for (int g = 0; g < num_experts; g++) {
-        if (N_array[g] % BLOCK_COL != 0) { warn_fallback("HK-grouped", "N_array not 256-aligned"); return false; }
+        if (N_array[g] % BLOCK_COL != 0) { kittens_warn_fallback("HK-grouped", "N_array not 256-aligned"); return false; }
         total_N += N_array[g];
         max_N = std::max(max_N, N_array[g]);
     }
@@ -1237,7 +1225,7 @@ static bool grouped_mxfp8_gemm(
     size_t sa_pk_bytes  = kittens_align_up((transa ? weight_words : act_words) * sizeof(uint32_t), 256);
     size_t sb_pk_bytes  = kittens_align_up(2 * (transa ? act_words : weight_words) * sizeof(uint32_t), 256);
     if (workspace_size < SCHED_CTR_BYTES + sa_pk_bytes + sb_pk_bytes) {
-        warn_fallback("HK-grouped", "workspace too small"); return false;
+        kittens_warn_fallback("HK-grouped", "workspace too small"); return false;
     }
 
     auto *ctr   = (int *)workspace;
@@ -1918,9 +1906,9 @@ static bool grouped_mxfp8_wgrad(const void *const *A_array, const void *const *B
     int a_dtype, int b_dtype, int out_dtype, bool accumulate,
     void *workspace, size_t workspace_size, hipStream_t stream) {
 
-    if (N % BLOCK_ROW != 0) { warn_fallback("HK-wgrad", "N not 256-aligned"); return false; }
-    if (K % BLOCK_COL != 0) { warn_fallback("HK-wgrad", "K not 256-aligned"); return false; }
-    if (num_experts <= 0)    { warn_fallback("HK-wgrad", "num_experts <= 0"); return false; }
+    if (N % BLOCK_ROW != 0) { kittens_warn_fallback("HK-wgrad", "N not 256-aligned"); return false; }
+    if (K % BLOCK_COL != 0) { kittens_warn_fallback("HK-wgrad", "K not 256-aligned"); return false; }
+    if (num_experts <= 0)    { kittens_warn_fallback("HK-wgrad", "num_experts <= 0"); return false; }
     if (out_dtype != KITTENS_BFLOAT16 && out_dtype != KITTENS_FLOAT16 && out_dtype != KITTENS_FLOAT32) {
         return false;
     }
@@ -1933,7 +1921,7 @@ static bool grouped_mxfp8_wgrad(const void *const *A_array, const void *const *B
     for (int g = 0; g < num_experts; g++) {
         int M_g = M_array[g];
         if (M_g != 0 && (M_g % BLOCK_K != 0 || M_g < 256)) {
-            warn_fallback("HK-wgrad", "M_i not 128-aligned or < 256");
+            kittens_warn_fallback("HK-wgrad", "M_i not 128-aligned or < 256");
             return false;
         }
         if (M_g == 0 && accumulate) {
@@ -1956,7 +1944,7 @@ static bool grouped_mxfp8_wgrad(const void *const *A_array, const void *const *B
     size_t sa_pk_bytes = kittens_align_up(total_sa_entries * sizeof(uint32_t), 256);
     size_t sb_pk_bytes = kittens_align_up(total_sb_entries * sizeof(uint32_t), 256);
     if (workspace_size < SCHED_CTR_BYTES + sa_pk_bytes + sb_pk_bytes) {
-        warn_fallback("HK-wgrad", "workspace too small");
+        kittens_warn_fallback("HK-wgrad", "workspace too small");
         return false;
     }
 
