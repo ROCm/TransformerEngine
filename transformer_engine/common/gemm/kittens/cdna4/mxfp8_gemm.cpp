@@ -1534,8 +1534,6 @@ void mxfp8_wgrad_nt_kernel(
     using RT_C     = kittens::rt_fl<REG_M, REG_N, kittens::col_l, kittens::rt_16x16_s>;
     using RT_C_T   = kittens::rt_fl<REG_N, REG_M, kittens::row_l, kittens::rt_16x16_s>;
 
-    constexpr bool DMA = ACCUMULATE || EDGE;
-
     __shared__ alignas(ST_A::underlying_subtile_bytes) ST_A As[2][2];
     __shared__ alignas(ST_B::underlying_subtile_bytes) ST_B Bs[2][2];
     __shared__ ST_Scale scale_smem[2][3];
@@ -1545,16 +1543,6 @@ void mxfp8_wgrad_nt_kernel(
     int warp_n = __builtin_amdgcn_readfirstlane(kittens::warpid() % WARPS_COL);
 
     using T = kittens::fp8e4m3;
-
-    constexpr int bpt = ST_A::underlying_subtile_bytes_per_thread;
-    constexpr int bpm = bpt * NUM_THREADS;
-    constexpr int copies_A = BLOCK_K * HALF_ROW * sizeof(T) / bpm;
-    constexpr int copies_B = BLOCK_K * HALF_COL * sizeof(T) / bpm;
-    uint32_t sw_A[copies_A], sw_B[copies_B];
-    if constexpr (!DMA) {
-        G::prefill_swizzled_offsets(As[0][0], A, sw_A);
-        G::prefill_swizzled_offsets(Bs[0][0], B, sw_B);
-    }
 
     uint32_t a_frag[RT_A::height];
     col_frag_addrs<RT_A>(a_frag, As[0][0], warp_m * REG_M);
@@ -1588,6 +1576,8 @@ void mxfp8_wgrad_nt_kernel(
         RT_B b0, b1;
         RT_C cA, cB, cC, cD;
         kittens::zero(cA); kittens::zero(cB); kittens::zero(cC); kittens::zero(cD);
+        // Otherwise the previous tile's b0 stays live across the tile loop and spills around the last MFMAs
+        kittens::zero(b0);
 
         const int WGM = 8;
         int expert_id  = wgid / tiles_per_expert;
@@ -1633,70 +1623,45 @@ void mxfp8_wgrad_nt_kernel(
         gl_fp8_rt B_local(B);
         B_local.raw_ptr = (T *)info.b_ptr - (size_t)shift * B_local.template stride<2>();
 
-        [[maybe_unused]] TileLoad a_dma, b_dma, a_k0, b_k0;
-        [[maybe_unused]] ScaleLoad s_dma;
-        if constexpr (DMA) {
-            const uint32_t a_row_stride = A_local.template stride<2>() * sizeof(T);
-            const uint32_t b_row_stride = B_local.template stride<2>() * sizeof(T);
-            const uint32_t a_range      = (k_iters * BLOCK_K - 1) * a_row_stride + HALF_ROW;
-            const uint32_t b_range      = (k_iters * BLOCK_K - 1) * b_row_stride + HALF_COL;
-            a_dma = prefill_tile_load<NUM_WARPS, EDGE>(&A_local[{0, 0, 0, block_m}], HALF_ROW * sizeof(T),
-                                                       BLOCK_K * a_row_stride, a_range, a_row_stride, As,
-                                                       EDGE ? shift - BLOCK_K : 0);
-            b_dma = prefill_tile_load<NUM_WARPS, EDGE>(&B_local[{0, 0, 0, n_tile * BLOCK_COL}], HALF_COL * sizeof(T),
-                                                       BLOCK_K * b_row_stride, b_range, b_row_stride, Bs,
-                                                       EDGE ? shift - BLOCK_K : 0);
-            if constexpr (EDGE) {
-                a_k0 = prefill_tile_load<NUM_WARPS, true>(&A_local[{0, 0, 0, block_m}], HALF_ROW * sizeof(T),
-                                                          BLOCK_K * a_row_stride, a_range, a_row_stride, As, shift);
-                b_k0 = prefill_tile_load<NUM_WARPS, true>(&B_local[{0, 0, 0, n_tile * BLOCK_COL}],
-                                                          HALF_COL * sizeof(T), BLOCK_K * b_row_stride, b_range,
-                                                          b_row_stride, Bs, shift);
-            } else {
-                a_k0 = a_dma;
-                b_k0 = b_dma;
-            }
-            s_dma = prefill_scale_load(scale_A_gl, scale_B_gl, sa_base + m_tile, 2 * (sb_base + n_tile), tiles_M,
-                                       2 * tiles_N, scale_smem);
+        const uint32_t a_row_stride = A_local.template stride<2>() * sizeof(T);
+        const uint32_t b_row_stride = B_local.template stride<2>() * sizeof(T);
+        const uint32_t a_range      = (k_iters * BLOCK_K - 1) * a_row_stride + HALF_ROW;
+        const uint32_t b_range      = (k_iters * BLOCK_K - 1) * b_row_stride + HALF_COL;
+        const TileLoad a_dma = prefill_tile_load<NUM_WARPS, EDGE>(&A_local[{0, 0, 0, block_m}], HALF_ROW * sizeof(T),
+                                                                  BLOCK_K * a_row_stride, a_range, a_row_stride, As,
+                                                                  EDGE ? shift - BLOCK_K : 0);
+        const TileLoad b_dma = prefill_tile_load<NUM_WARPS, EDGE>(&B_local[{0, 0, 0, n_tile * BLOCK_COL}],
+                                                                  HALF_COL * sizeof(T), BLOCK_K * b_row_stride, b_range,
+                                                                  b_row_stride, Bs, EDGE ? shift - BLOCK_K : 0);
+        TileLoad a_k0 = a_dma, b_k0 = b_dma;
+        if constexpr (EDGE) {
+            a_k0 = prefill_tile_load<NUM_WARPS, true>(&A_local[{0, 0, 0, block_m}], HALF_ROW * sizeof(T),
+                                                      BLOCK_K * a_row_stride, a_range, a_row_stride, As, shift);
+            b_k0 = prefill_tile_load<NUM_WARPS, true>(&B_local[{0, 0, 0, n_tile * BLOCK_COL}],
+                                                      HALF_COL * sizeof(T), BLOCK_K * b_row_stride, b_range,
+                                                      b_row_stride, Bs, shift);
         }
+        const ScaleLoad s_dma = prefill_scale_load(scale_A_gl, scale_B_gl, sa_base + m_tile, 2 * (sb_base + n_tile),
+                                                   tiles_M, 2 * tiles_N, scale_smem);
 
         const int n_iters = k_iters - 2;
         const bool s0 = n_iters & 1;
 
-        if constexpr (DMA) {
-            tile_load_m0(b_k0, s0, 0, 0);
-            tile_load_m0(a_k0, s0, 0, 0);
-            tile_load_m0(b_k0, s0, 1, 0);
-            tile_load_m0(a_k0, s0, 1, 0);
-        } else {
-            G::load(Bs[s0][0], B_local, {0, 0, 0, n_tile * 2    }, sw_B);
-            G::load(As[s0][0], A_local, {0, 0, 0, a_row_tile * 2    }, sw_A);
-            G::load(Bs[s0][1], B_local, {0, 0, 0, n_tile * 2 + 1}, sw_B);
-            G::load(As[s0][1], A_local, {0, 0, 0, a_row_tile * 2 + 1}, sw_A);
-        }
+        tile_load_m0(b_k0, s0, 0, 0);
+        tile_load_m0(a_k0, s0, 0, 0);
+        tile_load_m0(b_k0, s0, 1, 0);
+        tile_load_m0(a_k0, s0, 1, 0);
 
         asm volatile("s_waitcnt lgkmcnt(0)");
         __builtin_amdgcn_s_barrier();
 
-        if constexpr (DMA) {
-            tile_load_m0(a_dma, !s0, 0, 1);
-            tile_load_m0(b_dma, !s0, 0, 1);
-            tile_load_m0(b_dma, !s0, 1, 1);
-        } else {
-            G::load(As[!s0][0], A_local, {0, 0, 1, a_row_tile * 2    }, sw_A);
-            G::load(Bs[!s0][0], B_local, {0, 0, 1, n_tile * 2    }, sw_B);
-            G::load(Bs[!s0][1], B_local, {0, 0, 1, n_tile * 2 + 1}, sw_B);
-        }
+        tile_load_m0(a_dma, !s0, 0, 1);
+        tile_load_m0(b_dma, !s0, 0, 1);
+        tile_load_m0(b_dma, !s0, 1, 1);
         asm volatile("s_waitcnt lgkmcnt(0)");
         __builtin_amdgcn_s_barrier();
 
-        if constexpr (DMA) {
-            scale_load_m0(s_dma, s0, 0);
-        } else {
-            G::load(scale_smem[s0][0], scale_A_gl, {sa_base + m_tile, 0, 0, 0});
-            G::load(scale_smem[s0][1], scale_B_gl, {2 * (sb_base + n_tile),     0, 0, 0});
-            G::load(scale_smem[s0][2], scale_B_gl, {2 * (sb_base + n_tile) + 1, 0, 0, 0});
-        }
+        scale_load_m0(s_dma, s0, 0);
         asm volatile("s_waitcnt vmcnt(0)");
         asm volatile("s_waitcnt lgkmcnt(0)");
         __builtin_amdgcn_s_barrier();
@@ -1704,101 +1669,66 @@ void mxfp8_wgrad_nt_kernel(
         if (warp_m == 1) {
             __builtin_amdgcn_s_barrier();
         }
-        if constexpr (DMA) {
-            asm volatile("s_mov_b32 m0, %0" :: "s"(a_dma.lds[!s0][1]) : "memory", "m0");
-        }
+        asm volatile("s_mov_b32 m0, %0" :: "s"(a_dma.lds[!s0][1]) : "memory", "m0");
 
         int k = 0;
         if (s0) {
             constexpr int TIC = 1;
             constexpr int TOC = TIC ^ 1;
-            if constexpr (!DMA) {
-                G::load(scale_smem[TOC][0], scale_A_gl, {sa_base + (k + 1) * tiles_M + m_tile, 0, 0, 0});
-                G::load(scale_smem[TOC][1], scale_B_gl, {2 * (sb_base + (k + 1) * tiles_N + n_tile),     0, 0, 0});
-                G::load(scale_smem[TOC][2], scale_B_gl, {2 * (sb_base + (k + 1) * tiles_N + n_tile) + 1, 0, 0, 0});
-            }
 
             load_cols<ST_B, 2 * TIC>(b0, b_frag);
             load_cols<ST_A, 2 * TIC>(a, a_frag);
-            if constexpr (DMA) {
-                tile_load(a_dma, 1, k + 1);
-            } else {
-                G::load(As[TOC][1], A_local, {0, 0, k + 1, a_row_tile * 2 + 1}, sw_A);
-            }
+            tile_load(a_dma, 1, k + 1);
             asm volatile("s_waitcnt lgkmcnt(0)");
             __builtin_amdgcn_s_barrier();
 
-            if constexpr (DMA) {
-                asm volatile("s_mov_b32 m0, %0" :: "s"(s_dma.lds[TOC]) : "memory", "m0");
-            }
+            asm volatile("s_mov_b32 m0, %0" :: "s"(s_dma.lds[TOC]) : "memory", "m0");
             kittens::fp8e8m0_4 sa_h0 = lane_rd(scale_smem[TIC][0], warp_m);
             kittens::fp8e8m0_4 sb_h0 = lane_rd(scale_smem[TIC][1], warp_n);
-            if constexpr (DMA) {
-                scale_load(s_dma, k + 1);
-            }
+            scale_load(s_dma, k + 1);
             __builtin_amdgcn_s_setprio(2);
             kittens::mma_ABt_scaled<CBSZ, BLGP>(cA, a, b0, cA, &sa_h0, &sb_h0);
-            if constexpr (DMA) {
-                __builtin_amdgcn_sched_barrier(0);
-                asm volatile("s_mov_b32 m0, %0" :: "s"(a_dma.lds[TIC][0]) : "memory", "m0");
-            }
+            __builtin_amdgcn_sched_barrier(0);
+            asm volatile("s_mov_b32 m0, %0" :: "s"(a_dma.lds[TIC][0]) : "memory", "m0");
             __builtin_amdgcn_s_setprio(0);
             __builtin_amdgcn_s_barrier();
             __builtin_amdgcn_sched_barrier(0);
 
             kittens::fp8e8m0_4 sb_h1 = lane_rd(scale_smem[TIC][2], warp_n);
             load_cols<ST_B, 2 * TIC + 1>(b1, b_frag);
-            if constexpr (DMA) {
-                tile_load(a_dma, 0, k + 2);
-            } else {
-                G::load(As[TIC][0], A_local, {0, 0, k + 2, a_row_tile * 2    }, sw_A);
-            }
+            tile_load(a_dma, 0, k + 2);
             asm volatile("s_waitcnt lgkmcnt(0)");
             __builtin_amdgcn_s_barrier();
 
             __builtin_amdgcn_s_setprio(2);
             kittens::mma_ABt_scaled<CBSZ, BLGP>(cB, a, b1, cB, &sa_h0, &sb_h1);
-            if constexpr (DMA) {
-                __builtin_amdgcn_sched_barrier(0);
-                asm volatile("s_mov_b32 m0, %0" :: "s"(b_dma.lds[TIC][0]) : "memory", "m0");
-            }
+            __builtin_amdgcn_sched_barrier(0);
+            asm volatile("s_mov_b32 m0, %0" :: "s"(b_dma.lds[TIC][0]) : "memory", "m0");
             __builtin_amdgcn_s_setprio(0);
             __builtin_amdgcn_s_barrier();
 
             kittens::fp8e8m0_4 sa_h1 = lane_rd(scale_smem[TIC][0], 2 + warp_m);
             load_cols<ST_A, 2 * TIC + 1>(a, a_frag);
-            if constexpr (DMA) {
-                tile_load(b_dma, 0, k + 2);
-            } else {
-                G::load(Bs[TIC][0], B_local, {0, 0, k + 2, n_tile * 2    }, sw_B);
-            }
+            tile_load(b_dma, 0, k + 2);
             asm volatile("s_waitcnt lgkmcnt(0)");
             __builtin_amdgcn_s_barrier();
 
             __builtin_amdgcn_s_setprio(2);
             kittens::mma_ABt_scaled<CBSZ, BLGP>(cC, a, b0, cC, &sa_h1, &sb_h0);
-            if constexpr (DMA) {
-                __builtin_amdgcn_sched_barrier(0);
-                asm volatile("s_mov_b32 m0, %0" :: "s"(b_dma.lds[TIC][1]) : "memory", "m0");
-            }
+            __builtin_amdgcn_sched_barrier(0);
+            asm volatile("s_mov_b32 m0, %0" :: "s"(b_dma.lds[TIC][1]) : "memory", "m0");
             __builtin_amdgcn_s_setprio(0);
             __builtin_amdgcn_s_barrier();
             __builtin_amdgcn_sched_barrier(0);
 
-            if constexpr (DMA) {
-                tile_load(b_dma, 1, k + 2);
-            } else {
-                G::load(Bs[TIC][1], B_local, {0, 0, k + 2, n_tile * 2 + 1}, sw_B);
-            }
+            tile_load(b_dma, 1, k + 2);
             asm volatile("s_waitcnt vmcnt(6)"); // wait for toc data; next-iter prefetches in flight
             __builtin_amdgcn_s_barrier();
 
             __builtin_amdgcn_s_setprio(2);
             kittens::mma_ABt_scaled<CBSZ, BLGP>(cD, a, b1, cD, &sa_h1, &sb_h1);
-            if constexpr (DMA) {
-                __builtin_amdgcn_sched_barrier(0);
-                asm volatile("s_mov_b32 m0, %0" :: "s"(a_dma.lds[TIC][1]) : "memory", "m0");
-            }
+            __builtin_amdgcn_sched_barrier(0);
+            asm volatile("s_mov_b32 m0, %0" :: "s"(a_dma.lds[TIC][1]) : "memory", "m0");
             __builtin_amdgcn_s_setprio(0);
             __builtin_amdgcn_s_barrier();
             k++;
@@ -1807,93 +1737,60 @@ void mxfp8_wgrad_nt_kernel(
             {
                 constexpr int TIC = 0;
                 constexpr int TOC = TIC ^ 1;
-                if constexpr (!DMA) {
-                    G::load(scale_smem[TOC][0], scale_A_gl, {sa_base + (k + 1) * tiles_M + m_tile, 0, 0, 0});
-                    G::load(scale_smem[TOC][1], scale_B_gl, {2 * (sb_base + (k + 1) * tiles_N + n_tile),     0, 0, 0});
-                    G::load(scale_smem[TOC][2], scale_B_gl, {2 * (sb_base + (k + 1) * tiles_N + n_tile) + 1, 0, 0, 0});
-                }
 
                 load_cols<ST_B, 2 * TIC>(b0, b_frag);
                 load_cols<ST_A, 2 * TIC>(a, a_frag);
-                if constexpr (DMA) {
-                    tile_load(a_dma, 1, k + 1);
-                } else {
-                    G::load(As[TOC][1], A_local, {0, 0, k + 1, a_row_tile * 2 + 1}, sw_A);
-                }
+                tile_load(a_dma, 1, k + 1);
                 asm volatile("s_waitcnt lgkmcnt(0)");
                 __builtin_amdgcn_s_barrier();
 
-                if constexpr (DMA) {
-                    asm volatile("s_mov_b32 m0, %0" :: "s"(s_dma.lds[TOC]) : "memory", "m0");
-                }
+                asm volatile("s_mov_b32 m0, %0" :: "s"(s_dma.lds[TOC]) : "memory", "m0");
                 kittens::fp8e8m0_4 sa_h0 = lane_rd(scale_smem[TIC][0], warp_m);
                 kittens::fp8e8m0_4 sb_h0 = lane_rd(scale_smem[TIC][1], warp_n);
-                if constexpr (DMA) {
-                    scale_load(s_dma, k + 1);
-                }
+                scale_load(s_dma, k + 1);
                 __builtin_amdgcn_s_setprio(2);
                 kittens::mma_ABt_scaled<CBSZ, BLGP>(cA, a, b0, cA, &sa_h0, &sb_h0);
-                if constexpr (DMA) {
-                    __builtin_amdgcn_sched_barrier(0);
-                    asm volatile("s_mov_b32 m0, %0" :: "s"(a_dma.lds[TIC][0]) : "memory", "m0");
-                }
+                __builtin_amdgcn_sched_barrier(0);
+                asm volatile("s_mov_b32 m0, %0" :: "s"(a_dma.lds[TIC][0]) : "memory", "m0");
                 __builtin_amdgcn_s_setprio(0);
                 __builtin_amdgcn_s_barrier();
                 __builtin_amdgcn_sched_barrier(0);
 
                 kittens::fp8e8m0_4 sb_h1 = lane_rd(scale_smem[TIC][2], warp_n);
                 load_cols<ST_B, 2 * TIC + 1>(b1, b_frag);
-                if constexpr (DMA) {
-                    tile_load(a_dma, 0, k + 2);
-                } else {
-                    G::load(As[TIC][0], A_local, {0, 0, k + 2, a_row_tile * 2    }, sw_A);
-                }
+                tile_load(a_dma, 0, k + 2);
                 asm volatile("s_waitcnt lgkmcnt(0)");
                 __builtin_amdgcn_s_barrier();
 
                 __builtin_amdgcn_s_setprio(2);
                 kittens::mma_ABt_scaled<CBSZ, BLGP>(cB, a, b1, cB, &sa_h0, &sb_h1);
-                if constexpr (DMA) {
-                    __builtin_amdgcn_sched_barrier(0);
-                    asm volatile("s_mov_b32 m0, %0" :: "s"(b_dma.lds[TIC][0]) : "memory", "m0");
-                }
+                __builtin_amdgcn_sched_barrier(0);
+                asm volatile("s_mov_b32 m0, %0" :: "s"(b_dma.lds[TIC][0]) : "memory", "m0");
                 __builtin_amdgcn_s_setprio(0);
                 __builtin_amdgcn_s_barrier();
 
                 kittens::fp8e8m0_4 sa_h1 = lane_rd(scale_smem[TIC][0], 2 + warp_m);
                 load_cols<ST_A, 2 * TIC + 1>(a, a_frag);
-                if constexpr (DMA) {
-                    tile_load(b_dma, 0, k + 2);
-                } else {
-                    G::load(Bs[TIC][0], B_local, {0, 0, k + 2, n_tile * 2    }, sw_B);
-                }
+                tile_load(b_dma, 0, k + 2);
                 asm volatile("s_waitcnt lgkmcnt(0)");
                 __builtin_amdgcn_s_barrier();
 
                 __builtin_amdgcn_s_setprio(2);
                 kittens::mma_ABt_scaled<CBSZ, BLGP>(cC, a, b0, cC, &sa_h1, &sb_h0);
-                if constexpr (DMA) {
-                    __builtin_amdgcn_sched_barrier(0);
-                    asm volatile("s_mov_b32 m0, %0" :: "s"(b_dma.lds[TIC][1]) : "memory", "m0");
-                }
+                __builtin_amdgcn_sched_barrier(0);
+                asm volatile("s_mov_b32 m0, %0" :: "s"(b_dma.lds[TIC][1]) : "memory", "m0");
                 __builtin_amdgcn_s_setprio(0);
                 __builtin_amdgcn_s_barrier();
                 __builtin_amdgcn_sched_barrier(0);
 
-                if constexpr (DMA) {
-                    tile_load(b_dma, 1, k + 2);
-                } else {
-                    G::load(Bs[TIC][1], B_local, {0, 0, k + 2, n_tile * 2 + 1}, sw_B);
-                }
+                tile_load(b_dma, 1, k + 2);
                 asm volatile("s_waitcnt vmcnt(6)");
                 __builtin_amdgcn_s_barrier();
 
                 __builtin_amdgcn_s_setprio(2);
                 kittens::mma_ABt_scaled<CBSZ, BLGP>(cD, a, b1, cD, &sa_h1, &sb_h1);
-                if constexpr (DMA) {
-                    __builtin_amdgcn_sched_barrier(0);
-                    asm volatile("s_mov_b32 m0, %0" :: "s"(a_dma.lds[TIC][1]) : "memory", "m0");
-                }
+                __builtin_amdgcn_sched_barrier(0);
+                asm volatile("s_mov_b32 m0, %0" :: "s"(a_dma.lds[TIC][1]) : "memory", "m0");
                 __builtin_amdgcn_s_setprio(0);
                 __builtin_amdgcn_s_barrier();
             }
@@ -1901,93 +1798,60 @@ void mxfp8_wgrad_nt_kernel(
             {
                 constexpr int TIC = 1;
                 constexpr int TOC = TIC ^ 1;
-                if constexpr (!DMA) {
-                    G::load(scale_smem[TOC][0], scale_A_gl, {sa_base + (k + 1) * tiles_M + m_tile, 0, 0, 0});
-                    G::load(scale_smem[TOC][1], scale_B_gl, {2 * (sb_base + (k + 1) * tiles_N + n_tile),     0, 0, 0});
-                    G::load(scale_smem[TOC][2], scale_B_gl, {2 * (sb_base + (k + 1) * tiles_N + n_tile) + 1, 0, 0, 0});
-                }
 
                 load_cols<ST_B, 2 * TIC>(b0, b_frag);
                 load_cols<ST_A, 2 * TIC>(a, a_frag);
-                if constexpr (DMA) {
-                    tile_load(a_dma, 1, k + 1);
-                } else {
-                    G::load(As[TOC][1], A_local, {0, 0, k + 1, a_row_tile * 2 + 1}, sw_A);
-                }
+                tile_load(a_dma, 1, k + 1);
                 asm volatile("s_waitcnt lgkmcnt(0)");
                 __builtin_amdgcn_s_barrier();
 
-                if constexpr (DMA) {
-                    asm volatile("s_mov_b32 m0, %0" :: "s"(s_dma.lds[TOC]) : "memory", "m0");
-                }
+                asm volatile("s_mov_b32 m0, %0" :: "s"(s_dma.lds[TOC]) : "memory", "m0");
                 kittens::fp8e8m0_4 sa_h0 = lane_rd(scale_smem[TIC][0], warp_m);
                 kittens::fp8e8m0_4 sb_h0 = lane_rd(scale_smem[TIC][1], warp_n);
-                if constexpr (DMA) {
-                    scale_load(s_dma, k + 1);
-                }
+                scale_load(s_dma, k + 1);
                 __builtin_amdgcn_s_setprio(2);
                 kittens::mma_ABt_scaled<CBSZ, BLGP>(cA, a, b0, cA, &sa_h0, &sb_h0);
-                if constexpr (DMA) {
-                    __builtin_amdgcn_sched_barrier(0);
-                    asm volatile("s_mov_b32 m0, %0" :: "s"(a_dma.lds[TIC][0]) : "memory", "m0");
-                }
+                __builtin_amdgcn_sched_barrier(0);
+                asm volatile("s_mov_b32 m0, %0" :: "s"(a_dma.lds[TIC][0]) : "memory", "m0");
                 __builtin_amdgcn_s_setprio(0);
                 __builtin_amdgcn_s_barrier();
                 __builtin_amdgcn_sched_barrier(0);
 
                 kittens::fp8e8m0_4 sb_h1 = lane_rd(scale_smem[TIC][2], warp_n);
                 load_cols<ST_B, 2 * TIC + 1>(b1, b_frag);
-                if constexpr (DMA) {
-                    tile_load(a_dma, 0, k + 2);
-                } else {
-                    G::load(As[TIC][0], A_local, {0, 0, k + 2, a_row_tile * 2    }, sw_A);
-                }
+                tile_load(a_dma, 0, k + 2);
                 asm volatile("s_waitcnt lgkmcnt(0)");
                 __builtin_amdgcn_s_barrier();
 
                 __builtin_amdgcn_s_setprio(2);
                 kittens::mma_ABt_scaled<CBSZ, BLGP>(cB, a, b1, cB, &sa_h0, &sb_h1);
-                if constexpr (DMA) {
-                    __builtin_amdgcn_sched_barrier(0);
-                    asm volatile("s_mov_b32 m0, %0" :: "s"(b_dma.lds[TIC][0]) : "memory", "m0");
-                }
+                __builtin_amdgcn_sched_barrier(0);
+                asm volatile("s_mov_b32 m0, %0" :: "s"(b_dma.lds[TIC][0]) : "memory", "m0");
                 __builtin_amdgcn_s_setprio(0);
                 __builtin_amdgcn_s_barrier();
 
                 kittens::fp8e8m0_4 sa_h1 = lane_rd(scale_smem[TIC][0], 2 + warp_m);
                 load_cols<ST_A, 2 * TIC + 1>(a, a_frag);
-                if constexpr (DMA) {
-                    tile_load(b_dma, 0, k + 2);
-                } else {
-                    G::load(Bs[TIC][0], B_local, {0, 0, k + 2, n_tile * 2    }, sw_B);
-                }
+                tile_load(b_dma, 0, k + 2);
                 asm volatile("s_waitcnt lgkmcnt(0)");
                 __builtin_amdgcn_s_barrier();
 
                 __builtin_amdgcn_s_setprio(2);
                 kittens::mma_ABt_scaled<CBSZ, BLGP>(cC, a, b0, cC, &sa_h1, &sb_h0);
-                if constexpr (DMA) {
-                    __builtin_amdgcn_sched_barrier(0);
-                    asm volatile("s_mov_b32 m0, %0" :: "s"(b_dma.lds[TIC][1]) : "memory", "m0");
-                }
+                __builtin_amdgcn_sched_barrier(0);
+                asm volatile("s_mov_b32 m0, %0" :: "s"(b_dma.lds[TIC][1]) : "memory", "m0");
                 __builtin_amdgcn_s_setprio(0);
                 __builtin_amdgcn_s_barrier();
                 __builtin_amdgcn_sched_barrier(0);
 
-                if constexpr (DMA) {
-                    tile_load(b_dma, 1, k + 2);
-                } else {
-                    G::load(Bs[TIC][1], B_local, {0, 0, k + 2, n_tile * 2 + 1}, sw_B);
-                }
+                tile_load(b_dma, 1, k + 2);
                 asm volatile("s_waitcnt vmcnt(6)");
                 __builtin_amdgcn_s_barrier();
 
                 __builtin_amdgcn_s_setprio(2);
                 kittens::mma_ABt_scaled<CBSZ, BLGP>(cD, a, b1, cD, &sa_h1, &sb_h1);
-                if constexpr (DMA) {
-                    __builtin_amdgcn_sched_barrier(0);
-                    asm volatile("s_mov_b32 m0, %0" :: "s"(a_dma.lds[TIC][1]) : "memory", "m0");
-                }
+                __builtin_amdgcn_sched_barrier(0);
+                asm volatile("s_mov_b32 m0, %0" :: "s"(a_dma.lds[TIC][1]) : "memory", "m0");
                 __builtin_amdgcn_s_setprio(0);
                 __builtin_amdgcn_s_barrier();
             }
@@ -2002,13 +1866,7 @@ void mxfp8_wgrad_nt_kernel(
             constexpr int TIC = 0;
             constexpr int TOC = TIC ^ 1;
             int k = k_iters - 2;
-            if constexpr (DMA) {
-                scale_load_m0(s_dma, TOC, k + 1);
-            } else {
-                G::load(scale_smem[TOC][0], scale_A_gl, {sa_base + (k + 1) * tiles_M + m_tile, 0, 0, 0});
-                G::load(scale_smem[TOC][1], scale_B_gl, {2 * (sb_base + (k + 1) * tiles_N + n_tile),     0, 0, 0});
-                G::load(scale_smem[TOC][2], scale_B_gl, {2 * (sb_base + (k + 1) * tiles_N + n_tile) + 1, 0, 0, 0});
-            }
+            scale_load_m0(s_dma, TOC, k + 1);
             asm volatile("s_waitcnt vmcnt(0)");
             asm volatile("s_waitcnt lgkmcnt(0)");
             __builtin_amdgcn_s_barrier();
@@ -2019,11 +1877,7 @@ void mxfp8_wgrad_nt_kernel(
 
             load_cols<ST_B, 2 * TIC>(b0, b_frag);
             load_cols<ST_A, 2 * TIC>(a, a_frag);
-            if constexpr (DMA) {
-                tile_load_m0(a_dma, TOC, 1, k + 1);
-            } else {
-                G::load(As[TOC][1], A_local, {0, 0, k + 1, a_row_tile * 2 + 1}, sw_A);
-            }
+            tile_load_m0(a_dma, TOC, 1, k + 1);
             __builtin_amdgcn_s_barrier();
 
             asm volatile("s_waitcnt lgkmcnt(0)");
