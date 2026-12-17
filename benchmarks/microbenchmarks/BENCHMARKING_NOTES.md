@@ -76,7 +76,8 @@ workload). Weights are not rotated.
     FP8 and NVFP4).
   - `hipkittens_per_expert`: dense HipKittens GEMM per expert on the compute streams (TE's
     default for MXFP8 on gfx950).
-  - `hipkittens_grouped`: one HipKittens grouped kernel on the main stream (opt-in in TE).
+  - `hipkittens_grouped`: one HipKittens grouped kernel on the main stream (MXFP8 and BF16,
+    opt-in in TE).
   - `ck_tile`, `triton`: CK and Triton grouped kernels.
 - Dense MXFP4 GEMM has no backend choice: TE runs it on AITER a4w4 on gfx950 (`aiter`) and
   on FlyDSL on gfx1250 (`flydsl`, no fallback). TE's opt-in hipBLASLt MXFP4 path (gfx950)
