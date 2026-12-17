@@ -69,7 +69,7 @@ POOL_CHECKS = [
     "pool_evict_fifo",
     "pool_ga_zero",
     "pool_mutation_no_clamp",
-    "pool_exhausted",
+    "pool_grow_past_fixed",
     "pool_forward_without_backward",
     "pool_bounded",
     "pool_checkpoint_reentrant",

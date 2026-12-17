@@ -6,8 +6,8 @@ The tiers nest: ``all = xp + (g, a)``. The pool splits a training call's saved s
 fixed-size block classes:
 
 - the **xp cache**: ``xp_blocks`` blocks, each one call's floor at the pool's rows: ``xp``, ``y`` and
-  the route record (what tier ``xp`` keeps). A call always gets one; it is never evicted. Without
-  ``xp_blocks`` the cache grows: a call that finds every block in use gets a new one, also during
+  the route record (what tier ``xp`` keeps). A call always gets one; it is never evicted. A call that
+  finds every block in use grows the cache by one (``xp_blocks`` is a floor, not a cap), also during
   CUDA graph capture (the block then belongs to the graphs). Each block is its own allocation, so
   growing never moves a block a captured graph uses. The count reaches the schedule's peak of live
   calls in the first step (or in the warm-up and capture of ``make_graphed_callables``) and stays.
@@ -107,10 +107,11 @@ class SavedStatePool:
     Parameters
     ----------
     xp_blocks : int, optional
-        A fixed xp cache: saved states that may be live at once (layers x microbatches in flight on
-        this GPU). A call that finds every block in use raises (on every rank alike: it depends on
-        the call order only). Default: the cache grows to the schedule's peak of live calls (see the
-        module docstring); nothing to size.
+        The xp cache to preallocate: saved states that may be live at once (layers x microbatches in
+        flight on this GPU). A floor, not a cap: a call that finds every block in use grows the cache
+        by one (with a warning once settled), rather than raising, so a rank that frees a dropped
+        forward late never desyncs from the others. Default: the cache grows from empty to the
+        schedule's peak of live calls (see the module docstring); nothing to size.
     ga_blocks : int, optional
         A fixed ga cache: calls that may hold ``g`` and ``a`` (tier ``all``) at once. Default: as
         many as ``budget_bytes`` allows; without a budget, as many as the xp cache has (every call
@@ -124,11 +125,12 @@ class SavedStatePool:
         Rows every block is sized for (default: the instance's capacity). A call whose busiest rank
         receives more keeps nothing (KOSMOS status bit 32); calls over the capacity run in rounds
         and keep nothing whatever this is.
-    evict : {"lru", "none"}
-        ``"lru"``: a call that finds the ga cache full takes the least recently acquired block (the
-        most recent calls keep ``all``: best when backwards run last-in first-out, as layers do).
-        ``"none"``: it keeps ``xp`` (the earliest calls keep ``all``: best when backwards run
-        first-in first-out, as 1F1B microbatches do).
+    evict : {"none", "lru"}
+        ``"none"`` (default): a call that finds the ga cache full keeps ``xp`` (the earliest calls
+        keep ``all``: best when backwards run first-in first-out, as 1F1B microbatches do, and it
+        never rewrites an evicted call's ``g``/``a``). ``"lru"``: it takes the least recently
+        acquired block instead (the most recent calls keep ``all``: best when backwards run
+        last-in first-out, as a plain stack of layers does).
     """
 
     def __init__(
@@ -138,7 +140,7 @@ class SavedStatePool:
         *,
         budget_bytes: Optional[int] = None,
         rows: Optional[int] = None,
-        evict: str = "lru",
+        evict: str = "none",
     ):
         if xp_blocks is not None and xp_blocks < 1:
             raise ValueError(f"xp_blocks must be >= 1, got {xp_blocks}")
@@ -318,14 +320,8 @@ class SavedStatePool:
             xp = self._take(
                 self._xp_free, self._xp_gfree, self._xp_graph, capturing, self._xp_event
             )
-            if xp is None and self.fixed_xp is None:
-                xp = self._grown("xp", capturing, self._xp_graph)
             if xp is None:
-                raise RuntimeError(
-                    f"KOSMOS MoE: SavedStatePool xp cache exhausted: {self.fixed_xp} saved states"
-                    " are live; raise xp_blocks to the layers x microbatches in flight, or leave it"
-                    " unset to let the cache grow"
-                )
+                xp = self._grown("xp", capturing, self._xp_graph)
             ga = None
             if save == "all":
                 ga = self._take(

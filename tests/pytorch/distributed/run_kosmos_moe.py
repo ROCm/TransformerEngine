@@ -1621,24 +1621,22 @@ def check_pool_mutation_no_clamp(env, d):
     return ok, {"bitwise_vs_solo": eq}
 
 
-def check_pool_exhausted(env, d):
-    """xp_blocks 1: a second forward while the first is live raises on every rank; after the first
-    backward the pool serves again. Bitwise equal to solo."""
+def check_pool_grow_past_fixed(env, d):
+    """xp_blocks 1: a second forward while the first is live grows the xp cache to 2 rather than
+    raising (a fixed xp_blocks is a floor, not a cap: raising would desync EP ranks). Both calls
+    bitwise equal to solo; the grown block stays for later steps."""
     pool = _pool(env, 1, 1)
     x, idx, w, dy = d.tok[11]
     y, leaves = forward(env, x, idx, w, d.w1k, d.w2, pool=pool)
-    raised = False
-    try:
-        xb, idxb, wb, _ = d.tok[12]
-        forward(env, xb, idxb, wb, d.w1k, d.w2, pool=pool)
-    except RuntimeError as e:
-        raised = "exhausted" in str(e)
+    xb, idxb, wb, _ = d.tok[12]
+    y2, leaves2 = forward(env, xb, idxb, wb, d.w1k, d.w2, pool=pool)
+    grew = pool.xp_blocks == 2 and pool.stats["grown_xp"] == 1
     a = bitwise(backward(y, dy, leaves), d.solo(11))
-    del y, leaves
-    b = bitwise(run_layer(env, *d.tok[12][:3], d.w1k, d.w2, d.tok[12][3], pool=pool), d.solo(12))
+    b = bitwise(backward(y2, d.tok[12][3], leaves2), d.solo(12))
+    del y, leaves, y2, leaves2
     st = _status(env)
-    ok = raised and all(a.values()) and all(b.values()) and st == 0
-    return ok, {"raised": raised, "first": a, "after": b, "status": st}
+    ok = grew and all(a.values()) and all(b.values()) and st == 0
+    return ok, {"grew": grew, "xp_blocks": pool.xp_blocks, "first": a, "after": b, "status": st}
 
 
 def check_pool_forward_without_backward(env, d):
@@ -2121,7 +2119,7 @@ POOL_CHECKS = {
     "pool_evict_fifo": check_pool_evict_fifo,
     "pool_ga_zero": check_pool_ga_zero,
     "pool_mutation_no_clamp": check_pool_mutation_no_clamp,
-    "pool_exhausted": check_pool_exhausted,
+    "pool_grow_past_fixed": check_pool_grow_past_fixed,
     "pool_forward_without_backward": check_pool_forward_without_backward,
     "pool_bounded": check_pool_bounded,
     "pool_checkpoint_reentrant": check_pool_checkpoint_reentrant,
