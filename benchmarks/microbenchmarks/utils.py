@@ -39,6 +39,8 @@ import torch.utils.benchmark as benchmark
 # Sequence / batch-token sizes
 # ---------------------------------------------------------------------------
 M_SIZE_LIST = [1024, 2048, 4096, 8192]
+# Dense GEMM token counts: micro-batches of 1, 2 and 4 sequences of 8192 tokens.
+GEMM_M_SIZE_LIST = [8192, 16384, 32768]
 
 # Shared dtype sweep for TE activation benchmarks. Extend this list to add
 # additional precisions such as torch.float16.
@@ -55,10 +57,25 @@ DEFAULT_MIN_RUN_TIME_SECONDS = 0.2
 # - Llama 3.1 8B   https://huggingface.co/meta-llama/Llama-3.1-8B/blob/main/config.json
 # - Llama 3.1 70B  https://huggingface.co/meta-llama/Llama-3.1-70B/blob/main/config.json
 # - Llama 3.1 405B https://huggingface.co/meta-llama/Llama-3.1-405B/blob/main/config.json
+# - Mistral Large 2 https://huggingface.co/mistralai/Mistral-Large-Instruct-2411/blob/main/config.json
+# - Qwen3 32B    https://huggingface.co/Qwen/Qwen3-32B/blob/main/config.json
+# - Gemma 4 31B  https://huggingface.co/google/gemma-4-31B/blob/main/config.json
 # - Qwen 2.5 7B  https://huggingface.co/Qwen/Qwen2.5-7B-Instruct/blob/main/config.json
 # - Qwen 2.5 72B https://huggingface.co/Qwen/Qwen2.5-72B-Instruct/blob/main/config.json
 
 MODEL_CONFIGS = [
+    ("Llama3.1-8B/TP1",      4096, 14336,  32,  8, 128,  1),
+    ("Llama3.1-70B/TP1",     8192, 28672,  64,  8, 128,  1),
+    ("Llama3.1-70B/TP8",     8192, 28672,  64,  8, 128,  8),
+    ("Llama3.1-405B/TP8",   16384, 53248, 128,  8, 128,  8),
+    ("Mistral-Large-2/TP8", 12288, 28672,  96,  8, 128,  8),
+    ("Qwen3-32B/TP1",        5120, 25600,  64,  8, 128,  1),
+    ("Gemma4-31B/TP1",       5376, 21504,  32, 16, 256,  1),
+]
+
+# TODO: Remove the old shape set after 2027-01-31. Until then --old-shapes runs it (over
+# M_SIZE_LIST), so results stay comparable with earlier runs.
+OLD_MODEL_CONFIGS = [
     ("Llama3.1-8B/TP1",   4096,  14336,  32,  8, 128,  1),
     ("Llama3.1-8B/TP8",   4096,  14336,  32,  8, 128,  8),
     ("Llama3.1-70B/TP8",  8192,  28672,  64,  8, 128,  8),
@@ -96,7 +113,7 @@ def generate_gemm_test_cases(configs=None, m_sizes=None, dtypes=None):
     """Generate dense GEMM benchmark cases shared by BF16 and FP8 GEMM."""
     test_cases = []
     active_shapes = gemm_shapes(configs)
-    for m_value in (m_sizes or M_SIZE_LIST):
+    for m_value in (m_sizes or GEMM_M_SIZE_LIST):
         for case_name, (n_value, k_value) in active_shapes.items():
             for dtype in (dtypes or DTYPE_LIST):
                 test_cases.append({
