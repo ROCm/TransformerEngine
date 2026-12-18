@@ -430,11 +430,18 @@ def get_available_attention_backends(
     cp_size_a2a: int = 1,
     num_tokens_q: Optional[int] = None,
     num_tokens_kv: Optional[int] = None,
+    include_mi450: bool = False,
 ) -> Tuple[List, List]:
-    """Check for all available attention backends that support a model configuration"""
+    """Check for all available attention backends that support a model configuration
+
+    On ROCm, ``include_mi450`` also probes the MI450 (gfx1250) fused-attn backend. It is opt-in
+    (NVTE_FUSED_ATTN_MI450=1), so only callers that run each fused backend with its own env
+    (see ``fused_attn_backend_env`` in test_attention.py) should ask for it.
+    """
     if IS_HIP_EXTENSION:
         env = EnvVarCleaner(["NVTE_FLASH_ATTN", "NVTE_FUSED_ATTN", "NVTE_UNFUSED_ATTN",
-                             "NVTE_FUSED_ATTN_AOTRITON", "NVTE_FUSED_ATTN_CK"])
+                             "NVTE_FUSED_ATTN_AOTRITON", "NVTE_FUSED_ATTN_CK",
+                             "NVTE_FUSED_ATTN_MI450"])
 
     _, q_format, kv_format = get_qkv_format(qkv_layout, inference_params)
     if num_tokens_q is None:
@@ -547,6 +554,8 @@ def get_available_attention_backends(
 
     if IS_HIP_EXTENSION:
         backends = {"AOTriton": "AOTRITON", "CK": "CK"}
+        if include_mi450:
+            backends["MI450"] = "MI450"
         if AttentionLogging._is_logging_setup is False:
             AttentionLogging.setup_logging()
         with logging_context(highest_level=AttentionLogging._log_level):
