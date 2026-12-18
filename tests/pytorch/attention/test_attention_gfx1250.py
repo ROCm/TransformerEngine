@@ -476,12 +476,15 @@ _mi450_selection_cases = {
     "thd_padding_causal_br": (
         ModelConfig(2, 256, 8, 128, attn_mask_type="padding_causal_bottom_right"),
         "thd_thd_thd", torch.bfloat16, True),
-    # top-left causal is only the ABI's bottom-right mask when s_q == s_kv for every sequence
+    # top-left masks reach the library too (attn_abi.h's bottom_right_diagonal): its queries decide
     "bshd_cross_causal_tl": (
         ModelConfig(2, 128, 8, 128, max_seqlen_kv=512, attn_mask_type="causal"),
-        "bshd_bshd_bshd", torch.bfloat16, False),
+        "bshd_bshd_bshd", torch.bfloat16, True),
+    "bshd_cross_swa_tl": (
+        ModelConfig(2, 128, 8, 128, max_seqlen_kv=512, attn_mask_type="causal", window_size=(64, 0)),
+        "bshd_bshd_bshd", torch.bfloat16, True),
     "thd_padding_causal_tl": (
-        ModelConfig(2, 256, 8, 128, attn_mask_type="padding_causal"), "thd_thd_thd", torch.bfloat16, False),
+        ModelConfig(2, 256, 8, 128, attn_mask_type="padding_causal"), "thd_thd_thd", torch.bfloat16, True),
     "bshd_padding": (
         ModelConfig(2, 256, 8, 128, attn_mask_type="padding"), "bshd_bshd_bshd", torch.bfloat16, False),
     "bshd_fp16": (_mi450_base, "bshd_bshd_bshd", torch.float16, False),
@@ -521,6 +524,10 @@ _mi450_correctness = {
     "d128_cross_causal_br": ModelConfig(
         2, 120, 8, 128, max_seqlen_kv=330, attn_mask_type="causal_bottom_right"),
     "d128_swa": ModelConfig(2, 256, 8, 128, attn_mask_type="causal", window_size=(64, 0)),
+    # top-left with s_q != s_kv: a different mask from bottom-right
+    "d128_cross_causal_tl": ModelConfig(2, 120, 8, 128, max_seqlen_kv=330, attn_mask_type="causal"),
+    "d128_cross_swa_tl": ModelConfig(
+        2, 120, 8, 128, max_seqlen_kv=330, attn_mask_type="causal", window_size=(64, 0)),
 }
 
 

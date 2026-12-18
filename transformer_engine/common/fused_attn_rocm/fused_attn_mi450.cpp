@@ -50,9 +50,10 @@ namespace fused_attn_rocm {
 // Two layers decide. First the conventions of the C ABI of te-mi450-attn-kernels
 // (kernels/attn_abi.h), which TE has to map its config onto: bf16, no bias/dropout/sink, separate contiguous Q/K/V
 // in one of bshd/sbhd/thd (thd may have padding between sequences: cu_seqlens_*_padded), no per-sequence padding
-// for the batch layouts, and a bottom-right aligned (left, right) window with causal folded in as right = 0. Then
-// the support queries of the library's dispatcher (attn_fwd_supported, plus attn_bwd_supported when training),
-// which accept a config when one of its backends implements it (head dims included: d_qk != d_v is theirs to take).
+// for the batch layouts, and a (left, right) window with causal folded in as right = 0, aligned bottom-right or
+// top-left (mi450_bottom_right_diagonal). Then the support queries of the library's dispatcher (attn_fwd_supported,
+// plus attn_bwd_supported when training), which accept a config when one of its backends implements it (head dims
+// included: d_qk != d_v is theirs to take).
 //
 // The queries do not see what is only known at the call (thd padding between sequences, the batch); a backend may
 // refuse such a call and the dispatcher then tries the next. A call every backend refuses fails (check_status).
@@ -74,6 +75,7 @@ bool is_mi450_backend_supported(
   size_t head_dim_v,
   int64_t window_size_left,
   int64_t window_size_right,
+  bool bottom_right_diagonal,
   std::string* reason) {
 
 #ifdef USE_FUSED_ATTN_MI450
@@ -132,14 +134,6 @@ bool is_mi450_backend_supported(
     return reject("when no causal mask, window size should be (-1, -1) or (>=0, >=0)");
   }
 
-  // The ABI aligns masks bottom-right. Top-left causal is the same mask only when every sequence has
-  // s_q == s_kv, which is known here for the batch layouts but not for thd.
-  const bool is_top_left_causal = attn_mask_type == NVTE_Mask_Type::NVTE_CAUSAL_MASK ||
-                                  attn_mask_type == NVTE_Mask_Type::NVTE_PADDING_CAUSAL_MASK;
-  if (is_top_left_causal && (is_ragged || max_seqlen_q != max_seqlen_kv)) {
-    return reject("top-left causal needs s_q == s_kv (use causal_bottom_right, or bshd/sbhd)");
-  }
-
   // What the kernels implement, as declared by the library.
   const int layout = to_attn_layout(qkv_layout);
   const int h_q    = static_cast<int>(num_attn_heads);
@@ -151,24 +145,27 @@ bool is_mi450_backend_supported(
   const int left   = static_cast<int>(window_size_left);
   const int right  = static_cast<int>(window_size_right);
   const int det    = deterministic ? 1 : 0;
+  // A backend with one alignment rejects the other in its query (attn_abi.h), so TE falls back here, not at the call.
+  const int br     = mi450_bottom_right_diagonal(attn_mask_type, bottom_right_diagonal) ? 1 : 0;
 
   // The dispatcher's reason lists every backend's.
   const char* why = nullptr;
-  if (ATTN_SYM(attn_fwd_supported)(layout, h_q, h_kv, d_qk, d_v, s_q, s_kv, left, right, &why) != ATTN_OK) {
+  if (ATTN_SYM(attn_fwd_supported)(layout, h_q, h_kv, d_qk, d_v, s_q, s_kv, left, right, br, &why) != ATTN_OK) {
     return reject(std::string("attn_fwd_supported: ") + (why != nullptr ? why : "not supported"));
   }
   if (is_training &&
-      ATTN_SYM(attn_bwd_supported)(layout, h_q, h_kv, d_qk, d_v, s_q, s_kv, left, right, det, &why) != ATTN_OK) {
+      ATTN_SYM(attn_bwd_supported)(layout, h_q, h_kv, d_qk, d_v, s_q, s_kv, left, right, br, det, &why) != ATTN_OK) {
     return reject(std::string("attn_bwd_supported: ") + (why != nullptr ? why : "not supported"));
   }
   if (nvte_log_mi450_config) {
     std::cout << "MI450 fused attn: fwd on "
               << ATTN_SYM(attn_backend_name)(
-                     ATTN_SYM(attn_fwd_backend)(layout, h_q, h_kv, d_qk, d_v, s_q, s_kv, left, right, nullptr));
+                     ATTN_SYM(attn_fwd_backend)(layout, h_q, h_kv, d_qk, d_v, s_q, s_kv, left, right, br, nullptr));
     if (is_training) {
       std::cout << ", bwd on "
                 << ATTN_SYM(attn_backend_name)(
-                       ATTN_SYM(attn_bwd_backend)(layout, h_q, h_kv, d_qk, d_v, s_q, s_kv, left, right, det, nullptr));
+                       ATTN_SYM(attn_bwd_backend)(layout, h_q, h_kv, d_qk, d_v, s_q, s_kv, left, right, br, det,
+                                                  nullptr));
     }
     std::cout << std::endl;
   }
@@ -234,14 +231,12 @@ size_t mi450_workspace_bytes(int status, size_t bytes, const char* query) {
   return std::max(bytes, kMI450MinWorkspaceBytes);
 }
 
-// The ABI aligns sliding windows bottom-right; a top-left window differs whenever s_q != s_kv.
-void check_window_alignment(
-  bool is_ragged, size_t max_seqlen_q, size_t max_seqlen_kv,
-  int64_t window_size_left, int64_t window_size_right, bool bottom_right_diagonal) {
-  const bool has_window   = window_size_left >= 0 || window_size_right > 0;
-  const bool may_be_cross = is_ragged || max_seqlen_q != max_seqlen_kv;
-  NVTE_CHECK(!(has_window && may_be_cross && !bottom_right_diagonal),
-             "MI450 fused attn: sliding window must be bottom-right aligned when s_q != s_kv.");
+// max_tokens_* (attn_abi.h): the rows of a q / k tensor, TE's numel / heads / head dim (t for thd, b x s otherwise).
+// The library sizes thd scratch by them, not by b x max_seqlen.
+int abi_max_tokens(const transformer_engine::Tensor* t, size_t heads, size_t head_dim) {
+  const size_t rows = t->data.numel() / heads / head_dim;
+  NVTE_CHECK(rows <= static_cast<size_t>(INT32_MAX), "MI450 fused attn: more than 2^31 - 1 tokens.");
+  return static_cast<int>(rows);
 }
 
 void check_status(int status, const char* entry) {
@@ -285,14 +280,15 @@ void fused_attn_mi450_fwd(
 
   const int layout = to_attn_layout(qkv_layout);
   const bool is_ragged = nvte_get_qkv_format(qkv_layout) == NVTE_QKV_Format::NVTE_THD;
-  // softmax LSE in the ABI layout: [b, h_q, s_q] for bshd/sbhd, [t_q, h_q] for thd
-  const size_t max_tokens_q = input_Q->data.numel() / h_q / d_qk;
+  const int tokens_q = abi_max_tokens(input_Q, h_q, d_qk);
+  const int tokens_kv = abi_max_tokens(input_K, h_kv, d_qk);
+  const int br = bottom_right_diagonal ? 1 : 0;
   auto workspace_bytes = [&] {
     size_t bytes = 0;
     const int status = ATTN_SYM(attn_fwd_workspace_size)(
         layout, static_cast<int>(b), static_cast<int>(h_q), static_cast<int>(h_kv), static_cast<int>(d_qk),
-        static_cast<int>(d_v), static_cast<int>(max_seqlen_q), static_cast<int>(max_seqlen_kv),
-        static_cast<int>(window_size_left), static_cast<int>(window_size_right), &bytes);
+        static_cast<int>(d_v), static_cast<int>(max_seqlen_q), static_cast<int>(max_seqlen_kv), tokens_q,
+        tokens_kv, static_cast<int>(window_size_left), static_cast<int>(window_size_right), br, &bytes);
     return mi450_workspace_bytes(status, bytes, "attn_fwd_workspace_size");
   };
 
@@ -300,8 +296,9 @@ void fused_attn_mi450_fwd(
     Aux_CTX_Tensors->size = 2;
     Tensor* output_S = convertNVTETensorCheck(Aux_CTX_Tensors->tensors[0]);
     output_S->data.dptr = nullptr;
+    // softmax LSE in the ABI layout: [b, h_q, s_q] for bshd/sbhd, [t_q, h_q] for thd
     if (is_ragged) {
-      output_S->data.shape = {max_tokens_q, h_q, 1};
+      output_S->data.shape = {static_cast<size_t>(tokens_q), h_q, 1};
     } else {
       output_S->data.shape = {b, h_q, max_seqlen_q, 1};
     }
@@ -323,8 +320,6 @@ void fused_attn_mi450_fwd(
     return;
   }
 
-  check_window_alignment(is_ragged, max_seqlen_q, max_seqlen_kv, window_size_left, window_size_right,
-                         bottom_right_diagonal);
   const AbiSeqlens seqs = abi_seqlens(
       is_ragged, input_cu_seqlens_q, input_cu_seqlens_kv, input_cu_seqlens_q_padded, input_cu_seqlens_kv_padded);
   const auto [ws, ws_bytes] = abi_workspace(workspace);
@@ -335,8 +330,8 @@ void fused_attn_mi450_fwd(
       static_cast<float*>(output_S->data.dptr), /*strides=*/nullptr, seqs.cu_seqlens_q, seqs.cu_seqlens_kv,
       seqs.seq_offsets_q, seqs.seq_offsets_kv, static_cast<int>(b), static_cast<int>(h_q), static_cast<int>(h_kv),
       static_cast<int>(d_qk), static_cast<int>(d_v), static_cast<int>(max_seqlen_q),
-      static_cast<int>(max_seqlen_kv), attn_scale, static_cast<int>(window_size_left),
-      static_cast<int>(window_size_right), ws, ws_bytes, stream);
+      static_cast<int>(max_seqlen_kv), tokens_q, tokens_kv, attn_scale, static_cast<int>(window_size_left),
+      static_cast<int>(window_size_right), br, ws, ws_bytes, stream);
   check_status(status, "attn_fwd");
 #else
   NVTE_ERROR("MI450 fused attn backend not compiled.");
@@ -361,13 +356,16 @@ void fused_attn_mi450_bwd(
 #ifdef USE_FUSED_ATTN_MI450
   const int layout = to_attn_layout(qkv_layout);
   const int det = deterministic ? 1 : 0;
+  const int br = bottom_right_diagonal ? 1 : 0;
+  const int tokens_q = abi_max_tokens(input_Q, h_q, d_qk);
+  const int tokens_kv = abi_max_tokens(input_K, h_kv, d_qk);
   if (workspace->data.dptr == nullptr) {
     // sizing pass: the library's scratch (e.g. an fp32 dQ accumulator) is allocated by the caller
     size_t bytes = 0;
     const int status = ATTN_SYM(attn_bwd_workspace_size)(
         layout, static_cast<int>(b), static_cast<int>(h_q), static_cast<int>(h_kv), static_cast<int>(d_qk),
-        static_cast<int>(d_v), static_cast<int>(max_seqlen_q), static_cast<int>(max_seqlen_kv),
-        static_cast<int>(window_size_left), static_cast<int>(window_size_right), det, &bytes);
+        static_cast<int>(d_v), static_cast<int>(max_seqlen_q), static_cast<int>(max_seqlen_kv), tokens_q,
+        tokens_kv, static_cast<int>(window_size_left), static_cast<int>(window_size_right), br, det, &bytes);
     set_workspace_size(workspace, mi450_workspace_bytes(status, bytes, "attn_bwd_workspace_size"));
     return;
   }
@@ -378,8 +376,6 @@ void fused_attn_mi450_bwd(
   NVTE_CHECK(input_S->data.dtype == DType::kFloat32, "MI450 fused attn requires an fp32 softmax LSE.");
 
   const bool is_ragged = nvte_get_qkv_format(qkv_layout) == NVTE_QKV_Format::NVTE_THD;
-  check_window_alignment(is_ragged, max_seqlen_q, max_seqlen_kv, window_size_left, window_size_right,
-                         bottom_right_diagonal);
   const AbiSeqlens seqs = abi_seqlens(
       is_ragged, input_cu_seqlens_q, input_cu_seqlens_kv, input_cu_seqlens_q_padded, input_cu_seqlens_kv_padded);
   const auto [ws, ws_bytes] = abi_workspace(workspace);
@@ -391,8 +387,8 @@ void fused_attn_mi450_bwd(
       output_dK->data.dptr, output_dV->data.dptr, /*strides=*/nullptr, seqs.cu_seqlens_q, seqs.cu_seqlens_kv,
       seqs.seq_offsets_q, seqs.seq_offsets_kv, static_cast<int>(b), static_cast<int>(h_q), static_cast<int>(h_kv),
       static_cast<int>(d_qk), static_cast<int>(d_v), static_cast<int>(max_seqlen_q),
-      static_cast<int>(max_seqlen_kv), attn_scale, static_cast<int>(window_size_left),
-      static_cast<int>(window_size_right), det, ws, ws_bytes, stream);
+      static_cast<int>(max_seqlen_kv), tokens_q, tokens_kv, attn_scale, static_cast<int>(window_size_left),
+      static_cast<int>(window_size_right), br, det, ws, ws_bytes, stream);
   check_status(status, "attn_bwd");
 #else
   NVTE_ERROR("MI450 fused attn backend not compiled.");

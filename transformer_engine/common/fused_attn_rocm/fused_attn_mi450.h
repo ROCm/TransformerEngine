@@ -18,6 +18,22 @@
 
 namespace transformer_engine {
 namespace fused_attn_rocm {
+// The mask's diagonal alignment as the library takes it (attn_abi.h's bottom_right_diagonal), as PyTorch resolves it:
+// a causal mask's type decides (causal / padding_causal: top-left; *_causal_bottom_right: bottom-right), otherwise
+// bottom_right_diagonal does (it aligns a sliding window).
+inline bool mi450_bottom_right_diagonal(NVTE_Mask_Type attn_mask_type, bool bottom_right_diagonal) {
+  switch (attn_mask_type) {
+    case NVTE_Mask_Type::NVTE_CAUSAL_MASK:
+    case NVTE_Mask_Type::NVTE_PADDING_CAUSAL_MASK:
+      return false;
+    case NVTE_Mask_Type::NVTE_CAUSAL_BOTTOM_RIGHT_MASK:
+    case NVTE_Mask_Type::NVTE_PADDING_CAUSAL_BOTTOM_RIGHT_MASK:
+      return true;
+    default:
+      return bottom_right_diagonal;
+  }
+}
+
 // check the fused attn config to see whether the mi450 backend supports it; on false, `reason` (if given)
 // receives why
 bool is_mi450_backend_supported(
@@ -36,9 +52,11 @@ bool is_mi450_backend_supported(
   size_t head_dim_v,
   int64_t window_size_left,
   int64_t window_size_right,
+  bool bottom_right_diagonal,
   std::string* reason = nullptr);
 }  // namespace fused_attn_rocm
 
+// bottom_right_diagonal: the resolved alignment (mi450_bottom_right_diagonal), passed to the library as is.
 void fused_attn_mi450_fwd(
   size_t b, size_t h_q, size_t h_kv, size_t max_seqlen_q, size_t max_seqlen_kv, size_t d_qk, size_t d_v,
   float attn_scale, int64_t window_size_left, int64_t window_size_right, bool bottom_right_diagonal,

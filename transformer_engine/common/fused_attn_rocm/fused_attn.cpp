@@ -275,13 +275,16 @@ void log_fused_attn_config(
 #pragma GCC diagnostic error "-Wmissing-prototypes"
 #pragma GCC diagnostic error "-Wmissing-declarations"
 
-// select a backend for fused attention
-NVTE_Fused_Attn_Backend nvte_get_fused_attn_backend(
+namespace {
+
+// select a backend for fused attention; bottom_right_diagonal aligns a sliding window (MI450 sees it, the others
+// follow the mask type)
+NVTE_Fused_Attn_Backend select_fused_attn_backend(
     bool is_training, NVTEDType q_dtype, NVTEDType kv_dtype, NVTE_QKV_Layout qkv_layout,
     NVTE_Bias_Type bias_type, NVTE_Mask_Type attn_mask_type, NVTE_Softmax_Type softmax_type,
-    float dropout, size_t num_attn_heads, size_t num_gqa_groups, size_t max_seqlen_q, 
-    size_t max_seqlen_kv, size_t head_dim_qk, size_t head_dim_v, int64_t window_size_left, 
-    int64_t window_size_right, bool return_max_logit, bool /*cuda_graph*/, bool deterministic) {
+    float dropout, size_t num_attn_heads, size_t num_gqa_groups, size_t max_seqlen_q,
+    size_t max_seqlen_kv, size_t head_dim_qk, size_t head_dim_v, int64_t window_size_left,
+    int64_t window_size_right, bool bottom_right_diagonal, bool return_max_logit, bool deterministic) {
   using namespace transformer_engine;
 
   // TODO: Add return_max_logit support
@@ -317,7 +320,8 @@ NVTE_Fused_Attn_Backend nvte_get_fused_attn_backend(
         head_dim_qk,
         head_dim_v,
         window_size_left,
-        window_size_right)){
+        window_size_right,
+        bottom_right_diagonal)){
     return NVTE_Fused_Attn_Backend::NVTE_MI450;
   }else if(nvte_fused_attn_ck && fused_attn_rocm::is_ck_backend_supported(
         is_training,
@@ -351,6 +355,24 @@ NVTE_Fused_Attn_Backend nvte_get_fused_attn_backend(
     return NVTE_Fused_Attn_Backend::NVTE_AOTriton;
   }
   return NVTE_Fused_Attn_Backend::NVTE_No_Backend;
+}
+
+}  // namespace
+
+// select a backend for fused attention. This entry has no bottom_right_diagonal: it takes PyTorch's default
+// (top-left for causal / padding_causal, bottom-right otherwise); nvte_get_fused_attn_backend_v2 takes the config's.
+NVTE_Fused_Attn_Backend nvte_get_fused_attn_backend(
+    bool is_training, NVTEDType q_dtype, NVTEDType kv_dtype, NVTE_QKV_Layout qkv_layout,
+    NVTE_Bias_Type bias_type, NVTE_Mask_Type attn_mask_type, NVTE_Softmax_Type softmax_type,
+    float dropout, size_t num_attn_heads, size_t num_gqa_groups, size_t max_seqlen_q, 
+    size_t max_seqlen_kv, size_t head_dim_qk, size_t head_dim_v, int64_t window_size_left, 
+    int64_t window_size_right, bool return_max_logit, bool /*cuda_graph*/, bool deterministic) {
+  const bool top_left = attn_mask_type == NVTE_Mask_Type::NVTE_CAUSAL_MASK ||
+                        attn_mask_type == NVTE_Mask_Type::NVTE_PADDING_CAUSAL_MASK;
+  return select_fused_attn_backend(is_training, q_dtype, kv_dtype, qkv_layout, bias_type, attn_mask_type,
+                                   softmax_type, dropout, num_attn_heads, num_gqa_groups, max_seqlen_q,
+                                   max_seqlen_kv, head_dim_qk, head_dim_v, window_size_left, window_size_right,
+                                   !top_left, return_max_logit, deterministic);
 }
 
 
@@ -409,10 +431,10 @@ void nvte_fused_attn_fwd(const NVTETensor Q, const NVTETensor K, const NVTETenso
   // fix the incompatible window size from upstream frameworks pytorch/jax
   std::tie(window_size_left, window_size_right) = check_set_window_size(attn_mask_type, std::make_pair(window_size_left, window_size_right));
 
-  NVTE_Fused_Attn_Backend fused_attention_backend = nvte_get_fused_attn_backend(
+  NVTE_Fused_Attn_Backend fused_attention_backend = select_fused_attn_backend(
       is_training, Q_type, KV_type, qkv_layout, bias_type, attn_mask_type, softmax_type, dropout,
       h_q, h_kv, max_seqlen_q, max_seqlen_kv, d_qk, d_v, window_size_left, window_size_right,
-      return_max_logit, false /*Ignored*/, false);
+      bottom_right_diagonal, return_max_logit, false);
 
   if (fused_attention_backend == NVTE_Fused_Attn_Backend::NVTE_CK) {
     fused_attn_ck_fwd(
@@ -446,7 +468,8 @@ void nvte_fused_attn_fwd(const NVTETensor Q, const NVTETensor K, const NVTETenso
     fused_attn_mi450_fwd(
       b, h_q, h_kv, max_seqlen_q, max_seqlen_kv, d_qk, d_v,
       attn_scale,
-      window_size_left, window_size_right, bottom_right_diagonal,
+      window_size_left, window_size_right,
+      fused_attn_rocm::mi450_bottom_right_diagonal(attn_mask_type, bottom_right_diagonal),
       qkv_layout,
       input_Q, input_K, input_V,
       output_O, Aux_CTX_Tensors,
@@ -528,10 +551,10 @@ void nvte_fused_attn_bwd(const NVTETensor Q, const NVTETensor K, const NVTETenso
   // fix the incompatible window size from upstream frameworks pytorch/jax
   std::tie(window_size_left, window_size_right) = check_set_window_size(attn_mask_type, std::make_pair(window_size_left, window_size_right));
 
-  NVTE_Fused_Attn_Backend fused_attention_backend = nvte_get_fused_attn_backend(
+  NVTE_Fused_Attn_Backend fused_attention_backend = select_fused_attn_backend(
       true, Q_type, KV_type, qkv_layout, bias_type, attn_mask_type, softmax_type, dropout, h_q,
-      h_kv, max_seqlen_q, max_seqlen_kv, d_qk, d_v, window_size_left, window_size_right, false /*Ignored*/,
-      false, deterministic);
+      h_kv, max_seqlen_q, max_seqlen_kv, d_qk, d_v, window_size_left, window_size_right,
+      bottom_right_diagonal, false, deterministic);
 
   if (fused_attention_backend == NVTE_Fused_Attn_Backend::NVTE_CK) {
     size_t ctx_next_id = 2;
@@ -580,7 +603,8 @@ void nvte_fused_attn_bwd(const NVTETensor Q, const NVTETensor K, const NVTETenso
     fused_attn_mi450_bwd(
       b, h_q, h_kv, max_seqlen_q, max_seqlen_kv, d_qk, d_v,
       attn_scale,
-      window_size_left, window_size_right, bottom_right_diagonal,
+      window_size_left, window_size_right,
+      fused_attn_rocm::mi450_bottom_right_diagonal(attn_mask_type, bottom_right_diagonal),
       deterministic,
       qkv_layout,
       input_Q, input_K, input_V, input_O, input_dO,
@@ -602,11 +626,11 @@ NVTE_Fused_Attn_Backend nvte_get_fused_attn_backend_v2(NVTEFusedAttnConfig confi
                                                        const char **message) {
   NVTE_API_CALL(nvte_get_fused_attn_backend_v2);
   const auto &cfg = *transformer_engine::fused_attn::get_fused_attn_config(config);
-  const NVTE_Fused_Attn_Backend backend = nvte_get_fused_attn_backend(
+  const NVTE_Fused_Attn_Backend backend = select_fused_attn_backend(
       cfg.is_training, cfg.qkv_dtype, cfg.qkv_dtype, cfg.qkv_layout, cfg.bias_type,
       cfg.attn_mask_type, cfg.softmax_type, cfg.dropout, cfg.num_attn_heads, cfg.num_gqa_groups,
       cfg.max_seqlen_q, cfg.max_seqlen_kv, cfg.head_dim_qk, cfg.head_dim_v, cfg.window_size_left,
-      cfg.window_size_right, cfg.return_max_logit, cfg.cuda_graph, cfg.deterministic);
+      cfg.window_size_right, cfg.bottom_right_diagonal, cfg.return_max_logit, cfg.deterministic);
   if (message != nullptr) {
     static thread_local std::string reject_message;
     reject_message.clear();
@@ -622,7 +646,7 @@ NVTE_Fused_Attn_Backend nvte_get_fused_attn_backend_v2(NVTEFusedAttnConfig confi
             cfg.is_training, cfg.deterministic, cfg.qkv_dtype, cfg.qkv_dtype, cfg.qkv_layout, cfg.bias_type,
             cfg.attn_mask_type, cfg.softmax_type, cfg.dropout, cfg.num_attn_heads, cfg.num_gqa_groups,
             cfg.max_seqlen_q, cfg.max_seqlen_kv, cfg.head_dim_qk, cfg.head_dim_v, window_left, window_right,
-            &mi450_reason);
+            cfg.bottom_right_diagonal, &mi450_reason);
         reject_message += " MI450: " + mi450_reason;
       }
     }
