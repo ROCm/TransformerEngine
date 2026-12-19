@@ -6,6 +6,7 @@
 #
 # See LICENSE for license information.
 
+import json
 import os
 import sys
 import socket
@@ -130,6 +131,13 @@ def _parse_args(argv=None, namespace=None):
         type=int,
         default=1,
         help="Benchmark the comm+GEMM overlap as an average of many iterations.",
+    )
+    parser.add_argument(
+        "--timings-json",
+        type=str,
+        default=None,
+        help="Write rank 0's per-iteration GPU times (ms) of the timing runs to this JSON file "
+        + "(benchmarks/microbenchmarks/benchmark_comm_overlap.py reads it).",
     )
     parser.add_argument(
         "--clock-speed",
@@ -838,6 +846,10 @@ def _main(opts):
         + f"({opts.warmup_iters} warmup + {opts.timing_iters} timing runs)"
     )
     dist_print(timing_info, section=True, info=True, group=tp_group)
+
+    if opts.timings_json and tp_rank == 0:
+        with open(opts.timings_json, "w") as f:
+            json.dump({"times_ms": gpu_times}, f)
 
     # Compare against standard GEMM
     numerics_failed = False
