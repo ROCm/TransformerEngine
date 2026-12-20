@@ -511,7 +511,7 @@ py::object group_scaled_swiglu_impl(const char *api_name, const at::Tensor &inpu
 
   // Allocate the output and launch on the operands' device rather than on whatever
   // torch.cuda.set_device last selected.
-  at::cuda::CUDAGuard device_guard(input_2h.device());
+  TECUDAGuard device_guard(input_2h.device());
 
   const bool empty_input_buffer = (N == 0 || H == 0);
 
