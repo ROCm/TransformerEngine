@@ -107,6 +107,19 @@ bool is_ck_backend_supported(
     return false;
   }
 
+  // AITER/CK has no dropout instance of the (192, 128) tile, which serves every
+  // 128 < head_dim_qk <= 192 with head_dim_v <= 128 (MLA's 192/128 among them):
+  // mha_fwd returns "not supported" at launch. Measured on gfx950: (192,128),
+  // (192,96), (192,64), (160,128), (136,128) fail with dropout and run without it;
+  // (192,129), (192,160), (192,192), (256,128), (128,64) run with dropout.
+  if(dropout != 0.f && head_dim_qk > 128 && head_dim_qk <= 192 && head_dim_v <= 128){
+    if(nvte_log_ck_config){
+      std::cout<<"AITER/CK fused attn has no dropout kernel for 128<head_dim_qk<=192 "
+                 "with head_dim_v<=128"<<std::endl;
+    }
+    return false;
+  }
+
   // joint filter based on sliding window and attn_mask
   bool is_causal = is_causal_mask(attn_mask_type);
   if(is_causal){
