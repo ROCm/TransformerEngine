@@ -1746,7 +1746,15 @@ def get_attention_backend(
             if step_config is not None:
                 step_seqlen_q = step_config["max_seqlen_q"]
                 step_seqlen_kv = step_config["max_seqlen_kv"]
+                # Every CP implementation runs its steps on separate Q/K/V tensors laid out as
+                # f"{qkv_format}_{qkv_format}_{qkv_format}" (see context_parallel.py), whatever
+                # layout the caller passed. Checking a packed sbh3d layout here would reject
+                # load-balanced causal steps (seqlen_q != seqlen_kv) on backends such as CK
+                # whose packed kernels need equal lengths, disabling every backend.
+                cp_step_layout = QKVLayout["_".join([qkv_format] * 3)]
                 fused_attn_kwargs.update(
+                    qkv_layout=cp_step_layout,
+                    dqkv_layout=cp_step_layout,
                     attn_mask_type=AttnMaskType[step_config["attn_mask_type"]],
                     max_seqlen_q=step_seqlen_q,
                     max_seqlen_kv=step_seqlen_kv,
