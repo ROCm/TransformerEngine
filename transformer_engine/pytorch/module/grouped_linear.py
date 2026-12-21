@@ -64,6 +64,7 @@ from ..cpp_extensions import (
     general_grouped_gemm,
     general_grouped_gemm_for_grouped_tensor,
 )
+from ..grouped_gemm_autotune import autotuned_grouped_gemm
 from ..constants import GemmParallelModes, dist_group_type
 from ..jit import no_torch_dynamo
 from ..cpu_offload import is_cpu_offload_enabled, mark_not_offload, start_offload
@@ -445,7 +446,9 @@ def _grouped_linear_forward_impl(
         general_grouped_gemm_func = general_grouped_gemm_triton
         kwargs = {"m_splits_tensor": args.rocm_m_splits_tensor}
     else:
-        general_grouped_gemm_func = general_grouped_gemm
+        # Drop-in that picks the fastest grouped-GEMM backend when NVTE_AUTOTUNE_KERNELS=1
+        # (see grouped_gemm_autotune), else delegates to general_grouped_gemm unchanged.
+        general_grouped_gemm_func = autotuned_grouped_gemm
         kwargs = {}
     general_grouped_gemm_func(
         weights_fp8,
@@ -791,7 +794,7 @@ def _grouped_linear_backward_impl(
             general_grouped_gemm_func = general_grouped_gemm_triton
             kwargs = {"m_splits_tensor": args.rocm_m_splits_tensor}
         else:
-            general_grouped_gemm_func = general_grouped_gemm
+            general_grouped_gemm_func = autotuned_grouped_gemm
             kwargs = {}
         general_grouped_gemm_func(
             weights_for_dgrad,
@@ -920,7 +923,7 @@ def _grouped_linear_backward_impl(
             general_grouped_gemm_func = general_grouped_gemm_triton
             kwargs = {"m_splits_tensor": args.rocm_m_splits_tensor}
         else:
-            general_grouped_gemm_func = general_grouped_gemm
+            general_grouped_gemm_func = autotuned_grouped_gemm
             kwargs = {}
         grouped_gemm_wgrad = functools.partial(
             general_grouped_gemm_func,
