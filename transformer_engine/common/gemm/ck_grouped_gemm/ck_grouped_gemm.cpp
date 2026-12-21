@@ -8,6 +8,99 @@
 #include "ck_grouped_gemm_fp16.h"
 #include "ck_grouped_gemm_fp8.h"
 
+#include <cstring>
+#include <mutex>
+
+namespace transformer_engine {
+namespace grouped_gemm {
+
+namespace {
+
+// A buffer is reused only after its last copy completed; when all are in flight the pool grows
+// instead of waiting on the GPU. Buffers are never freed.
+class PinnedKargsPool {
+ public:
+  void copy(void* dst, const void* src, size_t bytes, hipStream_t stream) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    Slot& slot = acquire(bytes);
+    std::memcpy(slot.host, src, bytes);
+    NVTE_CHECK_CUDA(hipMemcpyAsync(dst, slot.host, bytes, hipMemcpyHostToDevice, stream));
+    NVTE_CHECK_CUDA(hipEventRecord(slot.done, stream));
+  }
+
+ private:
+  struct Slot {
+    void*      host  = nullptr;
+    size_t     bytes = 0;
+    hipEvent_t done  = nullptr;
+  };
+
+  Slot& acquire(size_t bytes) {
+    const size_t n = slots_.size();
+    for (size_t i = 0; i < n; ++i) {
+      Slot& slot = slots_[(next_ + i) % n];
+      const hipError_t status = hipEventQuery(slot.done);
+      if (status == hipErrorNotReady) {
+        continue;
+      }
+      NVTE_CHECK_CUDA(status);
+      next_ = (next_ + i + 1) % n;
+      if (slot.bytes < bytes) {
+        NVTE_CHECK_CUDA(hipHostFree(slot.host));
+        NVTE_CHECK_CUDA(hipHostMalloc(&slot.host, bytes, hipHostMallocDefault));
+        slot.bytes = bytes;
+      }
+      return slot;
+    }
+    Slot slot;
+    slot.bytes = std::max(bytes, kMinSlotBytes);
+    NVTE_CHECK_CUDA(hipHostMalloc(&slot.host, slot.bytes, hipHostMallocDefault));
+    NVTE_CHECK_CUDA(hipEventCreateWithFlags(&slot.done, hipEventDisableTiming));
+    slots_.push_back(slot);
+    return slots_.back();
+  }
+
+  static constexpr size_t kMinSlotBytes = 16 * 1024;
+  std::mutex        mutex_;
+  std::vector<Slot> slots_;
+  size_t            next_ = 0;
+};
+
+}  // namespace
+
+void copy_kargs_to_device_async(void* dst, const void* src, size_t bytes, hipStream_t stream) {
+  if (bytes == 0) {
+    return;
+  }
+  // A graph replay would read a staging buffer that has since been reused.
+  hipStreamCaptureStatus capture = hipStreamCaptureStatusNone;
+  NVTE_CHECK_CUDA(hipStreamIsCapturing(stream, &capture));
+  if (capture != hipStreamCaptureStatusNone) {
+    NVTE_CHECK_CUDA(hipMemcpyAsync(dst, src, bytes, hipMemcpyHostToDevice, stream));
+    return;
+  }
+
+  int device = 0;
+  NVTE_CHECK_CUDA(hipGetDevice(&device));
+  static std::mutex                                    pools_mutex;
+  static std::vector<std::unique_ptr<PinnedKargsPool>> pools;
+  PinnedKargsPool*                                     pool = nullptr;
+  {
+    std::lock_guard<std::mutex> lock(pools_mutex);
+    if (pools.size() <= static_cast<size_t>(device)) {
+      pools.resize(device + 1);
+    }
+    if (!pools[device]) {
+      pools[device] = std::make_unique<PinnedKargsPool>();
+    }
+    pool = pools[device].get();
+  }
+  pool->copy(dst, src, bytes, stream);
+}
+
+}  // namespace grouped_gemm
+}  // namespace transformer_engine
+
 bool ck_tile_grouped_gemm(const NVTETensor* A,
                           const NVTETensor* B,
                           NVTETensor* D,
