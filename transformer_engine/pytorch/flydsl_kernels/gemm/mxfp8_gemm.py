@@ -40,6 +40,7 @@ from .cu_reservation import gemm_stream
 from .exceptions import FlyDSLUnsupportedError
 from .gemm_common_utils import (
     LoopLaneRoots,
+    dummy_buffer,
     launch_compiled,
     require_block_tiling,
     require_launch_size,
@@ -84,18 +85,19 @@ def _debug(message: str) -> None:
 _SCALE_PACK_THREADS = 256
 
 
-def _compile_mx32_scale_pack_kernel(
+def _mx32_scale_pack_word(
     dim: int,
     qk: int,
     source_colwise: bool,
     stride0: int,
     stride1: int,
 ):
-    """Build one fused scale packing kernel.
+    """Check one operand's scale packing and build its per-thread body.
 
-    One GPU thread produces one final ``uint32`` word in the GEMM-consumed
-    ``[K/128, dim]`` layout.  There is no intermediate ``scale_iter`` tensor
-    and no eager PyTorch shift/index/OR kernels.
+    Returns ``(total_words, pack_word)``: the number of packed ``uint32``
+    words, and ``pack_word(src_iter, dst_iter, linear)``, which emits the
+    code producing word ``linear`` of ``dst`` from the E8M0 bytes of ``src``
+    (both given as global-memory iterators).
     """
     if dim % 64 != 0:
         raise FlyDSLUnsupportedError(f"Scale outer dimension={dim} must be a multiple of 64")
@@ -124,18 +126,17 @@ def _compile_mx32_scale_pack_kernel(
             # Logical source is [dim, K/32], with arbitrary positive strides.
             return source_row * fx.Index(stride0) + source_k32 * fx.Index(stride1)
 
-    @flyc.kernel(known_block_size=[_SCALE_PACK_THREADS, 1, 1])
-    def kernel_pack_mx32_scales(src: fx.Tensor, dst: fx.Tensor):
+    def pack_word(src_iter, dst_iter, linear):
         # Address both buffers as flat 1-D arrays so a linear slice coordinate
         # maps to base+off, matching the legacy buffer_load semantics. Building
         # buffer tensors directly from the 2-D src/dst would make logical_divide
         # walk the layout column-major and corrupt every strided access.
         src_flat = fx.rocdl.make_buffer_tensor(
-            fx.Tensor(fx.make_view(fx.get_iter(src), fx.make_layout(dim * qk, 1))),
+            fx.Tensor(fx.make_view(src_iter, fx.make_layout(dim * qk, 1))),
             max_size=True,
         )
         dst_flat = fx.rocdl.make_buffer_tensor(
-            fx.Tensor(fx.make_view(fx.get_iter(dst), fx.make_layout(total_words, 1))),
+            fx.Tensor(fx.make_view(dst_iter, fx.make_layout(total_words, 1))),
             max_size=True,
         )
         src_div = fx.logical_divide(src_flat, fx.make_layout(1, 1))
@@ -143,9 +144,6 @@ def _compile_mx32_scale_pack_kernel(
         scale_load_atom = fx.make_copy_atom(fx.rocdl.BufferCopy8b(), fx.Uint8)
         scale_store_atom = fx.make_copy_atom(fx.rocdl.BufferCopy32b(), fx.Int32)
 
-        linear = fx.Index(fx.block_idx.x) * fx.Index(_SCALE_PACK_THREADS) + fx.Index(
-            gpu.thread_id("x")
-        )
         k128 = linear // fx.Index(dim)
         dst_row = linear % fx.Index(dim)
 
@@ -173,6 +171,31 @@ def _compile_mx32_scale_pack_kernel(
         fx.memref_store_vec(Vec.filled(1, packed, fx.Int32), reg_i32)
         fx.copy(scale_store_atom, reg_i32, fx.slice(dst_div, (None, fx.Int32(linear))))
 
+    return total_words, pack_word
+
+
+def _compile_mx32_scale_pack_kernel(
+    dim: int,
+    qk: int,
+    source_colwise: bool,
+    stride0: int,
+    stride1: int,
+):
+    """Build one fused scale packing kernel.
+
+    One GPU thread produces one final ``uint32`` word in the GEMM-consumed
+    ``[K/128, dim]`` layout.  There is no intermediate ``scale_iter`` tensor
+    and no eager PyTorch shift/index/OR kernels.
+    """
+    total_words, pack_word = _mx32_scale_pack_word(dim, qk, source_colwise, stride0, stride1)
+
+    @flyc.kernel(known_block_size=[_SCALE_PACK_THREADS, 1, 1])
+    def kernel_pack_mx32_scales(src: fx.Tensor, dst: fx.Tensor):
+        linear = fx.Index(fx.block_idx.x) * fx.Index(_SCALE_PACK_THREADS) + fx.Index(
+            gpu.thread_id("x")
+        )
+        pack_word(fx.get_iter(src), fx.get_iter(dst), linear)
+
     @flyc.jit
     def launch_pack_mx32_scales(
         src: fx.Tensor,
@@ -198,6 +221,51 @@ def _cached_mx32_scale_pack_launch(
 ):
     """Cache orientation-and-stride-specialized fused pack binaries."""
     return _compile_mx32_scale_pack_kernel(dim, qk, source_colwise, stride0, stride1)
+
+
+@functools.lru_cache(maxsize=None)
+def _cached_mx32_scale_pack_pair_launch(a_spec: tuple, b_spec: tuple):
+    """Build one kernel packing two operands' scales, a's then b's, in a single launch.
+
+    ``a_spec`` and ``b_spec`` are ``(dim, qk, source_colwise, stride0, stride1)`` as for
+    _compile_mx32_scale_pack_kernel. The launcher takes the four buffers as raw device addresses
+    (src_a, dst_a, src_b, dst_b): the first blocks pack a's words, the rest b's.
+    """
+    a_words, pack_a = _mx32_scale_pack_word(*a_spec)
+    b_words, pack_b = _mx32_scale_pack_word(*b_spec)
+    a_blocks = a_words // _SCALE_PACK_THREADS
+    blocks = a_blocks + b_words // _SCALE_PACK_THREADS
+
+    @flyc.kernel(known_block_size=[_SCALE_PACK_THREADS, 1, 1])
+    def kernel_pack_mx32_scale_pair(
+        src_a: fx.Pointer,
+        dst_a: fx.Pointer,
+        src_b: fx.Pointer,
+        dst_b: fx.Pointer,
+    ):
+        block = fx.Index(fx.block_idx.x)
+        tid = fx.Index(gpu.thread_id("x"))
+        # The branch is uniform per block.
+        if block < fx.Index(a_blocks):
+            pack_a(src_a, dst_a, block * fx.Index(_SCALE_PACK_THREADS) + tid)
+        else:
+            pack_b(src_b, dst_b, (block - fx.Index(a_blocks)) * fx.Index(_SCALE_PACK_THREADS) + tid)
+
+    @flyc.jit
+    def launch_pack_mx32_scale_pair(
+        src_a: fx.Pointer,
+        dst_a: fx.Pointer,
+        src_b: fx.Pointer,
+        dst_b: fx.Pointer,
+        stream: fx.Stream = fx.Stream(None),
+    ):
+        kernel_pack_mx32_scale_pair(src_a, dst_a, src_b, dst_b).launch(
+            grid=(blocks, 1, 1),
+            block=(_SCALE_PACK_THREADS, 1, 1),
+            stream=stream,
+        )
+
+    return launch_pack_mx32_scale_pair
 
 
 def pack_mx32_scales_for_hk(
@@ -264,6 +332,7 @@ def _compile_kernel(
     output_dtype: torch.dtype,
     layout: str,
     epilogue: str = "DEFAULT",
+    pointer_args: bool = False,
 ):
     """Build one compile-time-specialized TN, NN, or NT kernel.
 
@@ -284,6 +353,10 @@ def _compile_kernel(
 
     The GELU modes write a second M x N output (pre-activation, tanh-approx
     GELU applied to C) for the backward pass.
+
+    With ``pointer_args`` the launcher takes A, As, B, Bs, C, Bias and Aux as
+    raw device addresses of contiguous buffers rather than tensors, which
+    launches with less host work; the unused Bias and Aux may be null.
     """
     if layout not in ("TN", "NN", "NT"):
         raise ValueError(f"Unsupported MXFP8 kernel layout: {layout}")
@@ -495,6 +568,11 @@ def _compile_kernel(
             del lane_div_16, lane_mod_16
             return fx.Int32(0), fx.Int32(0)
 
+    Operand = fx.Pointer if pointer_args else fx.Tensor
+
+    def _flat_view(ptr, size):
+        return fx.Tensor(fx.make_view(ptr, fx.make_layout(size, 1)))
+
     @fx.struct
     class SharedStorage:
         # Each logical 256x128 page is two independent 128x128 half-pages.
@@ -510,17 +588,26 @@ def _compile_kernel(
 
     @flyc.kernel(known_block_size=[NUM_THREADS, 1, 1])
     def kernel_gemm(
-        A: fx.Tensor,
-        As: fx.Tensor,
-        B: fx.Tensor,
-        Bs: fx.Tensor,
-        C: fx.Tensor,
-        Bias: fx.Tensor,
-        Aux: fx.Tensor,
+        A: Operand,
+        As: Operand,
+        B: Operand,
+        Bs: Operand,
+        C: Operand,
+        Bias: Operand,
+        Aux: Operand,
         c_m: fx.Int32,
         c_n: fx.Int32,
         c_k: fx.Int32,
     ):
+        if const_expr(pointer_args):
+            # Flat 1-D views over the raw buffers, as the tensor launcher gets them.
+            A = _flat_view(A, c_m * c_k)
+            B = _flat_view(B, c_n * c_k)
+            As = _flat_view(As, c_k // BLOCK_K * c_m)
+            Bs = _flat_view(Bs, c_k // BLOCK_K * c_n)
+            C = _flat_view(C, c_m * c_n)
+            Bias = _flat_view(Bias, c_n)
+            Aux = _flat_view(Aux, c_m * c_n)
         lds = fx.SharedAllocator().allocate(SharedStorage).peek()
         lds_a0 = (lds.a0_0, lds.a0_1)
         lds_a1 = (lds.a1_0, lds.a1_1)
@@ -1550,13 +1637,13 @@ def _compile_kernel(
 
     @flyc.jit
     def launch_gemm(
-        A: fx.Tensor,
-        As: fx.Tensor,
-        B: fx.Tensor,
-        Bs: fx.Tensor,
-        C: fx.Tensor,
-        Bias: fx.Tensor,
-        Aux: fx.Tensor,
+        A: Operand,
+        As: Operand,
+        B: Operand,
+        Bs: Operand,
+        C: Operand,
+        Bias: Operand,
+        Aux: Operand,
         c_m: fx.Int32,
         c_n: fx.Int32,
         c_k: fx.Int32,
@@ -1700,11 +1787,11 @@ def do_gemm(
     if needs_bias:
         Bias_arg = bias.contiguous().view(-1)
     else:
-        Bias_arg = torch.zeros(1, dtype=torch.float32, device=A.device)
+        Bias_arg = dummy_buffer(torch.float32, A.device)
     if needs_aux:
         Aux_arg = aux.view(-1)
     else:
-        Aux_arg = torch.zeros(1, dtype=C.dtype, device=A.device)
+        Aux_arg = dummy_buffer(C.dtype, A.device)
 
     with gemm_stream(stream) as stream:
         launch_compiled(
@@ -1744,6 +1831,7 @@ def _cached_launch(
     output_dtype: torch.dtype,
     layout: str,
     epilogue: str = "DEFAULT",
+    pointer_args: bool = False,
 ):
     """Cache independent TN/NN/NT binaries with no runtime layout argument."""
     return _compile_kernel(
@@ -1753,6 +1841,7 @@ def _cached_launch(
         output_dtype,
         layout,
         epilogue,
+        pointer_args,
     )
 
 
@@ -1932,6 +2021,172 @@ def mxfp8_matmul_nt(*args, **kwargs):
     return mxfp8_matmul(*args, **kwargs)
 
 
+class PlannedGemm:
+    """An MXFP8 GEMM checked and resolved once per call signature by plan_gemm(): what
+    mxfp8_matmul, pack_mx32_scales_for_hk and do_gemm check on every call, the kernel packing both
+    operands' scales and the GEMM kernel (both taking raw device addresses), the element types of
+    their pointer arguments, and after the first launch their compiled launchers."""
+
+    __slots__ = (
+        "m",
+        "n",
+        "k",
+        "a_scale_shape",
+        "b_scale_shape",
+        "a_packed_bytes",
+        "packed_bytes",
+        "launchers",
+        "pointer_types",
+        "compiled",
+    )
+
+
+def plan_gemm(
+    a_shape,
+    a_dtype,
+    a_scale_shape,
+    b_shape,
+    b_dtype,
+    b_scale_shape,
+    out_dtype,
+    *,
+    layout,
+    epilogue,
+):
+    """Plan mxfp8_matmul for 2D operands and scales of these shapes and dtypes (contiguous).
+
+    Raises what mxfp8_matmul would raise for them (FlyDSLUnsupportedError for shapes the kernels
+    don't support). Operand and scale contracts as in mxfp8_matmul.
+    """
+    if layout == "TN":
+        m, k = a_shape
+        n, kb = b_shape
+    elif layout == "NN":
+        m, k = a_shape
+        kb, n = b_shape
+    elif layout == "NT":
+        k, m = a_shape
+        kb, n = b_shape
+    else:
+        raise ValueError(f"Unsupported MXFP8 kernel layout: {layout}")
+    if kb != k:
+        raise ValueError(
+            f"Incompatible MXFP8 {layout} operands: A{tuple(a_shape)} and B{tuple(b_shape)}"
+        )
+    supported_fp8_dtypes = (torch.float8_e4m3fn, torch.float8_e5m2)
+    if a_dtype not in supported_fp8_dtypes or b_dtype not in supported_fp8_dtypes:
+        raise TypeError(
+            f"FlyDSL MXFP8 {layout} expects E4M3 or E5M2 payloads, got a={a_dtype} and b={b_dtype}"
+        )
+    if out_dtype not in (torch.float16, torch.bfloat16, torch.float32):
+        raise FlyDSLUnsupportedError(
+            f"FlyDSL MXFP8 output must be float16, bfloat16, or float32, got {out_dtype}"
+        )
+    if k % SCALE_GROUP_SIZE != 0:
+        raise FlyDSLUnsupportedError(
+            f"K={k} must be divisible by MXFP8 scale group size {SCALE_GROUP_SIZE}"
+        )
+    if epilogue not in ("DEFAULT", "BIAS", "GELU_AUX", "GELU_AUX_BIAS"):
+        raise ValueError(f"Unsupported MXFP8 epilogue: {epilogue}")
+
+    # As in mxfp8_matmul: a's scales are columnwise for NT, b's for NN and NT.
+    a_colwise = layout == "NT"
+    b_colwise = layout != "TN"
+    qk = k // SCALE_GROUP_SIZE
+    pack_specs = []
+    for name, dim, scale_shape, colwise in (
+        ("a", m, a_scale_shape, a_colwise),
+        ("b", n, b_scale_shape, b_colwise),
+    ):
+        expected = (qk, dim) if colwise else (dim, qk)
+        if tuple(scale_shape) != expected:
+            raise ValueError(
+                f"{name}_scale shape {tuple(scale_shape)} != expected {expected} for {layout}"
+            )
+        # pack_mx32_scales_for_hk's checks
+        if qk % 4 != 0:
+            raise FlyDSLUnsupportedError(f"Scale K/32 dimension={qk} must be divisible by 4")
+        if dim % 64 != 0:
+            raise FlyDSLUnsupportedError(f"Scale outer dimension={dim} must be a multiple of 64")
+        pack_specs.append((dim, qk, colwise, expected[1], 1))
+
+    # do_gemm's checks
+    label = f"MXFP8 {layout} GEMM"
+    require_block_tiling(m, n, k, block_m=_BLOCK_M, block_n=_BLOCK_N, block_k=_BLOCK_K, label=label)
+    meta = functools.partial(torch.empty, device="meta")
+    require_launch_size(
+        label,
+        ("A", meta(a_shape, dtype=torch.uint8)),
+        ("B", meta(b_shape, dtype=torch.uint8)),
+        ("As", meta((k // _BLOCK_K, m), dtype=torch.int32)),
+        ("Bs", meta((k // _BLOCK_K, n), dtype=torch.int32)),
+        ("C", meta((m, n), dtype=out_dtype)),
+    )
+    pack = _cached_mx32_scale_pack_pair_launch(*pack_specs)
+    gemm = _cached_launch(
+        *k_loop_constexprs(k), a_dtype, b_dtype, out_dtype, layout, epilogue, pointer_args=True
+    )
+
+    plan = PlannedGemm()
+    plan.m, plan.n, plan.k = m, n, k
+    plan.a_scale_shape, plan.b_scale_shape = tuple(a_scale_shape), tuple(b_scale_shape)
+    # Packed scales: int32 [K/128, m] for a, then [K/128, n] for b, in one buffer.
+    plan.a_packed_bytes = k // _BLOCK_K * m * 4
+    plan.packed_bytes = plan.a_packed_bytes + k // _BLOCK_K * n * 4
+    plan.launchers = (pack, gemm)
+    out_type = {torch.float16: fx.Float16, torch.bfloat16: fx.BFloat16, torch.float32: fx.Float32}
+    c_type = out_type[out_dtype]
+    plan.pointer_types = (
+        (fx.Uint8, fx.Int32, fx.Uint8, fx.Int32),
+        (fx.Uint8, fx.Int32, fx.Uint8, fx.Int32, c_type, fx.Float32, c_type),
+    )
+    plan.compiled = None
+    return plan
+
+
+def launch_planned(plan, device, a, a_scale, b, b_scale, C, bias, aux, stream, workspace=None):
+    """Run mxfp8_matmul as planned by plan_gemm(): pack both operands' scales, then the GEMM.
+
+    a, b, a_scale and b_scale must have the shapes and dtypes the plan was made for and be
+    contiguous, on `device`; C (plan.m * plan.n elements) and aux contiguous, of the output dtype;
+    bias a contiguous float32 vector of plan.n elements or None. Launches on the raw stream handle
+    `stream`, which must be the current stream of `device`.
+
+    The packed scales go to `workspace`, a scratch buffer of at least plan.packed_bytes on
+    `device` used in stream order (TE's GEMM workspace, as the HipKittens MXFP8 GEMM uses it),
+    or with None to a new allocation.
+    """
+    if workspace is None:
+        workspace = torch.empty(plan.packed_bytes, dtype=torch.uint8, device=device)
+    packed = workspace.data_ptr()
+    pack_ptrs = (a_scale.data_ptr(), packed, b_scale.data_ptr(), packed + plan.a_packed_bytes)
+    gemm_ptrs = (
+        a.data_ptr(),
+        pack_ptrs[1],
+        b.data_ptr(),
+        pack_ptrs[3],
+        C.data_ptr(),
+        0 if bias is None else bias.data_ptr(),
+        0 if aux is None else aux.data_ptr(),
+    )
+    sizes = (plan.m, plan.n, plan.k)
+    if plan.compiled is not None:
+        pack, gemm = plan.compiled
+        pack(*pack_ptrs, stream)
+        gemm(*gemm_ptrs, *sizes, stream)
+        return
+    # The first launch compiles (and launches) from flydsl pointer arguments; the compiled launchers
+    # take the addresses as ints. Plans sharing a kernel share its compiled launcher.
+    compiled = []
+    for launcher, ptrs, types, rest in zip(
+        plan.launchers, (pack_ptrs, gemm_ptrs), plan.pointer_types, ((), sizes)
+    ):
+        args = [flyc.from_c_void_p(t, p) for t, p in zip(types, ptrs)]
+        compiled.append(launch_compiled(launcher, types, *args, *rest, stream))
+    if None not in compiled:  # None in flydsl's compile-only mode
+        plan.compiled = compiled
+
+
 __all__ = [
     "BLOCK_M",
     "BLOCK_N",
@@ -1942,4 +2197,7 @@ __all__ = [
     "mxfp8_matmul",
     "mxfp8_matmul_nn",
     "mxfp8_matmul_nt",
+    "PlannedGemm",
+    "plan_gemm",
+    "launch_planned",
 ]

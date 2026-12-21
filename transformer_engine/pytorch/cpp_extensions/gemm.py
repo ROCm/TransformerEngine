@@ -980,16 +980,17 @@ def _cudnn_grouped_gemm_nvfp4_ue5m3(
 # Warn only once when NVTE_GEMM_BACKEND=FLYDSL but the flydsl package is missing,
 # so a misconfigured run is surfaced without spamming the per-GEMM hot path.
 _flydsl_import_warned = False
-# (fast_mxfp8_gfx1250, te_generic_gemm_flydsl, FlyDSLUnsupportedError) once imported.
+# (fast_mxfp8_gfx1250, fast_mxfp8_gfx950, te_generic_gemm_flydsl, FlyDSLUnsupportedError) once
+# imported.
 _flydsl_gemm_fns = None
 
 
 def _try_flydsl_gemm(gfx1250, *args, **kwargs):
-    """Run te_generic_gemm_flydsl (on gfx1250 first trying fast_mxfp8_gfx1250); return None if the
-    caller should fall back."""
+    """Run te_generic_gemm_flydsl (first trying fast_mxfp8_gfx1250 on gfx1250, fast_mxfp8_gfx950
+    otherwise, i.e. on gfx950); return None if the caller should fall back."""
     global _flydsl_gemm_fns
     # FlyDSLUnsupportedError once imported (an empty tuple catches nothing).
-    unsupported = _flydsl_gemm_fns[2] if _flydsl_gemm_fns is not None else ()
+    unsupported = _flydsl_gemm_fns[3] if _flydsl_gemm_fns is not None else ()
     try:
         if _flydsl_gemm_fns is None:
             # Lazy import keeps FlyDSL off the normal Transformer Engine
@@ -1000,13 +1001,21 @@ def _try_flydsl_gemm(gfx1250, *args, **kwargs):
                 FlyDSLUnsupportedError,
                 te_generic_gemm_flydsl,
             )
-            from ..flydsl_kernels.gemm.gemm_wrappers import fast_mxfp8_gfx1250
+            from ..flydsl_kernels.gemm.gemm_wrappers import (
+                fast_mxfp8_gfx950,
+                fast_mxfp8_gfx1250,
+            )
 
-            _flydsl_gemm_fns = (fast_mxfp8_gfx1250, te_generic_gemm_flydsl, FlyDSLUnsupportedError)
+            _flydsl_gemm_fns = (
+                fast_mxfp8_gfx1250,
+                fast_mxfp8_gfx950,
+                te_generic_gemm_flydsl,
+                FlyDSLUnsupportedError,
+            )
             unsupported = FlyDSLUnsupportedError
-        fast_gemm, generic_gemm, _ = _flydsl_gemm_fns
-        # The common gfx1250 MXFP8 GEMM with less host time, or None for te_generic_gemm_flydsl.
-        result = fast_gemm(*args, **kwargs) if gfx1250 else None
+        fast_gemm_gfx1250, fast_gemm_gfx950, generic_gemm, _ = _flydsl_gemm_fns
+        # The common MXFP8 GEMM with less host time, or None for te_generic_gemm_flydsl.
+        result = (fast_gemm_gfx1250 if gfx1250 else fast_gemm_gfx950)(*args, **kwargs)
         if result is not None:
             return result
         return generic_gemm(
