@@ -4,18 +4,28 @@
 """Opt-in on-the-fly autotuning for dense GEMM (bf16 + mxfp8, forward + backward).
 
 Second consumer of the pure :mod:`kernel_router` (after ``grouped_gemm_autotune``).
-When ``NVTE_AUTOTUNE_KERNELS=1`` (ROCm only), each dense GEMM issued through
-``general_gemm`` -- forward (TN), dgrad (NN), wgrad (NT) -- picks the fastest
-backend for its shape+layout by measuring the candidates once and caching the
-winner. Two regimes have a real choice: bf16 races the C++ default (hipBLASLt)
-against the Triton kernel (``NVTE_USE_GEMM_TRITON=1``); mxfp8 races HipKittens (the
-C++ default for mxfp8) against hipBLASLt (``NVTE_ROCM_USE_HIPBLASLT_MXFP8=1``). Both
-toggles are read per call, so -- unlike the grouped mxfp8 path -- there is no
-process-static to freeze the choice. fp8/fp32 have a single backend and are left
-to ``general_gemm`` unchanged.
+When ``NVTE_AUTOTUNE_KERNELS=1`` (ROCm only), each dense GEMM of ``Linear`` and
+``LayerNormLinear`` (not yet ``LayerNormMLP``) -- forward (TN), dgrad (NN), wgrad
+(NT) -- picks the fastest backend for its shape+layout by measuring the candidates
+once and caching the winner; TE's own pick for the format is kept unless another
+backend is faster by more than ``_MIN_GAIN`` and by more than the host time it adds
+per call (FlyDSL's Python launcher costs ~0.3 ms per call). The candidates are
+selected by env vars read per call, so -- unlike the grouped mxfp8 path -- there is
+no process-static to freeze the choice:
+
+* ``hipblaslt`` (``NVTE_ROCM_USE_HIPBLASLT=1``): bf16 and mxfp8; TE's default for bf16.
+* ``hipkittens`` (``NVTE_ROCM_USE_HIPBLASLT=0``): mxfp8 on gfx950 and gfx1250 (TE's
+  default for mxfp8), bf16 on gfx1250.
+* ``triton`` (``NVTE_GEMM_BACKEND=TRITON``): bf16.
+* ``flydsl`` (``NVTE_GEMM_BACKEND=FLYDSL``): bf16 and mxfp8 on gfx950, with a supported
+  flydsl package installed. Calls it doesn't take (e.g. accumulation, fused epilogues)
+  run on TE's default backend, so there it ties with that.
+
+fp8 and fp32 are left to ``general_gemm`` unchanged, as is a format with fewer than two
+candidates on the GPU.
 
 The op-agnostic switches (``NVTE_AUTOTUNE_KERNELS`` / ``NVTE_AUTOTUNE_KERNELS_VERBOSE``)
-and the low-level runtime glue (env toggling, the do_bench timer, the input-format
+and the low-level runtime glue (env toggling, the GPU-time timer, the input-format
 classifier) are shared with ``grouped_gemm_autotune``.
 
 Scope / safety:
@@ -41,19 +51,24 @@ from dataclasses import dataclass
 
 from .cpp_extensions import general_gemm
 from .kernel_router import AutotuneRouter
+from .utils import get_device_compute_capability
 
 # Shared, torch-dependent runtime glue (pending extraction into a common module).
 from .grouped_gemm_autotune import (
     _FLOAT16_DTYPES,
+    _HIPBLASLT_ENV,
+    _HIPBLASLT_MXFP8_ENV,
+    _HIPKITTENS_FORMATS,
+    _MIN_GAIN,
     _autotune_enabled,
     _do_bench_ms,
     _env,
+    _format_time,
     _quant_classes,
     _verbose,
 )
 
-_GEMM_TRITON_ENV = "NVTE_USE_GEMM_TRITON"
-_HIPBLASLT_MXFP8_ENV = "NVTE_ROCM_USE_HIPBLASLT_MXFP8"
+_GEMM_BACKEND_ENV = "NVTE_GEMM_BACKEND"
 
 
 @dataclass(frozen=True)
@@ -86,15 +101,28 @@ def _in_format(operand, out_dtype):
     return None
 
 
+def _rows_cols(t):
+    """``t`` as the matrix ``general_gemm`` multiplies: its leading dims flattened
+    (Megatron passes activations as ``[seq, batch, hidden]``)."""
+    size = t.size()
+    rows = 1
+    for d in size[:-1]:
+        rows *= d
+    return rows, size[-1]
+
+
 def _mnk(A, B, layout):
     """Logical GEMM dims from the operands, per TE's column-major BLAS convention
     (see ``triton_kernels/gemm/gemm_wrapper.py``): ``m = A0 if transa else A1``,
-    ``k = A1 if transa else A0``, ``n = B1 if transb else B0``."""
+    ``k = A1 if transa else A0``, ``n = B1 if transb else B0``, with each operand
+    viewed as 2D (see ``_rows_cols``)."""
     transa = layout[0] == "T"
     transb = layout[1] == "T"
-    m = A.size(0) if transa else A.size(1)
-    k = A.size(1) if transa else A.size(0)
-    n = B.size(1) if transb else B.size(0)
+    a0, a1 = _rows_cols(A)
+    b0, b1 = _rows_cols(B)
+    m = a0 if transa else a1
+    k = a1 if transa else a0
+    n = b1 if transb else b0
     return m, n, k
 
 
@@ -121,8 +149,11 @@ def _log_selection(sel) -> None:
         elif r.time_ms is None:
             tried.append(f"{r.name}=rejected")
         else:
-            tried.append(f"{r.name}={r.time_ms:.4f}ms")
-    line = f"[te-autotune] cache MISS [{ks}] tried: {', '.join(tried)} -> selected {sel.winner}"
+            tried.append(_format_time(r))
+    line = (
+        f"[te-autotune] cache MISS [{ks}] tried: {', '.join(tried)} "
+        f"-> selected {sel.winner or 'un-routed'}"
+    )
     if line != _last_log:
         print(line, flush=True)
         _last_log = line
@@ -140,15 +171,15 @@ class _GemmCall:
 
 class _GemmBackend:
     """A dense-GEMM backend reached through ``general_gemm``, selected by transiently
-    toggling ``NVTE_USE_GEMM_TRITON``."""
+    setting ``NVTE_GEMM_BACKEND`` and ``NVTE_ROCM_USE_HIPBLASLT``."""
 
     def __init__(self, name, env, *, formats):
         self.name = name
         self._env = dict(env)
-        self._formats = frozenset(formats)
+        self.formats = frozenset(formats)
 
     def available(self, key: GemmKey) -> bool:
-        return key.in_format in self._formats
+        return key.in_format in self.formats
 
     def prepare(self, call: _GemmCall):
         # Side-effect-free timing: fresh output, accumulate off, no comm-overlap
@@ -172,45 +203,70 @@ class _GemmBackend:
 
 _router: AutotuneRouter | None = None
 _backends: dict = {}
+_routed_formats: frozenset = frozenset()
+
+
+def _flydsl_available() -> bool:
+    """Whether TE's FlyDSL GEMMs can run: a flydsl package in TE's supported range."""
+    try:
+        from .flydsl_kernels.gemm import te_generic_gemm_flydsl  # pylint: disable=unused-import
+    except ImportError:
+        return False
+    return True
 
 
 def _get_router() -> AutotuneRouter:
-    global _router, _backends
+    global _router, _backends, _routed_formats
     if _router is None:
-        # Each candidate sets both toggles explicitly so it selects the same backend
-        # regardless of format: bf16 ignores the mxfp8 toggle and vice versa.
+        arch = get_device_compute_capability()
+        # Each candidate sets every switch explicitly, so a global setting can't override
+        # it, and clears the deprecated alias, which would force hipBLASLt.
         candidates = [
             _GemmBackend(
                 "hipblaslt",
-                {_GEMM_TRITON_ENV: None, _HIPBLASLT_MXFP8_ENV: "1"},
+                {_GEMM_BACKEND_ENV: None, _HIPBLASLT_ENV: "1", _HIPBLASLT_MXFP8_ENV: None},
                 formats=("bf16", "mxfp8"),
             ),
             _GemmBackend(
-                "triton",
-                {_GEMM_TRITON_ENV: "1", _HIPBLASLT_MXFP8_ENV: None},
-                formats=("bf16",),
+                "hipkittens",
+                {_GEMM_BACKEND_ENV: None, _HIPBLASLT_ENV: "0", _HIPBLASLT_MXFP8_ENV: None},
+                formats=_HIPKITTENS_FORMATS.get(arch, ()),
             ),
             _GemmBackend(
-                "hipkittens",
-                {_GEMM_TRITON_ENV: None, _HIPBLASLT_MXFP8_ENV: None},
-                formats=("mxfp8",),
+                "triton",
+                {_GEMM_BACKEND_ENV: "TRITON", _HIPBLASLT_ENV: None, _HIPBLASLT_MXFP8_ENV: None},
+                formats=("bf16",),
+            ),
+            # Calls FlyDSL doesn't take run on the C++ path: with NVTE_ROCM_USE_HIPBLASLT=0 on
+            # gfx950, HipKittens for mxfp8 and hipBLASLt for bf16, TE's defaults.
+            _GemmBackend(
+                "flydsl",
+                {_GEMM_BACKEND_ENV: "FLYDSL", _HIPBLASLT_ENV: "0", _HIPBLASLT_MXFP8_ENV: None},
+                formats=("bf16", "mxfp8") if arch == (9, 5) and _flydsl_available() else (),
             ),
         ]
         _backends = {c.name: c for c in candidates}
+        _routed_formats = frozenset(
+            fmt for fmt in ("bf16", "mxfp8") if sum(fmt in c.formats for c in candidates) >= 2
+        )
+        # default=None: with nothing ranked, the call runs un-routed. The baseline is TE's
+        # own pick for the format, kept unless beaten (see _MIN_GAIN).
         _router = AutotuneRouter(
             candidates=candidates,
             timer=_do_bench_ms,
             verifier=None,
-            default="hipblaslt",
+            default=None,
+            baseline=lambda key: "hipkittens" if key.in_format == "mxfp8" else "hipblaslt",
+            min_gain=_MIN_GAIN,
         )
     return _router
 
 
 def _eligible(A, B, kwargs):
     """Return the input format if this dense GEMM should be autotuned, else None.
-    Excludes disabled autotune, comm-overlap (``ub``), and output-quantized calls.
-    bf16 (hipBLASLt vs Triton) and mxfp8 (hipBLASLt vs HipKittens) each have two
-    backends; other formats have one and are left to ``general_gemm``."""
+    Excludes disabled autotune, comm-overlap (``ub``), and output-quantized calls, and
+    formats with fewer than two candidates on this GPU (see the module docstring),
+    which are left to ``general_gemm``."""
     if not _autotune_enabled():
         return None
     if kwargs.get("ub") is not None:
@@ -218,17 +274,19 @@ def _eligible(A, B, kwargs):
     if kwargs.get("quantization_params") is not None:
         return None
     fmt = _in_format(A, kwargs.get("out_dtype"))
-    return fmt if fmt in ("bf16", "mxfp8") else None
+    if fmt is None:
+        return None
+    _get_router()
+    return fmt if fmt in _routed_formats else None
 
 
 def autotuned_gemm(A, B, **kwargs):
     """Drop-in for :func:`general_gemm`.
 
     With ``NVTE_AUTOTUNE_KERNELS=1`` and an autotunable dense GEMM (bf16 or mxfp8
-    inputs, no comm-overlap, unquantized output), selects the fastest backend
-    (hipBLASLt / Triton for bf16, hipBLASLt / HipKittens for mxfp8) for this
-    shape+layout and runs it. Otherwise delegates to ``general_gemm`` unchanged,
-    returning its 4-tuple result.
+    inputs with a choice of backends on this GPU, no comm-overlap, unquantized
+    output), selects the fastest backend for this shape+layout and runs it.
+    Otherwise delegates to ``general_gemm`` unchanged, returning its 4-tuple result.
     """
     fmt = _eligible(A, B, kwargs)
     if fmt is None:
@@ -243,6 +301,8 @@ def autotuned_gemm(A, B, **kwargs):
     sel = _get_router().select(key, call)
     if _verbose():
         _log_selection(sel)
+    if sel.winner is None:
+        return general_gemm(A, B, **kwargs)
     # select() measures into scratch on a miss and returns only a name on a hit;
     # run the chosen backend once with the real args to produce the result.
     return _backends[sel.winner].run_real(call)

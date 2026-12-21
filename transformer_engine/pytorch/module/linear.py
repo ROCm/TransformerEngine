@@ -80,7 +80,6 @@ from ..distributed_weight import (
     finalize_weight_grads,
 )
 from ..cpp_extensions import (
-    general_gemm,
     get_cublas_workspace,
 )
 from ..gemm_autotune import autotuned_gemm

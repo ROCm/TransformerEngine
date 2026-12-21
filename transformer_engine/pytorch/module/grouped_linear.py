@@ -446,8 +446,8 @@ def _grouped_linear_forward_impl(
         general_grouped_gemm_func = general_grouped_gemm_triton
         kwargs = {"m_splits_tensor": args.rocm_m_splits_tensor}
     else:
-        # Drop-in that autotunes hipBLASLt vs CK when NVTE_AUTOTUNE_KERNELS=1,
-        # else delegates to general_grouped_gemm unchanged.
+        # Drop-in that picks the fastest grouped-GEMM backend when NVTE_AUTOTUNE_KERNELS=1
+        # (see grouped_gemm_autotune), else delegates to general_grouped_gemm unchanged.
         general_grouped_gemm_func = autotuned_grouped_gemm
         kwargs = {}
     general_grouped_gemm_func(
