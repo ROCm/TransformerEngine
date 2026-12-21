@@ -35,6 +35,11 @@ from transformer_engine.pytorch import kosmos
 from transformer_engine.pytorch.kosmos import functional as kf
 from transformer_engine.pytorch.kosmos import _instance as ki
 
+# Executed as a script, so sibling imports (e.g. ep_reference, imported where it is used) rely on the
+# interpreter putting this file's directory on sys.path -- which safe-path mode (PYTHONSAFEPATH,
+# python -P, as CI sets) disables.
+sys.path.append(os.path.dirname(os.path.realpath(__file__)))
+
 SHAPES = {
     # small enough for an fp32 reference with every expert on every rank
     "small": dict(T=2048, H=2048, I=1024, E_loc=8, k=8),
@@ -1912,7 +1917,7 @@ def check_pool_auto_budget(env, d):
     run_layer(env, *d.tok[11][:3], d.w1k, d.w2, d.tok[11][3], pool=probe)
     budget = 3 * probe.floor_bytes + probe.ga_bytes
     del probe
-    pool = kosmos.SavedStatePool(budget_bytes=budget)
+    pool = kosmos.SavedStatePool(budget_bytes=budget, evict="lru")
     bit, reps, mem, st = _auto_steps(env, d, pool, (11, 12, 13), (13, 12, 11))
     ok = bit and st == 0 and mem[1] == mem[2]
     ok &= reps[0]["calls_all"] == 0 and pool.xp_blocks == 3 and pool.ga_blocks == 1

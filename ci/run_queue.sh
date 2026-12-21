@@ -127,7 +127,7 @@ case "$QUEUE" in
     mgpu) export TEST_SGPU="" TEST_MGPU=1 ;;
     # Emulated GPUs are not probed, and CK JIT compiles the few kernels emulated tests need on first use
     emu)  export TEST_SGPU=1 TEST_MGPU="" TE_CI_SKIP_CK_JIT=1 \
-              TE_CI_SUPPORTS_MXFP8="" TE_CI_SUPPORTS_FLASH_ATTN="" ;;
+              TE_CI_SUPPORTS_MXFP8="" TE_CI_SUPPORTS_FLASH_ATTN="" TE_CI_SUPPORTS_KOSMOS="" ;;
     *)
         echo "Unknown queue: ${QUEUE}" >&2
         echo "$USAGE" >&2
@@ -290,9 +290,11 @@ probe_supported() {
 }
 : "${TE_CI_SUPPORTS_MXFP8=$(probe_supported mxfp8)}"
 : "${TE_CI_SUPPORTS_FLASH_ATTN=$(probe_supported flash_attn)}"
-export TE_CI_SUPPORTS_MXFP8 TE_CI_SUPPORTS_FLASH_ATTN
+: "${TE_CI_SUPPORTS_KOSMOS=$(probe_supported kosmos)}"
+export TE_CI_SUPPORTS_MXFP8 TE_CI_SUPPORTS_FLASH_ATTN TE_CI_SUPPORTS_KOSMOS
 echo "== Supports: mxfp8=${TE_CI_SUPPORTS_MXFP8:-no answer}" \
-     "flash_attn=${TE_CI_SUPPORTS_FLASH_ATTN:-no answer} =="
+     "flash_attn=${TE_CI_SUPPORTS_FLASH_ATTN:-no answer}" \
+     "kosmos=${TE_CI_SUPPORTS_KOSMOS:-no answer} =="
 
 # Learned item durations, keyed by arch, TEST_LEVEL and GPU count. Only the sGPU
 # and emu queues keep them: mGPU items run one at a time on the whole box, so their

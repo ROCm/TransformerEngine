@@ -182,6 +182,12 @@ check_supported() {
             _probe_result=$TE_CI_SUPPORTS_FLASH_ATTN
             _probe_message="Flash attention is not installed"
         ;;
+        "kosmos")
+            #KOSMOS is built for gfx950 only; its test module-skips elsewhere (pytest exits 5)
+            test -n "${TE_CI_SUPPORTS_KOSMOS+set}" || TE_CI_SUPPORTS_KOSMOS=$(python -c "${PYTHON_TE_IMPORT}; from transformer_engine.pytorch import kosmos; print(kosmos.is_available())" 2>/dev/null)
+            _probe_result=$TE_CI_SUPPORTS_KOSMOS
+            _probe_message="KOSMOS is not supported on this device (gfx950 only), skipping KOSMOS tests"
+        ;;
         *)
             script_error "check_supported: unknown capability $1"
             return 1
