@@ -125,7 +125,8 @@ def _precision_specs():
     benchmarks so their fp8 numbers stay comparable. fp8_block_e8m0 and
     fp8_block_fp32 are the DeepSeek-style Float8BlockScaling recipe (1x128
     activation/gradient blocks, 128x128 weight blocks) with power-of-2 (TE's
-    default) or plain FP32 block scales; gfx950 has a separate GEMM kernel for each.
+    default) or plain FP32 block scales; gfx950 (HipKittens) and gfx1250 (FlyDSL) have a
+    separate GEMM path for each.
     """
     from transformer_engine.common.recipe import (
         DelayedScaling,
@@ -201,7 +202,7 @@ def build_recipes(names=None):
     return recipes
 
 
-# gfx950's blockwise FP8 GEMM reads the scale format from this var on every call.
+# blockwise FP8 GEMMs read the scale format from this var on every call
 PRECISION_ENV = {
     "fp8_block_e8m0": {"NVTE_FP8_BLOCK_SCALING_FP32_SCALES": None},
     "fp8_block_fp32": {"NVTE_FP8_BLOCK_SCALING_FP32_SCALES": "1"},
