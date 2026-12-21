@@ -982,11 +982,14 @@ def _assert_flydsl_ran(use_flydsl, fell_back):
 
 
 def _record_flydsl_compiles(monkeypatch):
-    """Empty launch_compiled's cache and return the list of the launchers compiled from now on."""
-    from transformer_engine.pytorch.flydsl_kernels.gemm import gemm_common_utils
+    """Empty launch_compiled's cache and the gfx950 fast-path plans (which hold their compiled
+    launchers) and return the list of the launchers compiled from now on."""
+    from transformer_engine.pytorch.flydsl_kernels.gemm import gemm_common_utils, gemm_wrappers
 
     compiled, compile_ = [], gemm_common_utils.flyc.compile
     monkeypatch.setattr(gemm_common_utils, "_COMPILED_LAUNCHES", {})
+    for plans in ("_FAST_PLANS_GFX950", "_FAST_FP8_PLANS_GFX950", "_FAST_HALF_PLANS_GFX950"):
+        monkeypatch.setattr(gemm_wrappers, plans, {})
     monkeypatch.setattr(
         gemm_common_utils.flyc,
         "compile",
@@ -1243,7 +1246,7 @@ def test_flydsl_mxfp8_fast_path(
     layout, fp8_format, input_3d, swizzled, epilogue, workspace, monkeypatch
 ):
     """general_gemm runs the common gfx950 MXFP8 GEMMs (epilogues, a given output, 3-D inputs)
-    through fast_mxfp8_gfx950, which gives what te_generic_gemm_flydsl gives, bit for bit, with
+    through fast_gemm_gfx950, which gives what te_generic_gemm_flydsl gives, bit for bit, with
     the packed scales in TE's GEMM workspace or, if that's too small, in a new allocation."""
     from transformer_engine.pytorch.cpp_extensions import gemm as gemm_module
 
@@ -1317,7 +1320,7 @@ def test_flydsl_mxfp8_fast_path(
 @requires_mxfp8_support
 @pytest.mark.parametrize("case", ["untileable", "wrong_out_dtype", "accumulate", "dgelu"])
 def test_flydsl_mxfp8_fast_path_declines(case, monkeypatch):
-    """fast_mxfp8_gfx950 leaves the calls it doesn't plan to te_generic_gemm_flydsl, which then
+    """fast_gemm_gfx950 leaves the MXFP8 calls it doesn't plan to te_generic_gemm_flydsl, which then
     runs, falls back from or rejects them as before, also once such a call has been seen."""
     from transformer_engine.pytorch.cpp_extensions import gemm as gemm_module
 
@@ -1357,6 +1360,216 @@ def test_flydsl_mxfp8_fast_path_declines(case, monkeypatch):
         gemm_module, "_flydsl_gemm_fns", (fast_gfx1250, spy, generic_spy, unsupported)
     )
     for _ in range(2):  # the second call hits the cached "not planned" entry
+        gemm()
+    assert taken == [False, False]
+    assert generic_calls == [True, True]
+
+
+def _fp8(t, fp8_dtype, scale):
+    return Float8Quantizer(
+        scale=torch.full([1], scale, dtype=torch.float32, device="cuda"),
+        amax=torch.empty([1], dtype=torch.float32, device="cuda"),
+        fp8_dtype=fp8_dtype,
+    )(t)
+
+
+def _spy_fast_gemm(gemm_module, monkeypatch, fast_fn=None):
+    """Route general_gemm's gfx950 fast path through a spy; returns (taken, generic_calls)."""
+    fast_gfx1250, fast, generic, unsupported = gemm_module._flydsl_gemm_fns
+    taken, generic_calls = [], []
+
+    def spy(*args, **kwargs):
+        result = (fast_fn or fast)(*args, **kwargs)
+        taken.append(result is not None)
+        return result
+
+    def generic_spy(*args, **kwargs):
+        generic_calls.append(True)
+        return generic(*args, **kwargs)
+
+    monkeypatch.setattr(
+        gemm_module, "_flydsl_gemm_fns", (fast_gfx1250, spy, generic_spy, unsupported)
+    )
+    return taken, generic_calls
+
+
+@requires_flydsl_backend
+@pytest.mark.parametrize("epilogue", ["plain", "out", "bias", "gelu", "gelu_bias"])
+@pytest.mark.parametrize("input_3d", [False, True], ids=["2d", "3d"])
+@pytest.mark.parametrize("fp8_format", FLYDSL_FP8_FORMAT_COMBOS, ids=FLYDSL_FP8_FORMAT_IDS)
+@pytest.mark.parametrize("layout", LAYOUTS)
+def test_flydsl_fp8_fast_path(layout, fp8_format, input_3d, epilogue, monkeypatch):
+    """general_gemm runs the common gfx950 tensor-wise FP8 GEMMs (epilogues, a given output, 3-D
+    inputs, non-unit scales) through fast_gemm_gfx950, which gives what te_generic_gemm_flydsl
+    gives, bit for bit."""
+    from transformer_engine.pytorch.cpp_extensions import gemm as gemm_module
+
+    torch.manual_seed(42)
+    M, K, N = 512, 640, 1024  # M != N, odd K128 tile count
+    A_f32, B_f32 = create_regular_tensors(M, K, N, layout, dtype=torch.float32)
+    out_shape = compute_pytorch_reference(A_f32, B_f32, layout).shape
+    if input_3d:
+        B_f32 = B_f32.view(2, B_f32.shape[0] // 2, B_f32.shape[1])
+    A = _fp8(A_f32, fp8_format[0], 2.0)
+    B = _fp8(B_f32, fp8_format[1], 0.5)
+    bias = (
+        torch.randn(out_shape[-1], dtype=torch.bfloat16, device="cuda")
+        if epilogue in ("bias", "gelu_bias")
+        else None
+    )
+    gelu = epilogue in ("gelu", "gelu_bias")
+
+    def gemm():
+        _set_backend(True, "FLYDSL")
+        out = None
+        if epilogue == "out":
+            out = torch.empty(out_shape, dtype=torch.bfloat16, device="cuda")
+        (D, _, gelu_input, _), fell_back = _run_capturing_fallback(
+            lambda: general_gemm(
+                A=A, B=B, out_dtype=torch.bfloat16, layout=layout, out=out, bias=bias, gelu=gelu
+            )
+        )
+        _assert_flydsl_ran(True, fell_back)
+        assert out is None or D is out
+        return D, gelu_input
+
+    gemm()  # imports the FlyDSL entry points
+    taken, _ = _spy_fast_gemm(gemm_module, monkeypatch)
+    fast_out = gemm()
+    assert taken == [True]
+    monkeypatch.undo()
+    _spy_fast_gemm(gemm_module, monkeypatch, fast_fn=lambda *args, **kwargs: None)
+    general_out = gemm()
+    for fast_t, general_t in zip(fast_out, general_out):
+        assert (fast_t is None) == (general_t is None)
+        if fast_t is not None:
+            assert fast_t.shape == general_t.shape and fast_t.dtype == general_t.dtype
+            assert torch.equal(fast_t, general_t)
+
+
+@requires_flydsl_backend
+@pytest.mark.parametrize("case", ["untileable", "accumulate", "dgelu", "no_transpose"])
+def test_flydsl_fp8_fast_path_declines(case, monkeypatch):
+    """fast_gemm_gfx950 leaves the FP8 calls it doesn't plan to te_generic_gemm_flydsl, which
+    then runs, falls back from or rejects them as before, also once such a call has been seen."""
+    from transformer_engine.pytorch.cpp_extensions import gemm as gemm_module
+
+    _set_backend(True, "FLYDSL")
+    torch.manual_seed(42)
+    M = 128 if case == "untileable" else 512  # M % 256 != 0: FlyDSL falls back
+    layout = "NT" if case == "no_transpose" else "TN"
+    A_f32, B_f32 = create_regular_tensors(M, 512, 512, layout, dtype=torch.float32)
+    A, B = _fp8(A_f32, E4M3, 1.0), _fp8(B_f32, E4M3, 1.0)
+    if case == "no_transpose":
+        A._transpose_invalid = True
+    out = torch.zeros(M, 512, dtype=torch.bfloat16, device="cuda")
+    kwargs = {
+        "untileable": {},
+        "accumulate": {"out": out, "accumulate": True},
+        "dgelu": {"gelu": True, "grad": True},
+        "no_transpose": {},
+    }[case]
+
+    def gemm():
+        try:
+            general_gemm(A=A, B=B, out_dtype=torch.bfloat16, layout=layout, **kwargs)
+        except Exception:  # pylint: disable=broad-except
+            pass  # the generic path's outcome (fall back or raise) is not what's tested here
+
+    gemm()  # imports the FlyDSL entry points
+    taken, generic_calls = _spy_fast_gemm(gemm_module, monkeypatch)
+    for _ in range(2):  # the second call hits the cached "not planned" entry, if any
+        gemm()
+    assert taken == [False, False]
+    assert generic_calls == [True, True]
+
+
+@requires_flydsl_backend
+@pytest.mark.parametrize("epilogue", ["plain", "out", "bias", "gelu", "gelu_bias"])
+@pytest.mark.parametrize("input_3d", [False, True], ids=["2d", "3d"])
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16], ids=["bf16", "fp16"])
+@pytest.mark.parametrize("layout", LAYOUTS)
+def test_flydsl_half_fast_path(layout, dtype, input_3d, epilogue, monkeypatch):
+    """general_gemm runs the common gfx950 BF16 / FP16 GEMMs (epilogues, a given output, 3-D
+    inputs) through fast_gemm_gfx950, which gives what te_generic_gemm_flydsl gives, bit for
+    bit."""
+    from transformer_engine.pytorch.cpp_extensions import gemm as gemm_module
+
+    torch.manual_seed(42)
+    M, K, N = 512, 640, 1024  # M != N, odd K64 tile count
+    A, B = create_regular_tensors(M, K, N, layout, dtype=dtype)
+    out_shape = compute_pytorch_reference(A.float(), B.float(), layout).shape
+    if input_3d:
+        B = B.view(2, B.shape[0] // 2, B.shape[1])
+        out_shape = (2, out_shape[0] // 2, out_shape[1]) if layout[1] == "N" else out_shape
+    bias = (
+        torch.randn(out_shape[-1], dtype=dtype, device="cuda")
+        if epilogue in ("bias", "gelu_bias")
+        else None
+    )
+    gelu = epilogue in ("gelu", "gelu_bias")
+
+    def gemm():
+        _set_backend(True, "FLYDSL")
+        out = None
+        if epilogue == "out":
+            out = torch.empty(out_shape, dtype=dtype, device="cuda")
+        (D, _, gelu_input, _), fell_back = _run_capturing_fallback(
+            lambda: general_gemm(
+                A=A, B=B, out_dtype=dtype, layout=layout, out=out, bias=bias, gelu=gelu
+            )
+        )
+        _assert_flydsl_ran(True, fell_back)
+        assert out is None or D is out
+        return D, gelu_input
+
+    gemm()  # imports the FlyDSL entry points
+    taken, _ = _spy_fast_gemm(gemm_module, monkeypatch)
+    fast_out = gemm()
+    assert taken == [True]
+    monkeypatch.undo()
+    _spy_fast_gemm(gemm_module, monkeypatch, fast_fn=lambda *args, **kwargs: None)
+    general_out = gemm()
+    for fast_t, general_t in zip(fast_out, general_out):
+        assert (fast_t is None) == (general_t is None)
+        if fast_t is not None:
+            assert fast_t.shape == general_t.shape and fast_t.dtype == general_t.dtype
+            assert torch.equal(fast_t, general_t)
+
+
+@requires_flydsl_backend
+@pytest.mark.parametrize(
+    "case", ["untileable", "accumulate", "dgelu", "out_shape", "non_contiguous"]
+)
+def test_flydsl_half_fast_path_declines(case, monkeypatch):
+    """fast_gemm_gfx950 leaves the BF16 calls it doesn't plan or can't run as planned to
+    te_generic_gemm_flydsl, which then runs, falls back from or rejects them as before."""
+    from transformer_engine.pytorch.cpp_extensions import gemm as gemm_module
+
+    _set_backend(True, "FLYDSL")
+    torch.manual_seed(42)
+    M = 128 if case == "untileable" else 512  # M % 256 != 0: FlyDSL falls back
+    A, B = create_regular_tensors(M, 512, 512, "TN", dtype=torch.bfloat16)
+    if case == "non_contiguous":
+        B = torch.randn(512, M, dtype=torch.bfloat16, device="cuda").t()
+    out = torch.zeros(M, 512, dtype=torch.bfloat16, device="cuda")
+    kwargs = {
+        "untileable": {},
+        "accumulate": {"out": out, "accumulate": True},
+        "dgelu": {"gelu": True, "grad": True},
+        "out_shape": {"out": out.view(2 * M, 256)},  # right size, wrong shape
+        "non_contiguous": {},
+    }[case]
+
+    def gemm():
+        try:
+            general_gemm(A=A, B=B, out_dtype=torch.bfloat16, layout="TN", **kwargs)
+        except Exception:  # pylint: disable=broad-except
+            pass  # the generic path's outcome (fall back or raise) is not what's tested here
+
+    gemm()  # imports the FlyDSL entry points
+    taken, generic_calls = _spy_fast_gemm(gemm_module, monkeypatch)
+    for _ in range(2):  # the second call hits the cached plan or "not planned" entry
         gemm()
     assert taken == [False, False]
     assert generic_calls == [True, True]

@@ -12,8 +12,10 @@ import transformer_engine_torch as tex
 
 from .exceptions import FlyDSLUnsupportedError
 
+from . import half_prec_gemm
 from .half_prec_gemm import bf16_matmul, fp16_matmul
 from .fp32_gemm import fp32_matmul
+from . import fp8_gemm
 from .fp8_gemm import fp8_matmul
 from . import mxfp8_gemm
 from .mxfp8_gemm import mxfp8_matmul
@@ -21,6 +23,8 @@ from . import mxfp8_gemm_gfx1250 as _gfx1250
 from .cu_reservation import reserved_cus
 from .mxfp8_gemm_gfx1250 import mxfp8_matmul_gfx1250
 from .mxfp4_gemm import mxfp4_matmul
+from ...quantized_tensor import QuantizedTensorStorage as _QuantizedStorage
+from ...tensor.storage.float8_tensor_storage import Float8TensorStorage as _FP8Storage
 from ...tensor.storage.mxfp8_tensor_storage import MXFP8TensorStorage as _MXFP8Storage
 from ...utils import get_device_compute_capability
 
@@ -1147,7 +1151,7 @@ _GFX950_EPILOGUES = {
     (False, True): "GELU_AUX",
     (True, True): "GELU_AUX_BIAS",
 }
-# Planned gfx950 MXFP8 GEMMs by call signature (see fast_mxfp8_gfx950): (output dtype, TE's logical
+# Planned gfx950 MXFP8 GEMMs by call signature (see _fast_mxfp8_gfx950): (output dtype, TE's logical
 # output shape, torch device, plan), or None for a signature te_generic_gemm_flydsl has to handle.
 _FAST_PLANS_GFX950 = {}
 
@@ -1202,7 +1206,7 @@ def _new_fast_plan_gfx950(key, a_kernel_dtype, b_kernel_dtype):
     return entry
 
 
-def fast_mxfp8_gfx950(
+def fast_gemm_gfx950(
     A,
     transa,
     B,
@@ -1226,27 +1230,64 @@ def fast_mxfp8_gfx950(
     alpha=1.0,
     beta=0.0,
 ):
-    """te_generic_gemm_flydsl for the gfx950 MXFP8 GEMM with less host time: MXFP8 operands with
-    contiguous payloads and scales, no output quantization, accumulation or comm overlap, no CU
-    reservation. What _run_mxfp8 and mxfp8_matmul check and resolve on every call is planned once
-    per call signature; each call checks the operands, allocates the outputs and launches. Returns
-    None for any other call, which te_generic_gemm_flydsl then validates and runs, falls back from
-    or rejects."""
+    """te_generic_gemm_flydsl for the gfx950 MXFP8, tensor-wise FP8, BF16 and FP16 GEMMs with less
+    host time: MXFP8 or FP8 operands with contiguous payloads and scales, or contiguous BF16 / FP16
+    tensors, no output quantization, accumulation or comm overlap, no CU reservation. What
+    _run_mxfp8 / _run_fp8 / _run_bf16_gemm / _run_fp16_gemm and the kernel modules check and
+    resolve on every call is planned once per call signature; each call checks the operands,
+    allocates the outputs and launches. Returns None for any other call, which
+    te_generic_gemm_flydsl then validates and runs, falls back from or rejects."""
     del bias_type, gelu_in, use_split_accumulator
-    if (
-        not isinstance(A, _MXFP8Storage)
-        or not isinstance(B, _MXFP8Storage)
-        or quantizer is not None
-    ):
+    if quantizer is not None or (transa and transb):
         return None
     if comm_overlap is not None or comm_type is not None or extra_output is not None:
         return None
-    if bulk_overlap or (transa and transb) or accumulate or alpha != 1.0 or beta != 0.0:
+    if bulk_overlap or accumulate or alpha != 1.0 or beta != 0.0:
         return None
     if bias is not None and bias.numel() == 0:
         bias = None
     if grad and (bias is not None or gelu):
         return None
+    if isinstance(A, _MXFP8Storage) and isinstance(B, _MXFP8Storage):
+        return _fast_mxfp8_gfx950(
+            A, transa, B, transb, D, output_dtype, bias, gelu, workspace, workspaceSize
+        )
+    if isinstance(A, _FP8Storage) and isinstance(B, _FP8Storage):
+        return _fast_fp8_gfx950(A, transa, B, transb, D, output_dtype, bias, gelu)
+    if (
+        isinstance(A, torch.Tensor)
+        and isinstance(B, torch.Tensor)
+        and not isinstance(A, _QuantizedStorage)
+        and not isinstance(B, _QuantizedStorage)
+    ):
+        return _fast_half_gfx950(A, transa, B, transb, D, output_dtype, bias, gelu)
+    return None
+
+
+def _fast_outputs(entry, m, n, D, device, bias, gelu, exact_shape=False):
+    """The output, FP32 bias and GELU aux of a planned gfx950 GEMM: (D, bias, aux), or None for
+    a given D or bias te_generic_gemm_flydsl has to handle. With exact_shape a given D must have
+    the planned output shape, else only as many elements."""
+    out_dtype, output_shape, torch_device, _ = entry
+    if D is None:
+        D = torch.empty(output_shape, dtype=out_dtype, device=torch_device)
+    elif (
+        D.dtype is not out_dtype
+        or (D.shape != output_shape if exact_shape else D.numel() != m * n)
+        or not D.is_contiguous()
+        or D.get_device() != device
+    ):
+        return None
+    if bias is not None:
+        if bias.numel() != n:
+            return None
+        # As _resolve_bias: the kernels take a contiguous FP32 vector.
+        bias = bias.reshape(-1).to(torch.float32).contiguous()
+    return D, bias, torch.empty_like(D) if gelu else None
+
+
+def _fast_mxfp8_gfx950(A, transa, B, transb, D, output_dtype, bias, gelu, workspace, ws_size):
+    """fast_gemm_gfx950 for MXFP8 operands."""
     # Kernel a <- TE B, b <- TE A (see _run_mxfp8).
     if transb:
         a, a_scale = B._columnwise_data, B._columnwise_scale_inv
@@ -1296,26 +1337,14 @@ def fast_mxfp8_gfx950(
         )
     if entry is None:
         return None
-    out_dtype, output_shape, torch_device, plan = entry
-
-    if D is None:
-        D = torch.empty(output_shape, dtype=out_dtype, device=torch_device)
-    elif (
-        D.dtype is not out_dtype
-        or D.numel() != plan.m * plan.n
-        or not D.is_contiguous()
-        or D.get_device() != device
-    ):
+    plan = entry[3]
+    outputs = _fast_outputs(entry, plan.m, plan.n, D, device, bias, gelu)
+    if outputs is None:
         return None
-    if bias is not None:
-        if bias.numel() != plan.n:
-            return None
-        # As _resolve_bias: the kernels take a contiguous FP32 vector.
-        bias = bias.reshape(-1).to(torch.float32).contiguous()
-    aux = torch.empty_like(D) if gelu else None
+    D, bias, aux = outputs
     mxfp8_gemm.launch_planned(
         plan,
-        torch_device,
+        entry[2],
         a,
         a_scale,
         b,
@@ -1325,7 +1354,209 @@ def fast_mxfp8_gfx950(
         aux,
         torch._C._cuda_getCurrentRawStream(device),
         # As the HipKittens MXFP8 GEMM, pack the scales into TE's GEMM workspace if it fits.
-        workspace if workspace is not None and workspaceSize >= plan.packed_bytes else None,
+        workspace if workspace is not None and ws_size >= plan.packed_bytes else None,
+    )
+    return D, None, aux, None
+
+
+# Planned gfx950 tensor-wise FP8 GEMMs by call signature (see _fast_fp8_gfx950), as
+# _FAST_PLANS_GFX950.
+_FAST_FP8_PLANS_GFX950 = {}
+
+
+def _new_fast_fp8_plan_gfx950(key, a_kernel_dtype, b_kernel_dtype):
+    """Plan the gfx950 FP8 GEMM of call signature `key` as _run_fp8 would run it; None if
+    te_generic_gemm_flydsl has to handle such calls (unsupported, or an error to raise)."""
+    a_shape, b_shape = key[:2]
+    transa, transb, output_dtype, has_bias, gelu, device = key[6:8] + key[10:]
+    if _fp8_debug_enabled() or get_device_compute_capability() != (9, 5):
+        return None
+    out_dtype = _GFX950_OUTPUT_DTYPES.get(output_dtype)
+    if (
+        out_dtype is None
+        or a_kernel_dtype is None
+        or b_kernel_dtype is None
+        or len(a_shape) < 2
+        or len(b_shape) < 2
+    ):
+        _FAST_FP8_PLANS_GFX950[key] = None
+        return None
+    # As in _run_fp8: kernel a <- TE B, b <- TE A; rowwise payloads (_data) are flattened to
+    # [outer, K], columnwise ones (_transpose) to [K-major leading dim, rest].
+    a2 = (a_shape[0], _product(a_shape[1:])) if transb else (_product(a_shape[:-1]), a_shape[-1])
+    b2 = (_product(b_shape[:-1]), b_shape[-1]) if transa else (b_shape[0], _product(b_shape[1:]))
+    try:
+        plan = fp8_gemm.plan_gemm(
+            a2,
+            a_kernel_dtype,
+            b2,
+            b_kernel_dtype,
+            out_dtype,
+            epilogue=_GFX950_EPILOGUES[(has_bias, gelu)],
+        )
+    except (FlyDSLUnsupportedError, ValueError, TypeError):
+        plan = None
+    if plan is None:
+        _FAST_FP8_PLANS_GFX950[key] = None
+        return None
+    # _run_fp8's output shape: [M, N] for NT, else B._data's (a's) leading dimensions and N.
+    output_shape = torch.Size((plan.m, plan.n) if transb else (*a_shape[:-1], plan.n))
+    if _product(output_shape) != plan.m * plan.n:
+        _FAST_FP8_PLANS_GFX950[key] = None
+        return None
+    entry = (out_dtype, output_shape, torch.device("cuda", device), plan)
+    _FAST_FP8_PLANS_GFX950[key] = entry
+    return entry
+
+
+def _fast_fp8_gfx950(A, transa, B, transb, D, output_dtype, bias, gelu):
+    """fast_gemm_gfx950 for tensor-wise FP8 operands."""
+    # Kernel a <- TE B, b <- TE A; columnwise operands are the materialized transposes (see
+    # _select_fp8_storage_for_layout).
+    if transb:
+        if B._transpose is None or B._transpose_invalid:
+            return None
+        a = B._transpose
+    else:
+        a = B._data
+    if transa:
+        b = A._data
+    else:
+        if A._transpose is None or A._transpose_invalid:
+            return None
+        b = A._transpose
+    a_scale, b_scale = B._scale_inv, A._scale_inv
+    if a is None or b is None or a_scale is None or b_scale is None:
+        return None
+    if not (a.is_contiguous() and b.is_contiguous()):
+        return None
+    if a_scale.dtype is not torch.float32 or b_scale.dtype is not torch.float32:
+        return None
+    device = a.get_device()
+    if (
+        b.get_device() != device
+        or a_scale.get_device() != device
+        or b_scale.get_device() != device
+        or reserved_cus(device)
+    ):
+        return None
+    key = (
+        a.shape,
+        b.shape,
+        a_scale.shape,
+        b_scale.shape,
+        a.dtype,
+        b.dtype,
+        bool(transa),
+        bool(transb),
+        A._fp8_dtype,
+        B._fp8_dtype,
+        output_dtype,
+        bias is not None,
+        bool(gelu),
+        device,
+    )
+    entry = _FAST_FP8_PLANS_GFX950.get(key, False)
+    if entry is False:
+        if a_scale.numel() != 1 or b_scale.numel() != 1:
+            _FAST_FP8_PLANS_GFX950[key] = None
+            return None
+        # _run_fp8 reinterprets uint8 payloads as the TE FP8 dtype and takes others as they are.
+        entry = _new_fast_fp8_plan_gfx950(
+            key,
+            _GFX950_FP8_DTYPES.get(B._fp8_dtype) if a.dtype == torch.uint8 else a.dtype,
+            _GFX950_FP8_DTYPES.get(A._fp8_dtype) if b.dtype == torch.uint8 else b.dtype,
+        )
+    if entry is None:
+        return None
+    plan = entry[3]
+    outputs = _fast_outputs(entry, plan.m, plan.n, D, device, bias, gelu)
+    if outputs is None:
+        return None
+    D, bias, aux = outputs
+    fp8_gemm.launch_planned(
+        plan, a, a_scale, b, b_scale, D, bias, aux, torch._C._cuda_getCurrentRawStream(device)
+    )
+    return D, None, aux, None
+
+
+# By input dtype; as te_generic_gemm_flydsl, the output dtype defaults to the input dtype.
+_GFX950_HALF_OUTPUT_DTYPES = {
+    torch.bfloat16: {**_GFX950_OUTPUT_DTYPES, None: torch.bfloat16},
+    torch.float16: _GFX950_OUTPUT_DTYPES,
+}
+# Planned gfx950 BF16 / FP16 GEMMs by call signature (see _fast_half_gfx950), as
+# _FAST_PLANS_GFX950.
+_FAST_HALF_PLANS_GFX950 = {}
+
+
+def _new_fast_half_plan_gfx950(key):
+    """Plan the gfx950 BF16 / FP16 GEMM of call signature `key` as _run_bf16_gemm /
+    _run_fp16_gemm would run it; None if te_generic_gemm_flydsl has to handle such calls
+    (unsupported, or an error to raise)."""
+    A_shape, B_shape, dtype, transa, transb, output_dtype, has_bias, gelu, device = key
+    if get_device_compute_capability() != (9, 5):
+        return None
+    out_dtype = _GFX950_HALF_OUTPUT_DTYPES[dtype].get(output_dtype)
+    if out_dtype is None or len(A_shape) < 2 or len(B_shape) < 2:
+        _FAST_HALF_PLANS_GFX950[key] = None
+        return None
+    layout = "TN" if transa else ("NT" if transb else "NN")
+    # As in _run_bf16_gemm: kernel a <- TE B, b <- TE A, leading dimensions flattened.
+    try:
+        plan = half_prec_gemm.plan_gemm(
+            (_product(B_shape[:-1]), B_shape[-1]),
+            (_product(A_shape[:-1]), A_shape[-1]),
+            dtype,
+            out_dtype,
+            layout=layout,
+            epilogue=_GFX950_EPILOGUES[(has_bias, gelu)],
+        )
+        output_shape = _get_gemm_output_shape(A_shape, transa, B_shape, transb)
+    except (FlyDSLUnsupportedError, ValueError, TypeError):
+        plan = None
+    if plan is None or _product(output_shape) != plan.m * plan.n:
+        _FAST_HALF_PLANS_GFX950[key] = None
+        return None
+    entry = (out_dtype, output_shape, torch.device("cuda", device), plan)
+    _FAST_HALF_PLANS_GFX950[key] = entry
+    return entry
+
+
+def _fast_half_gfx950(A, transa, B, transb, D, output_dtype, bias, gelu):
+    """fast_gemm_gfx950 for BF16 / FP16 tensors."""
+    dtype = A.dtype
+    if (dtype is not torch.bfloat16 and dtype is not torch.float16) or B.dtype is not dtype:
+        return None
+    if not (A.is_contiguous() and B.is_contiguous()):
+        return None
+    device = A.get_device()
+    if device < 0 or B.get_device() != device or reserved_cus(device):
+        return None
+    key = (
+        A.shape,
+        B.shape,
+        dtype,
+        bool(transa),
+        bool(transb),
+        output_dtype,
+        bias is not None,
+        bool(gelu),
+        device,
+    )
+    entry = _FAST_HALF_PLANS_GFX950.get(key, False)
+    if entry is False:
+        entry = _new_fast_half_plan_gfx950(key)
+    if entry is None:
+        return None
+    plan = entry[3]
+    outputs = _fast_outputs(entry, plan.m, plan.n, D, device, bias, gelu, exact_shape=True)
+    if outputs is None:
+        return None
+    D, bias, aux = outputs
+    # Kernel a <- TE B, b <- TE A.
+    half_prec_gemm.launch_planned(
+        plan, B, A, D, bias, aux, torch._C._cuda_getCurrentRawStream(device)
     )
     return D, None, aux, None
 

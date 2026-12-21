@@ -123,6 +123,7 @@ def _compile_kernel(
     mfma_suffix: str,
     use_xcd_remap: bool = True,
     epilogue: str = "DEFAULT",
+    pointer_args: bool = False,
 ):
     """Build one compile-time-specialized TN, NN, or NT half-precision kernel.
 
@@ -141,6 +142,10 @@ def _compile_kernel(
 
     The GELU modes write a second M x N output (pre-activation, tanh-approx
     GELU applied to C) for the backward pass.
+
+    With ``pointer_args`` the launcher takes A, B, C, Bias and Aux as raw
+    device addresses of contiguous buffers rather than tensors, which launches
+    with less host work; the unused Bias and Aux may be null.
     """
     if layout not in ("TN", "NN", "NT"):
         raise ValueError(f"Unsupported half-precision kernel layout: {layout}")
@@ -373,6 +378,11 @@ def _compile_kernel(
                 preshuffled=False,
             )
 
+    Operand = fx.Pointer if pointer_args else fx.Tensor
+
+    def _flat_view(ptr, size):
+        return fx.Tensor(fx.make_view(ptr, fx.make_layout(size, 1)))
+
     @fx.struct
     class SharedStorage:
         # Preserve the passing TN byte-staging contract exactly.  A half-precision K64
@@ -388,15 +398,23 @@ def _compile_kernel(
 
     @flyc.kernel(known_block_size=[NUM_THREADS, 1, 1])
     def kernel_gemm(
-        A: fx.Tensor,
-        B: fx.Tensor,
-        C: fx.Tensor,
-        Bias: fx.Tensor,
-        Aux: fx.Tensor,
+        A: Operand,
+        B: Operand,
+        C: Operand,
+        Bias: Operand,
+        Aux: Operand,
         c_m: fx.Int32,
         c_n: fx.Int32,
         c_k: fx.Int32,
     ):
+        if const_expr(pointer_args):
+            # Flat 1-D views over the raw buffers, as the tensor launcher gets them (A and B as
+            # bytes).
+            A = _flat_view(A, c_m * c_k * 2)
+            B = _flat_view(B, c_n * c_k * 2)
+            C = _flat_view(C, c_m * c_n)
+            Bias = _flat_view(Bias, c_n)
+            Aux = _flat_view(Aux, c_m * c_n)
         lds = fx.SharedAllocator().allocate(SharedStorage).peek()
         lds_a0 = (lds.a0_0, lds.a0_1)
         lds_a1 = (lds.a1_0, lds.a1_1)
@@ -1252,11 +1270,11 @@ def _compile_kernel(
 
     @flyc.jit
     def launch_gemm(
-        A: fx.Tensor,
-        B: fx.Tensor,
-        C: fx.Tensor,
-        Bias: fx.Tensor,
-        Aux: fx.Tensor,
+        A: Operand,
+        B: Operand,
+        C: Operand,
+        Bias: Operand,
+        Aux: Operand,
         c_m: fx.Int32,
         c_n: fx.Int32,
         c_k: fx.Int32,
@@ -1292,6 +1310,7 @@ def _cached_launch(
     mfma_suffix: str,
     use_xcd_remap: bool = True,
     epilogue: str = "DEFAULT",
+    pointer_args: bool = False,
 ):
     return _compile_kernel(
         K_REM,
@@ -1300,6 +1319,7 @@ def _cached_launch(
         mfma_suffix,
         use_xcd_remap=use_xcd_remap,
         epilogue=epilogue,
+        pointer_args=pointer_args,
     )
 
 
@@ -1578,3 +1598,106 @@ def doGemm(
             K_runtime,
             stream,
         )
+
+
+_FX_OUTPUT_TYPES = {
+    torch.float16: fx.Float16,
+    torch.bfloat16: fx.BFloat16,
+    torch.float32: fx.Float32,
+}
+
+
+class PlannedGemm:
+    """A half-precision GEMM checked and resolved once per call signature by plan_gemm(): what
+    bf16_matmul / fp16_matmul and doGemm check on every call, the GEMM kernel (taking raw device
+    addresses), the element types of its pointer arguments, and after the first launch its
+    compiled launcher."""
+
+    __slots__ = ("m", "n", "k", "launcher", "pointer_types", "compiled")
+
+
+def plan_gemm(a_shape, b_shape, input_dtype, out_dtype, *, layout, epilogue):
+    """Plan bf16_matmul / fp16_matmul (by input_dtype) for contiguous 2-D operands of these shapes,
+    with the TN / NN / NT physical contract of _half_prec_matmul.
+
+    Raises what those would raise for them (FlyDSLUnsupportedError for shapes the kernel doesn't
+    support).
+    """
+    label = {torch.float16: "FP16", torch.bfloat16: "BF16"}.get(input_dtype)
+    if label is None:
+        raise TypeError(f"FlyDSL half-precision GEMM expects FP16 or BF16, got {input_dtype}")
+    if layout == "TN":
+        m, k = a_shape
+        n, kb = b_shape
+    elif layout == "NN":
+        m, k = a_shape
+        kb, n = b_shape
+    elif layout == "NT":
+        k, m = a_shape
+        kb, n = b_shape
+    else:
+        raise ValueError(f"Unsupported {label} layout: {layout}")
+    if kb != k:
+        raise ValueError(
+            f"FlyDSL {label} {layout} physical operands do not match: A{tuple(a_shape)} and "
+            f"B{tuple(b_shape)}"
+        )
+    if out_dtype not in _FX_OUTPUT_TYPES:
+        raise TypeError(
+            f"FlyDSL {label} output must be float16, bfloat16, or float32, got {out_dtype}"
+        )
+    if epilogue not in ("DEFAULT", "BIAS", "GELU_AUX", "GELU_AUX_BIAS"):
+        raise ValueError(f"Unsupported {label} epilogue: {epilogue}")
+    # doGemm's checks
+    require_block_tiling(
+        m, n, k, block_m=_BLOCK_M, block_n=_BLOCK_N, block_k=_BLOCK_K, label=f"{label} GEMM"
+    )
+    meta = functools.partial(torch.empty, device="meta")
+    require_launch_size(
+        f"{label} GEMM",
+        ("A", meta(a_shape, dtype=input_dtype)),
+        ("B", meta(b_shape, dtype=input_dtype)),
+        ("C", meta((m, n), dtype=out_dtype)),
+    )
+
+    plan = PlannedGemm()
+    plan.m, plan.n, plan.k = m, n, k
+    plan.launcher = _cached_launch(
+        *k_loop_constexprs(k),
+        out_dtype,
+        layout,
+        _MFMA_SUFFIX[input_dtype],
+        True,
+        epilogue,
+        pointer_args=True,
+    )
+    c_type = _FX_OUTPUT_TYPES[out_dtype]
+    plan.pointer_types = (fx.Uint8, fx.Uint8, c_type, fx.Float32, c_type)
+    plan.compiled = None
+    return plan
+
+
+def launch_planned(plan, a, b, C, bias, aux, stream):
+    """Run bf16_matmul / fp16_matmul as planned by plan_gemm().
+
+    a and b must have the shapes and dtype the plan was made for and be contiguous; C
+    (plan.m * plan.n elements) and aux contiguous, of the output dtype; bias a contiguous float32
+    vector of plan.n elements or None; all on one device. Launches on the raw stream handle
+    `stream`, which must be that device's current stream.
+    """
+    ptrs = (
+        a.data_ptr(),
+        b.data_ptr(),
+        C.data_ptr(),
+        0 if bias is None else bias.data_ptr(),
+        0 if aux is None else aux.data_ptr(),
+    )
+    if plan.compiled is not None:
+        plan.compiled(*ptrs, plan.m, plan.n, plan.k, stream)
+        return
+    # The first launch compiles (and launches) from flydsl pointer arguments; the compiled launcher
+    # takes the addresses as ints. Plans sharing a kernel share its compiled launcher.
+    args = [flyc.from_c_void_p(t, p) for t, p in zip(plan.pointer_types, ptrs)]
+    plan.compiled = launch_compiled(
+        plan.launcher, plan.pointer_types, *args, plan.m, plan.n, plan.k, stream
+    )

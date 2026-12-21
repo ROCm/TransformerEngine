@@ -106,6 +106,7 @@ def _compile_kernel(
     output_dtype: torch.dtype,
     use_xcd_remap: bool = True,
     epilogue: str = "DEFAULT",
+    pointer_args: bool = False,
 ):
     """Build the specialized kernel for a K-tile parity, A/B FP8 types, and output dtype.
 
@@ -123,6 +124,10 @@ def _compile_kernel(
 
     The GELU modes write a second M x N output (pre-activation, tanh-approx
     GELU applied to C) for the backward pass.
+
+    With ``pointer_args`` the launcher takes A, B, C, the inverse scales, Bias
+    and Aux as raw device addresses of contiguous buffers rather than tensors,
+    which launches with less host work; the unused Bias and Aux may be null.
     """
     if epilogue not in ("DEFAULT", "BIAS", "GELU_AUX", "GELU_AUX_BIAS"):
         raise ValueError(f"Unsupported FP8 epilogue: {epilogue}")
@@ -190,6 +195,11 @@ def _compile_kernel(
     LOAD_PASSES_HALF = LDS_ELEMS_HALF // (NUM_THREADS * VEC_BYTES)
     assert LOAD_PASSES_HALF == LOAD_PASSES_A_SUBTILE == LOAD_PASSES_B_SUBTILE
 
+    Operand = fx.Pointer if pointer_args else fx.Tensor
+
+    def _flat_view(ptr, size):
+        return fx.Tensor(fx.make_view(ptr, fx.make_layout(size, 1)))
+
     @fx.struct
     class SharedStorage:
         # Each logical 256x128 page is two independent 128x128 half-pages.
@@ -205,17 +215,26 @@ def _compile_kernel(
 
     @flyc.kernel(known_block_size=[NUM_THREADS, 1, 1])
     def kernel_gemm(
-        A: fx.Tensor,
-        B: fx.Tensor,
-        C: fx.Tensor,
-        A_scale_inv: fx.Tensor,
-        B_scale_inv: fx.Tensor,
-        Bias: fx.Tensor,
-        Aux: fx.Tensor,
+        A: Operand,
+        B: Operand,
+        C: Operand,
+        A_scale_inv: Operand,
+        B_scale_inv: Operand,
+        Bias: Operand,
+        Aux: Operand,
         c_m: fx.Int32,
         c_n: fx.Int32,
         c_k: fx.Int32,
     ):
+        if const_expr(pointer_args):
+            # Flat 1-D views over the raw buffers, as the tensor launcher gets them.
+            A = _flat_view(A, c_m * c_k)
+            B = _flat_view(B, c_n * c_k)
+            C = _flat_view(C, c_m * c_n)
+            A_scale_inv = _flat_view(A_scale_inv, 1)
+            B_scale_inv = _flat_view(B_scale_inv, 1)
+            Bias = _flat_view(Bias, c_n)
+            Aux = _flat_view(Aux, c_m * c_n)
         lds = fx.SharedAllocator().allocate(SharedStorage).peek()
         lds_a0 = (lds.a0_0, lds.a0_1)
         lds_a1 = (lds.a1_0, lds.a1_1)
@@ -989,13 +1008,13 @@ def _compile_kernel(
 
     @flyc.jit
     def launch_gemm(
-        A: fx.Tensor,
-        B: fx.Tensor,
-        C: fx.Tensor,
-        A_scale_inv: fx.Tensor,
-        B_scale_inv: fx.Tensor,
-        Bias: fx.Tensor,
-        Aux: fx.Tensor,
+        A: Operand,
+        B: Operand,
+        C: Operand,
+        A_scale_inv: Operand,
+        B_scale_inv: Operand,
+        Bias: Operand,
+        Aux: Operand,
         c_m: fx.Int32,
         c_n: fx.Int32,
         c_k: fx.Int32,
@@ -1033,6 +1052,7 @@ def _cached_launch(
     output_dtype: torch.dtype,
     use_xcd_remap: bool = True,
     epilogue: str = "DEFAULT",
+    pointer_args: bool = False,
 ):
     return _compile_kernel(
         K_REM,
@@ -1041,6 +1061,7 @@ def _cached_launch(
         output_dtype,
         use_xcd_remap=use_xcd_remap,
         epilogue=epilogue,
+        pointer_args=pointer_args,
     )
 
 
@@ -1243,3 +1264,91 @@ def doGemm(
             K_runtime,
             stream,
         )
+
+
+_FX_OUTPUT_TYPES = {
+    torch.float16: fx.Float16,
+    torch.bfloat16: fx.BFloat16,
+    torch.float32: fx.Float32,
+}
+
+
+class PlannedGemm:
+    """A tensor-wise FP8 GEMM checked and resolved once per call signature by plan_gemm(): what
+    fp8_matmul and doGemm check on every call, the GEMM kernel (taking raw device addresses), the
+    element types of its pointer arguments, and after the first launch its compiled launcher."""
+
+    __slots__ = ("m", "n", "k", "launcher", "pointer_types", "compiled")
+
+
+def plan_gemm(a_shape, a_dtype, b_shape, b_dtype, out_dtype, *, epilogue):
+    """Plan fp8_matmul for contiguous [M, K] a and [N, K] b of these shapes and FP8 dtypes, with
+    one-element FP32 inverse scales.
+
+    Raises what fp8_matmul would raise for them (FlyDSLUnsupportedError for shapes the kernel
+    doesn't support).
+    """
+    m, k = a_shape
+    n, kb = b_shape
+    if kb != k:
+        raise ValueError(f"Inner dimensions do not match: A{tuple(a_shape)} and B{tuple(b_shape)}")
+    supported_fp8_dtypes = (torch.float8_e4m3fn, torch.float8_e5m2)
+    if a_dtype not in supported_fp8_dtypes or b_dtype not in supported_fp8_dtypes:
+        raise TypeError(
+            f"FlyDSL FP8 GEMM expects E4M3 or E5M2 payloads, got A={a_dtype} and B={b_dtype}"
+        )
+    if out_dtype not in _FX_OUTPUT_TYPES:
+        raise FlyDSLUnsupportedError(
+            f"FlyDSL FP8 supports only float16, bfloat16, and float32 outputs, got {out_dtype}"
+        )
+    if epilogue not in ("DEFAULT", "BIAS", "GELU_AUX", "GELU_AUX_BIAS"):
+        raise ValueError(f"Unsupported FP8 epilogue: {epilogue}")
+    # doGemm's checks
+    require_block_tiling(
+        m, n, k, block_m=_BLOCK_M, block_n=_BLOCK_N, block_k=_BLOCK_K, label="FP8 GEMM"
+    )
+    meta = functools.partial(torch.empty, device="meta")
+    require_launch_size(
+        "FP8 GEMM",
+        ("A", meta(a_shape, dtype=torch.uint8)),
+        ("B", meta(b_shape, dtype=torch.uint8)),
+        ("C", meta((m, n), dtype=out_dtype)),
+    )
+
+    plan = PlannedGemm()
+    plan.m, plan.n, plan.k = m, n, k
+    plan.launcher = _cached_launch(
+        *k_loop_constexprs(k), a_dtype, b_dtype, out_dtype, True, epilogue, pointer_args=True
+    )
+    c_type = _FX_OUTPUT_TYPES[out_dtype]
+    plan.pointer_types = (fx.Uint8, fx.Uint8, c_type, fx.Float32, fx.Float32, fx.Float32, c_type)
+    plan.compiled = None
+    return plan
+
+
+def launch_planned(plan, a, a_scale_inv, b, b_scale_inv, C, bias, aux, stream):
+    """Run fp8_matmul as planned by plan_gemm().
+
+    a and b must have the shapes and dtypes the plan was made for and be contiguous; a_scale_inv
+    and b_scale_inv one-element FP32 tensors; C (plan.m * plan.n elements) and aux contiguous, of
+    the output dtype; bias a contiguous float32 vector of plan.n elements or None; all on one
+    device. Launches on the raw stream handle `stream`, which must be that device's current stream.
+    """
+    ptrs = (
+        a.data_ptr(),
+        b.data_ptr(),
+        C.data_ptr(),
+        a_scale_inv.data_ptr(),
+        b_scale_inv.data_ptr(),
+        0 if bias is None else bias.data_ptr(),
+        0 if aux is None else aux.data_ptr(),
+    )
+    if plan.compiled is not None:
+        plan.compiled(*ptrs, plan.m, plan.n, plan.k, stream)
+        return
+    # The first launch compiles (and launches) from flydsl pointer arguments; the compiled launcher
+    # takes the addresses as ints. Plans sharing a kernel share its compiled launcher.
+    args = [flyc.from_c_void_p(t, p) for t, p in zip(plan.pointer_types, ptrs)]
+    plan.compiled = launch_compiled(
+        plan.launcher, plan.pointer_types, *args, plan.m, plan.n, plan.k, stream
+    )
