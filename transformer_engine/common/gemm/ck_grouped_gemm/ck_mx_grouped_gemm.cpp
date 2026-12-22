@@ -177,18 +177,6 @@ void preShuffleTEScales_gfx1250(const transformer_engine::SimpleTensor &scales,
   }
 }
 
-// The TDM epilogue always overwrites C and CK rejects D tensors for row-major A/C, so accumulate
-// goes through an fp32 temporary.
-template <typename DType>
-__global__ void __launch_bounds__(256) mx_accumulate_kernel(DType *__restrict__ d,
-                                                            const float *__restrict__ acc,
-                                                            size_t n) {
-  const size_t stride = static_cast<size_t>(gridDim.x) * blockDim.x;
-  for (size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < n; i += stride) {
-    d[i] = static_cast<DType>(static_cast<float>(d[i]) + acc[i]);
-  }
-}
-
 template <typename Kernel>
 struct Gfx1250OnlyKernel : Kernel {
   template <typename... Args>
@@ -366,6 +354,15 @@ bool ck_tile_mx_grouped_gemm(const NVTETensor *A,
     return true;
   }
 
+  // The TDM epilogue always overwrites C, and CK's MX GEMM cannot read D back as a fused D tensor
+  // (MxGemmKernel's D-tensor path does not compile), so accumulate falls back.
+  if (accumulate) {
+    if (warn_fallback) {
+      NVTE_WARN("ck_tile_mx_grouped_gemm: accumulate is not supported. Falling back.");
+    }
+    return false;
+  }
+
   // Normalize input mats
   // I.e., swap A and B, as well as transa and transb.
   const NVTETensor *A_use = B;
@@ -440,9 +437,7 @@ bool ck_tile_mx_grouped_gemm(const NVTETensor *A,
   const ck_tile::stream_config s{ctx.stream};
 
   std::vector<mx_grouped_gemm_kargs> descs;
-  std::vector<int> desc_groups;
   descs.reserve(group_num);
-  desc_groups.reserve(group_num);
 
   NVTE_CHECK(ctx.workspace != nullptr,
              "ck_tile_mx_grouped_gemm: workspace is required for shuffled MXFP8 scales.");
@@ -501,9 +496,7 @@ bool ck_tile_mx_grouped_gemm(const NVTETensor *A,
       continue;
     }
     if (K == 0) {
-      if (!accumulate) {
-        NVTE_CHECK_CUDA(hipMemsetAsync(d.dptr, 0, M * N * typeToSize(d.dtype), stream));
-      }
+      NVTE_CHECK_CUDA(hipMemsetAsync(d.dptr, 0, M * N * typeToSize(d.dtype), stream));
       continue;
     }
 
@@ -579,28 +572,11 @@ bool ck_tile_mx_grouped_gemm(const NVTETensor *A,
       a.dptr, a_scale_shuffled_ptr, b.dptr, b_scale_shuffled_ptr,
       {/*ds_ptr*/}, d.dptr, 1,  // kbatch
       M, N, K, stride_A, stride_B, {/*stride_Ds*/}, stride_E));
-    desc_groups.push_back(i);
   }
   ctx.workspace_bytes = scale_workspace_end;
 
   if (descs.empty()) {
     return true;
-  }
-
-  float *acc_buffer = nullptr;
-  std::vector<size_t> acc_offsets;
-  if (accumulate) {
-    size_t acc_elems = 0;
-    acc_offsets.reserve(descs.size());
-    for (const auto &desc : descs) {
-      acc_offsets.push_back(acc_elems);
-      acc_elems += static_cast<size_t>(desc.M) * static_cast<size_t>(desc.N);
-    }
-    NVTE_CHECK_CUDA(hipMallocAsync(reinterpret_cast<void **>(&acc_buffer),
-                                   acc_elems * sizeof(float), stream));
-    for (size_t j = 0; j < descs.size(); j++) {
-      descs[j].e_ptr = acc_buffer + acc_offsets[j];
-    }
   }
 
   // Invoke the GEMM.
@@ -609,38 +585,15 @@ bool ck_tile_mx_grouped_gemm(const NVTETensor *A,
     using AType = typename TETypeToCKType<a_te_type>::type;
     TRANSFORMER_ENGINE_TYPE_SWITCH_FP8ONLY(b_dtype, b_te_type, {
       using BType = typename TETypeToCKType<b_te_type>::type;
-      if (accumulate) {
+      TRANSFORMER_ENGINE_TYPE_SWITCH_NON_FP8ONLY(d_dtype, d_te_type, {
+        using CType = typename TETypeToCKType<d_te_type>::type;
         ok = invoke_mx_grouped_gemm<GroupedGemKernelParam_Wmma,
-                                    AType, BType, float,
+                                    AType, BType, CType,
                                     AScaleType, BScaleType>(descs, ctx, s, warn_fallback);
-      } else {
-        TRANSFORMER_ENGINE_TYPE_SWITCH_NON_FP8ONLY(d_dtype, d_te_type, {
-          using CType = typename TETypeToCKType<d_te_type>::type;
-          ok = invoke_mx_grouped_gemm<GroupedGemKernelParam_Wmma,
-                                      AType, BType, CType,
-                                      AScaleType, BScaleType>(descs, ctx, s, warn_fallback);
-        });  // NOLINT(*)
-      }
+      });  // NOLINT(*)
     });  // NOLINT(*)
   });  // NOLINT(*)
 
-  if (accumulate) {
-    if (ok) {
-      for (size_t j = 0; j < descs.size(); j++) {
-        auto *D_te = transformer_engine::convertNVTETensorCheck(ctx.D[desc_groups[j]]);
-        const size_t n = static_cast<size_t>(descs[j].M) * static_cast<size_t>(descs[j].N);
-        constexpr int block = 256;
-        const int grid      = static_cast<int>(std::min<size_t>((n + block - 1) / block, 65536));
-        TRANSFORMER_ENGINE_TYPE_SWITCH_NON_FP8ONLY(D_te->data.dtype, d_te_type, {
-          hipLaunchKernelGGL((mx_accumulate_kernel<d_te_type>), dim3(grid), dim3(block), 0, stream,
-                             reinterpret_cast<d_te_type *>(D_te->data.dptr),
-                             acc_buffer + acc_offsets[j], n);
-        });  // NOLINT(*)
-        NVTE_CHECK_CUDA(hipGetLastError());
-      }
-    }
-    NVTE_CHECK_CUDA(hipFreeAsync(acc_buffer, stream));
-  }
   return ok;
 }
 

@@ -191,11 +191,10 @@ run_test_config() {
     cpp 1 norm_tdm "RocmTdm/Norm*" 1
     cpp 1 gemm "OperatorTest/GEMMTestSuite.*:OperatorTestFP8/FP8GEMMTestSuite.*"
     cpp 1 gemm_bias "OperatorTest/HipblasltBiasGEMMTestSuite.*" 1
-    # CK grouped GEMM: the K hot-loop shapes, and MXFP8 with GEMM-swizzled scales, accumulation,
-    # uneven or empty expert splits, and the K-tail fallback
+    # CK grouped GEMM: the K hot-loop shapes, and MXFP8 with GEMM-swizzled scales, uneven or empty
+    # expert splits, and the K-tail and accumulate fallbacks
     CK_GROUPED="OperatorTest/GroupedGEMMTestSuite.*_512x1536x1024"
     CK_GROUPED="$CK_GROUPED:OperatorTest/GroupedMXFP8TestSuite.*_swizzled*"
-    CK_GROUPED="$CK_GROUPED:OperatorTest/GroupedMXFP8TestSuite.*_accumulate"
     CK_GROUPED="$CK_GROUPED:OperatorTest/GroupedMXFP8TestSuite.*_split_*"
     cpp 1 ck_grouped "$CK_GROUPED"
     py 1 nvfp4/test_nvfp4_quantize_exact.py -k "not 1024 and not 2048 and not 8192"

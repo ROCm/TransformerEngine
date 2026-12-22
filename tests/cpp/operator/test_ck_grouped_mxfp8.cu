@@ -781,9 +781,9 @@ static std::vector<CaseConfig> make_cases() {
       CaseConfig{1024, 1024, 1024, 2, kNN, kFP8FP8, true},
       CaseConfig{1024, 1024, 1024, 2, kNT, kFP8FP8, true},
       CaseConfig{1024, 1024, 1024, 2, kTN, kFP8FP8, true},
-      // Accumulate into the output (fused wgrad, NT).
-      CaseConfig{1024, 1024, 1024, 2, kNT, kFP8FP8, false, true},
-      CaseConfig{1024, 1024, 1024, 2, kNT, kFP8FP8, true, true},
+      // Accumulate into the output (fused wgrad, NT): CK cannot accumulate, so this falls back. The
+      // fallback needs GEMM-swizzled scales for it on gfx1250, as TE's quantizers produce there.
+      CaseConfig{1024, 1024, 1024, 2, kNT, kFP8FP8, true, true, {}, true},
       // MoE routing: an empty expert, and M and N that are not multiples of the 32-row warp tile.
       CaseConfig{512, 1000, 1024, 4, kTN, kFP8FP8, false, false, {0, 72, 136, 304}},
       CaseConfig{512, 1000, 1024, 4, kTN, kFP8FP8, true, false, {0, 72, 136, 304}},
