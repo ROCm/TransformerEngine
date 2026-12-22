@@ -1548,7 +1548,7 @@ def test_flydsl_half_fast_path_declines(case, monkeypatch):
 
     _set_backend(True, "FLYDSL")
     torch.manual_seed(42)
-    M = 128 if case == "untileable" else 512  # M % 256 != 0: FlyDSL falls back
+    M = 64 if case == "untileable" else 512  # M % 128 != 0: FlyDSL falls back
     A, B = create_regular_tensors(M, 512, 512, "TN", dtype=torch.bfloat16)
     if case == "non_contiguous":
         B = torch.randn(512, M, dtype=torch.bfloat16, device="cuda").t()

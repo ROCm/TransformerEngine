@@ -28,12 +28,16 @@ lazily only after FlyDSL availability has been confirmed.
 """
 
 import functools
+import json
+import os
+import time
 
 import torch
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
 from flydsl._mlir.dialects import llvm
+from flydsl.autotune import do_bench
 from flydsl.expr import arith, const_expr, gpu, math, range_constexpr, rocdl
 from flydsl.expr.typing import T
 from flydsl.expr.typing import Vector as Vec
@@ -56,7 +60,6 @@ from .fp16_gemm_utils import (
     compute_global_swizzle,
     divmod,
     make_byte_buffer_tensor,
-    pack_i32x4_i32x8,
     swizzle_128,
     xcd_swizzle,
     barrier,
@@ -66,13 +69,24 @@ from .fp16_gemm_utils import (
 _MFMA_SUFFIX = {torch.float16: "f16", torch.bfloat16: "bf16"}
 
 
-_BLOCK_M = 256
-_BLOCK_N = 256
-_BLOCK_K = 64
+def _gelu_tanh(x):
+    # tanh-approx GELU (matches PyTorch approximate='tanh' and the FlyDSL preshuffle reference),
+    # expressed through a non-positive exponent so exp() cannot overflow:
+    #   0.5*x*(1 + tanh(y)),  y = sqrt(2/pi)*(x + 0.044715*x^3)
+    half_f32 = fx.Float32(0.5)
+    one_f32 = fx.Float32(1.0)
+    zero_f32 = fx.Float32(0.0)
+    two_f32 = fx.Float32(2.0)
+    x3 = x * x * x
+    y = fx.Float32(0.7978845608) * (x + fx.Float32(0.044715) * x3)
+    abs_y = fx.Float32(y).maximumf(zero_f32 - y)
+    e_neg2abs = math.exp(fx.Float32(-2.0) * abs_y)
+    denom = one_f32 + e_neg2abs
+    numerator = (y > zero_f32).select(two_f32, two_f32 * e_neg2abs)
+    return half_f32 * x * (numerator * (one_f32 / denom))
 
-# Public metadata consumed by wrappers.
-BLOCK_M = _BLOCK_M
-BLOCK_N = _BLOCK_N
+
+_BLOCK_K = 64
 BLOCK_K = _BLOCK_K
 
 NUM_THREADS = 256
@@ -82,39 +96,193 @@ NUM_WAVES = NUM_THREADS // WARP_SIZE
 # K64 tiles per runtime K-loop iteration (one per LDS page).
 K_LOOP_BODY = 2
 
-SUBTILE_M = 64
-SUBTILE_N = 64
-
-MFMA_M = 16
-MFMA_N = 16
-
-SUBTILES_PER_WAVE = 4
-MFMA_M_PER_SUBTILE = SUBTILE_M // MFMA_M
-MFMA_N_PER_SUBTILE = SUBTILE_N // MFMA_N
-ACCS_PER_WAVE = SUBTILES_PER_WAVE * MFMA_M_PER_SUBTILE * MFMA_N_PER_SUBTILE
-
-ELEM_BYTES = 2
-VEC_BYTES = 16
-
-LDS_ELEMS_A = BLOCK_M * BLOCK_K
-LDS_ELEMS_B = BLOCK_N * BLOCK_K
-LDS_BYTES_A = LDS_ELEMS_A * ELEM_BYTES
-LDS_BYTES_B = LDS_ELEMS_B * ELEM_BYTES
-
-LOAD_PASSES_A = LDS_BYTES_A // (NUM_THREADS * VEC_BYTES)
-LOAD_PASSES_B = LDS_BYTES_B // (NUM_THREADS * VEC_BYTES)
-LOAD_PASSES_A_SUBTILE = LOAD_PASSES_A // 2
-LOAD_PASSES_B_SUBTILE = LOAD_PASSES_B // 2
-PASSES_PER_A_MI = LOAD_PASSES_A_SUBTILE // MFMA_M_PER_SUBTILE
-
 assert BLOCK_K == 64
 # DO NOT CHANGE THE FOLLOWING LINE.
 assert NUM_THREADS == 256
-assert LOAD_PASSES_A * NUM_THREADS * VEC_BYTES == LDS_BYTES_A
-assert LOAD_PASSES_B * NUM_THREADS * VEC_BYTES == LDS_BYTES_B
-assert LOAD_PASSES_A % 2 == 0
-assert LOAD_PASSES_B % 2 == 0
 
+# gfx950 16-bit MFMA shapes (M, N, K) -> issue passes (4 cycles each). Every shape reads one
+# 16-byte operand fragment per lane per K-step and accumulates M*N/64 fp32 values per lane.
+_MFMA_PASSES = {(16, 16, 32): 8, (32, 32, 16): 16}
+_MFMA_SHAPE = tuple(int(x) for x in os.environ.get("NVTE_FLYDSL_HALF_MFMA", "16x16x32").split("x"))
+# MFMA issue order over each K-step's (A fragment, B fragment) pairs; see _kstep_order().
+_MFMA_ORDER = os.environ.get("NVTE_FLYDSL_HALF_ORDER", "alt")
+# The operand ring holds this many K-steps of A and B fragments (prefetch depth + 1).
+_RING_KSTEPS = int(os.environ.get("NVTE_FLYDSL_HALF_RING_KSTEPS", "2"))
+# Approximate LDS read latency and bandwidth (per CU), used to place the fragment reads.
+_LDS_READ_CYCLES = 128
+_LDS_BYTES_PER_CYCLE = 128
+
+
+def _kstep_order(order, kk, n_a, n_b, quad_frags):
+    """(A fragment, B fragment) pairs of one K-step, in MFMA issue order."""
+    row = [(r, c) for r in range(n_a) for c in range(n_b)]
+    col = [(r, c) for c in range(n_b) for r in range(n_a)]
+    if order == "row":
+        return row
+    if order == "col":
+        return col
+    if order == "alt":
+        # Row-major on even K-steps, column-major on odd ones: A fragments die one row at a time,
+        # then B fragments one column at a time.
+        return row if kk % 2 == 0 else col
+    if order == "quad":
+        return sorted(row, key=lambda rc: (rc[0] // quad_frags, rc[1] // quad_frags, rc))
+    raise ValueError(f"Unsupported MFMA order: {order}")
+
+
+def _ring_schedule(
+    n_a,
+    n_b,
+    k_steps,
+    order,
+    ring_frags,
+    frag_dsrd,
+    lead,
+    read_window,
+    refill_ops,
+    refill_span,
+    quad_frags,
+):
+    """Software-pipeline schedule of one K tile, from the MFMA order and the operand ring.
+
+    One wave issues ``k_steps * n_a * n_b`` MFMAs per K tile; MFMA (kk, r, c) reads A fragment
+    (kk, r) and B fragment (kk, c), each one of the ``ring_frags`` ring positions. The generator
+    walks the MFMA list over consecutive K tiles and places:
+
+      * the fragment reads, in first-use order. The j-th of K tile t's reads targets an even
+        spread over ``read_window`` MFMAs ending ``lead`` MFMAs before the tile starts, and
+        issues at the first MFMA from its target where a ring position is free (its occupant's
+        last MFMA has issued). ``frag_dsrd`` = (A, B) LDS instructions per fragment;
+      * a "ready" barrier before tile t's first read (its LDS page has landed in every wave),
+        and a "free" barrier ``lead`` MFMAs after its last read (every wave has read the page);
+      * the ``refill_ops`` global->LDS passes of tile t+2 into tile t's page, spread over
+        ``refill_span`` MFMAs from tile t's free barrier.
+
+    With two LDS pages a refill has about two K tiles, less the read window and the refill
+    span, to land. The steady-state K tile ("period") is returned as one event list per MFMA,
+    emitted before that MFMA: ("ready", vmcnt), ("free", lgkmcnt), ("refill", dt, pass) and
+    ("read", dt, kk, op, idx), with dt the K-tile offset from the period's tile and the wait
+    counts those of the steady state. ``carried`` lists the fragments live across a period
+    boundary.
+    """
+    nm = k_steps * n_a * n_b
+    seq = [
+        (kk, r, c)
+        for kk in range(k_steps)
+        for r, c in _kstep_order(order, kk, n_a, n_b, quad_frags)
+    ]
+    tile_frags = k_steps * (n_a + n_b)
+    n_sim = 12
+    first, last = {}, {}
+    for t in range(n_sim):
+        for i, (kk, r, c) in enumerate(seq):
+            for key in (("a", t, kk, r), ("b", t, kk, c)):
+                first.setdefault(key, t * nm + i)
+                last[key] = t * nm + i
+    free_at = [0] * ring_frags
+    # (MFMA, tile order, step, event); events of one MFMA run in (tile order, step) order.
+    events = []
+    free_entry, ready_entry, refill_end, last_read, issue = {}, {}, {}, {}, {}
+    prev = 0
+    for key in sorted(first, key=lambda k: (first[k], k)):
+        op, t, kk, idx = key
+        if t > 0 and (t - 1) not in free_entry:
+            f = last_read[t - 1] + lead
+            free_entry[t - 1] = f
+            events.append((f, 2 * t - 1, 0, ("free", t - 1)))
+            for p in range(refill_ops):
+                e = f + p * refill_span // refill_ops
+                events.append((e, 2 * t - 1, 1, ("refill", t + 1, p)))
+            refill_end[t + 1] = f + (refill_ops - 1) * refill_span // refill_ops
+        j = sum(1 for k in issue if k[1] == t)
+        lo = max(prev, t * nm - lead - read_window + j * read_window // tile_frags)
+        if t in refill_end:
+            lo = max(lo, refill_end[t] + 1)
+        pos = min(range(ring_frags), key=lambda q: (max(free_at[q], lo), q))
+        e = max(free_at[pos], lo)
+        if e > first[key]:
+            raise ValueError(f"An operand ring of {ring_frags} fragments cannot hold the schedule")
+        if j == 0:
+            ready_entry[t] = e
+            events.append((e, 2 * t, 0, ("ready", t)))
+        events.append((e, 2 * t, 1, ("read", t, kk, op, idx)))
+        free_at[pos] = last[key] + 1
+        issue[key] = e
+        prev = e
+        last_read[t] = e
+    events.sort(key=lambda ev: ev[:3])
+
+    # Steady-state wait counts: the loads (reads) issued after the awaited tile's last one.
+    loads, reads = [], []
+    for n, (e, k0, k1, ev) in enumerate(events):
+        if ev[0] == "refill":
+            loads.append(ev[1])
+        elif ev[0] == "read":
+            reads.extend([ev[1]] * frag_dsrd[ev[3] == "b"])
+        elif ev[0] == "ready":
+            after = loads[::-1].index(ev[1]) if ev[1] in loads else 0
+            events[n] = (e, k0, k1, ("ready", after))
+        else:
+            after = reads[::-1].index(ev[1]) if ev[1] in reads else 0
+            events[n] = (e, k0, k1, ("free", after))
+
+    def period(p):
+        out = [[] for _ in range(nm)]
+        for e, _, _, ev in events:
+            if e // nm == p:
+                if ev[0] in ("refill", "read"):
+                    ev = (ev[0], ev[1] - p) + ev[2:]
+                out[e % nm].append(ev)
+        return out
+
+    def carried(p):
+        return sorted((k[1] - p, k[2], k[0], k[3]) for k in issue if issue[k] < p * nm <= last[k])
+
+    p = n_sim // 2
+    if period(p) != period(p + 1) or carried(p) != carried(p + 1):
+        raise ValueError("The MFMA schedule did not reach a steady state")
+    steady = period(p)
+    return {
+        "seq": seq,
+        "period": steady,
+        "carried": carried(p),
+        "max_dt": max(ev[1] for evs in steady for ev in evs if ev[0] in ("refill", "read")),
+        # MFMAs between a read's issue and its first use, and between the end of a tile's
+        # refill and its ready barrier.
+        "min_lead": min(first[k] - issue[k] for k in issue if k[1] == p),
+        "refill_cover": min(ready_entry[t] - refill_end[t] for t in (p, p + 1)),
+    }
+
+
+def _kernel_schedule(tile, mfma_shape, layout):
+    """K-loop schedule of one kernel specialization (see _ring_schedule)."""
+    mfma_m, mfma_n, mfma_k = mfma_shape
+    k_steps = _BLOCK_K // mfma_k
+    # Per K-step a wave reads one fragment per 16 rows of each operand half it covers: a 64-row
+    # subtile of each 128-row half-page.
+    n_a = tile[0] // 128 * (64 // mfma_m)
+    n_b = tile[1] // 128 * (64 // mfma_n)
+    # Transpose reads take two LDS instructions per fragment.
+    frag_dsrd = (2 if layout == "NT" else 1, 2 if layout in ("NN", "NT") else 1)
+    mfma_cycles = _MFMA_PASSES[tuple(mfma_shape)] * 4
+    # Reads and the free barrier trail/lead by about one LDS read latency. A tile's reads are
+    # spread over the time the LDS needs to serve all four waves' fragments of it, the shortest
+    # window that does not saturate it, leaving the refills the most time to land. Refills
+    # (16-byte global->LDS passes over both operand tiles) are spread over one K-step of MFMAs.
+    tile_read_bytes = NUM_THREADS * 16 * k_steps * (n_a + n_b)
+    return _ring_schedule(
+        n_a,
+        n_b,
+        k_steps,
+        _MFMA_ORDER,
+        _RING_KSTEPS * (n_a + n_b),
+        frag_dsrd,
+        -(-_LDS_READ_CYCLES // mfma_cycles),
+        -(-tile_read_bytes // (_LDS_BYTES_PER_CYCLE * mfma_cycles)),
+        (tile[0] + tile[1]) * _BLOCK_K * 2 // (NUM_THREADS * 16),
+        n_a * n_b,
+        64 // mfma_m,
+    )
 
 def _compile_kernel(
     K_REM: int,
@@ -124,10 +292,15 @@ def _compile_kernel(
     use_xcd_remap: bool = True,
     epilogue: str = "DEFAULT",
     pointer_args: bool = False,
+    tile: tuple = (256, 256),
+    split_k: int = 1,
+    mfma_shape: tuple = (16, 16, 32),
 ):
     """Build one compile-time-specialized TN, NN, or NT half-precision kernel.
 
-    ``mfma_suffix`` selects the ``v_mfma_f32_16x16x32_{f16,bf16}`` opcode.
+    ``mfma_shape`` (M, N, K) and ``mfma_suffix`` select the
+    ``v_mfma_f32_{M}x{N}x{K}_{f16,bf16}`` opcode; the K-loop schedule is generated
+    from the tile and MFMA geometry (see ``_ring_schedule``).
     ``K_REM`` is the K64 tile count mod ``K_LOOP_BODY``; runtime K must contain
     at least four K64 tiles. Runtime M/N are expected to be exact multiples of
     ``BLOCK_M``/``BLOCK_N``; the kernel has no edge masks.
@@ -155,22 +328,44 @@ def _compile_kernel(
         raise ValueError(f"Unsupported half-precision epilogue: {epilogue}")
     has_bias = epilogue in ("BIAS", "GELU_AUX_BIAS")
     has_gelu = epilogue in ("GELU_AUX", "GELU_AUX_BIAS")
+    # Split-K: grid row y runs the K-loop over its 1/split_k of K and stores its fp32 partial
+    # tile to plane y of C (split_k x M x N); split_reduce_launcher() sums the planes and applies
+    # the epilogue.
+    if split_k > 1 and (output_dtype != torch.float32 or epilogue != "DEFAULT"):
+        raise ValueError("Split-K partials are stored as fp32 without an epilogue")
 
     a_transpose_read = layout == "NT"
     b_transpose_read = layout in ("NN", "NT")
     has_normal_read = not (a_transpose_read and b_transpose_read)
 
-    BLOCK_M, BLOCK_N, BLOCK_K = _BLOCK_M, _BLOCK_N, _BLOCK_K
+    BLOCK_M, BLOCK_N = tile
+    BLOCK_K = _BLOCK_K
+    if BLOCK_M not in (128, 256) or BLOCK_N not in (128, 256):
+        raise ValueError(f"Unsupported half-precision tile: {BLOCK_M}x{BLOCK_N}")
+    # Operands are staged as 128-row LDS half-pages; a tile has one or two per operand, and each
+    # wave owns one 64x64 subtile per (A half-page, B half-page) pair.
+    HALF_ROWS = 128
+    M_HALVES = BLOCK_M // HALF_ROWS
+    N_HALVES = BLOCK_N // HALF_ROWS
     NUM_THREADS = 256
     WARP_SIZE = 64
 
     SUBTILE_M = 64
     SUBTILE_N = 64
 
-    MFMA_M = 16
-    MFMA_N = 16
+    if tuple(mfma_shape) not in _MFMA_PASSES:
+        raise ValueError(f"Unsupported half-precision MFMA shape: {mfma_shape}")
+    MFMA_M, MFMA_N, MFMA_K = mfma_shape
+    # The shared operand ring assumes A and B fragments of the same size.
+    assert MFMA_M == MFMA_N
+    # Transpose reads assemble the 16x16x32 operand layout only.
+    if (a_transpose_read or b_transpose_read) and tuple(mfma_shape) != (16, 16, 32):
+        raise ValueError(f"{layout} supports only the 16x16x32 MFMA, got {mfma_shape}")
+    K_STEPS = BLOCK_K // MFMA_K
+    # fp32 accumulator values per lane of one MFMA.
+    ACC_REGS = MFMA_M * MFMA_N // WARP_SIZE
 
-    SUBTILES_PER_WAVE = 4
+    SUBTILES_PER_WAVE = M_HALVES * N_HALVES
     MFMA_M_PER_SUBTILE = SUBTILE_M // MFMA_M
     MFMA_N_PER_SUBTILE = SUBTILE_N // MFMA_N
     ACCS_PER_WAVE = SUBTILES_PER_WAVE * MFMA_M_PER_SUBTILE * MFMA_N_PER_SUBTILE
@@ -193,26 +388,13 @@ def _compile_kernel(
             f"torch.bfloat16, or torch.float32, got {output_dtype}"
         )
 
-    LDS_ELEMS_A = BLOCK_M * BLOCK_K
-    LDS_ELEMS_B = BLOCK_N * BLOCK_K
-    LDS_BYTES_A = LDS_ELEMS_A * ELEM_BYTES
-    LDS_BYTES_B = LDS_ELEMS_B * ELEM_BYTES
-
-    LOAD_PASSES_A = LDS_BYTES_A // (NUM_THREADS * VEC_BYTES)
-    LOAD_PASSES_B = LDS_BYTES_B // (NUM_THREADS * VEC_BYTES)
-    LOAD_PASSES_A_SUBTILE = LOAD_PASSES_A // 2
-    LOAD_PASSES_B_SUBTILE = LOAD_PASSES_B // 2
-
     assert K_REM in range(K_LOOP_BODY), f"K_REM must be in [0, {K_LOOP_BODY}), got {K_REM}"
 
-    LDS_ELEMS_HALF = (BLOCK_M // 2) * BLOCK_K
+    LDS_ELEMS_HALF = HALF_ROWS * BLOCK_K
     LDS_BYTES_HALF = LDS_ELEMS_HALF * ELEM_BYTES
     LOAD_PASSES_HALF = LDS_BYTES_HALF // (NUM_THREADS * VEC_BYTES)
-    assert LOAD_PASSES_HALF == LOAD_PASSES_A_SUBTILE == LOAD_PASSES_B_SUBTILE
 
-    # Resolve layout-specific addressing and fragment reads before capture.
-    Q0_SCHED_DSRD = 4 if a_transpose_read else 2
-    PREFETCH_SCHED_DSRD = 8 if a_transpose_read else 4
+    # Resolve layout-specific global addressing before capture.
 
     if a_transpose_read:
 
@@ -223,27 +405,8 @@ def _compile_kernel(
         def _a_global_base_bytes(k_base, subtile, c_m, c_k, bx_m_idx):
             del c_k
             return k_base * fx.Index(c_m * ELEM_BYTES) + (
-                bx_m_idx + fx.Index(subtile * (BLOCK_M // 2))
+                bx_m_idx + fx.Index(subtile * HALF_ROWS)
             ) * fx.Index(ELEM_BYTES)
-
-        def _load_a_half(
-            load_transposed_frag_half,
-            load_frag_half_at_byte_base,
-            lds_a,
-            sm,
-            mi,
-            half,
-            reg_subtile_m_idx0,
-            lane_mod_16,
-        ):
-            del load_frag_half_at_byte_base, lane_mod_16
-            subtile_m_idx = reg_subtile_m_idx0 + fx.Index(sm * 2)
-            local_m_tile = (
-                subtile_m_idx * fx.Index(SUBTILE_M)
-                + fx.Index(mi * MFMA_M)
-                - fx.Index(sm * (BLOCK_M // 2))
-            )
-            return load_transposed_frag_half(lds_a[sm], local_m_tile, half)
 
     else:
 
@@ -253,29 +416,9 @@ def _compile_kernel(
 
         def _a_global_base_bytes(k_base, subtile, c_m, c_k, bx_m_idx):
             del c_m
-            return (bx_m_idx + fx.Index(subtile * (BLOCK_M // 2))) * fx.Index(
+            return (bx_m_idx + fx.Index(subtile * HALF_ROWS)) * fx.Index(
                 c_k * ELEM_BYTES
             ) + k_base * fx.Index(ELEM_BYTES)
-
-        def _load_a_half(
-            load_transposed_frag_half,
-            load_frag_half_at_byte_base,
-            lds_a,
-            sm,
-            mi,
-            half,
-            reg_subtile_m_idx0,
-            lane_mod_16,
-        ):
-            del load_transposed_frag_half
-            subtile_m_idx = reg_subtile_m_idx0 + fx.Index(sm * 2)
-            a_row_addr = subtile_m_idx * fx.Index(SUBTILE_M) + fx.Index(mi * MFMA_M) + lane_mod_16
-            half_row = a_row_addr - fx.Index(sm * (BLOCK_M // 2))
-            return load_frag_half_at_byte_base(
-                lds_a[sm],
-                half_row * fx.Index(BLOCK_K * ELEM_BYTES),
-                half,
-            )
 
     if b_transpose_read:
 
@@ -286,26 +429,8 @@ def _compile_kernel(
         def _b_global_base_bytes(k_base, subtile, c_n, c_k, by_n_idx):
             del c_k
             return k_base * fx.Index(c_n * ELEM_BYTES) + (
-                by_n_idx + fx.Index(subtile * (BLOCK_N // 2))
+                by_n_idx + fx.Index(subtile * HALF_ROWS)
             ) * fx.Index(ELEM_BYTES)
-
-        def _load_b_ni(
-            load_transposed_frag,
-            load_normal_b_frag,
-            lds_b,
-            sn,
-            ni,
-            reg_subtile_n_idx0,
-            lane_mod_16,
-        ):
-            del load_normal_b_frag, lane_mod_16
-            subtile_n_idx = reg_subtile_n_idx0 + fx.Index(sn * 2)
-            local_n_tile = (
-                subtile_n_idx * fx.Index(SUBTILE_N)
-                + fx.Index(ni * MFMA_N)
-                - fx.Index(sn * (BLOCK_N // 2))
-            )
-            return load_transposed_frag(lds_b[sn], local_n_tile)
 
     else:
 
@@ -315,23 +440,9 @@ def _compile_kernel(
 
         def _b_global_base_bytes(k_base, subtile, c_n, c_k, by_n_idx):
             del c_n
-            return (by_n_idx + fx.Index(subtile * (BLOCK_N // 2))) * fx.Index(
+            return (by_n_idx + fx.Index(subtile * HALF_ROWS)) * fx.Index(
                 c_k * ELEM_BYTES
             ) + k_base * fx.Index(ELEM_BYTES)
-
-        def _load_b_ni(
-            load_transposed_frag,
-            load_normal_b_frag,
-            lds_b,
-            sn,
-            ni,
-            reg_subtile_n_idx0,
-            lane_mod_16,
-        ):
-            del load_transposed_frag
-            subtile_n_idx = reg_subtile_n_idx0 + fx.Index(sn * 2)
-            b_row_addr = subtile_n_idx * fx.Index(SUBTILE_N) + fx.Index(ni * MFMA_N) + lane_mod_16
-            return load_normal_b_frag(lds_b, b_row_addr, sn)
 
     # Resolve global staging maps before FlyDSL captures ``kernel_gemm``.
     # Half-precision uses K64, so each transpose-read half-page is two independent
@@ -378,23 +489,66 @@ def _compile_kernel(
                 preshuffled=False,
             )
 
+    # K-loop schedule, generated from the tile and MFMA geometry (see _ring_schedule). Per K-step
+    # a wave reads A_FRAGS + B_FRAGS operand fragments (one 16-byte value per lane, FRAG_DSRD LDS
+    # instructions each) and issues one MFMA per accumulator.
+    LOAD_PASSES_TILE = (M_HALVES + N_HALVES) * LOAD_PASSES_HALF
+    A_FRAGS = M_HALVES * MFMA_M_PER_SUBTILE
+    B_FRAGS = N_HALVES * MFMA_N_PER_SUBTILE
+    FRAG_DSRD = {"a": 2 if a_transpose_read else 1, "b": 2 if b_transpose_read else 1}
+    # Accumulators are numbered per 64x64 subtile, row-major within it, as the epilogue stores
+    # them; ACC_OF maps an (A fragment, B fragment) pair to its accumulator.
+    ACC_OF = {}
+    for _acc in range(ACCS_PER_WAVE):
+        _subtile, _local = divmod(_acc, MFMA_M_PER_SUBTILE * MFMA_N_PER_SUBTILE)
+        _mi, _ni = divmod(_local, MFMA_N_PER_SUBTILE)
+        _r = (_subtile // N_HALVES) * MFMA_M_PER_SUBTILE + _mi
+        _c = (_subtile % N_HALVES) * MFMA_N_PER_SUBTILE + _ni
+        ACC_OF[(_r, _c)] = _acc
+    SCHED = _kernel_schedule(tile, mfma_shape, layout)
+    SCHED_SEQ = SCHED["seq"]
+    SCHED_PERIOD = SCHED["period"]
+    SCHED_CARRIED = SCHED["carried"]
+    # Each K tile's events reach at most MAX_DT tiles ahead; runtime K has at least four tiles.
+    MAX_DT = SCHED["max_dt"]
+    assert 1 <= MAX_DT <= 4
+    # Final K tile: an accumulator is stored this many MFMAs after its last one.
+    DRAIN_DEPTH = 4
+    LAST_MFMA = {}
+    for _i, (_kk, _r, _c) in enumerate(SCHED_SEQ):
+        LAST_MFMA[ACC_OF[(_r, _c)]] = _i
+    DRAIN_AFTER = [[] for _ in SCHED_SEQ]
+    DRAIN_LATE = []
+    for _acc, _i in sorted(LAST_MFMA.items(), key=lambda item: item[1]):
+        if _i + DRAIN_DEPTH < len(SCHED_SEQ):
+            DRAIN_AFTER[_i + DRAIN_DEPTH].append(_acc)
+        else:
+            DRAIN_LATE.append(_acc)
+
+    def divmod_py(a, b):
+        return a // b, a % b
+
     Operand = fx.Pointer if pointer_args else fx.Tensor
 
     def _flat_view(ptr, size):
         return fx.Tensor(fx.make_view(ptr, fx.make_layout(size, 1)))
+
+    # Second half-pages are unused (16-byte stubs) when the operand tile is a single half-page.
+    LDS_BYTES_A_HALF1 = LDS_BYTES_HALF if M_HALVES == 2 else 16
+    LDS_BYTES_B_HALF1 = LDS_BYTES_HALF if N_HALVES == 2 else 16
 
     @fx.struct
     class SharedStorage:
         # Preserve the passing TN byte-staging contract exactly.  A half-precision K64
         # half-page is 128 rows x 128 bytes = 16 KiB.
         a0_0: fx.Array[fx.Uint8, LDS_BYTES_HALF, 16]
-        a0_1: fx.Array[fx.Uint8, LDS_BYTES_HALF, 16]
+        a0_1: fx.Array[fx.Uint8, LDS_BYTES_A_HALF1, 16]
         a1_0: fx.Array[fx.Uint8, LDS_BYTES_HALF, 16]
-        a1_1: fx.Array[fx.Uint8, LDS_BYTES_HALF, 16]
+        a1_1: fx.Array[fx.Uint8, LDS_BYTES_A_HALF1, 16]
         b0_0: fx.Array[fx.Uint8, LDS_BYTES_HALF, 16]
-        b0_1: fx.Array[fx.Uint8, LDS_BYTES_HALF, 16]
+        b0_1: fx.Array[fx.Uint8, LDS_BYTES_B_HALF1, 16]
         b1_0: fx.Array[fx.Uint8, LDS_BYTES_HALF, 16]
-        b1_1: fx.Array[fx.Uint8, LDS_BYTES_HALF, 16]
+        b1_1: fx.Array[fx.Uint8, LDS_BYTES_B_HALF1, 16]
 
     @flyc.kernel(known_block_size=[NUM_THREADS, 1, 1])
     def kernel_gemm(
@@ -412,7 +566,7 @@ def _compile_kernel(
             # bytes).
             A = _flat_view(A, c_m * c_k * 2)
             B = _flat_view(B, c_n * c_k * 2)
-            C = _flat_view(C, c_m * c_n)
+            C = _flat_view(C, c_m * c_n * split_k)
             Bias = _flat_view(Bias, c_n)
             Aux = _flat_view(Aux, c_m * c_n)
         lds = fx.SharedAllocator().allocate(SharedStorage).peek()
@@ -447,6 +601,13 @@ def _compile_kernel(
         bx_m_idx = fx.Index(bx_m)
         by_n_idx = fx.Index(by_n)
 
+        # This CTA's K range starts at k_begin and spans c_k_split.
+        if const_expr(split_k > 1):
+            c_k_split = c_k // split_k
+            k_begin = fx.Index(fx.block_idx.y) * fx.Index(c_k_split)
+        else:
+            c_k_split = c_k
+
         # Keep wave/lane arithmetic in i32. compute_global_swizzle() combines
         # these values with i32 constants, so Index-typed coordinates would make
         # arith.addi receive mixed operand types.
@@ -476,15 +637,21 @@ def _compile_kernel(
         )
         s2r = S2RLoader(fx.Int32(0), 1)
 
-        layout_lane16 = fx.make_layout((4, 16), (16, 1))
-        coord_lane16 = fx.idx2crd(fx.Int32(lane), layout_lane16)
-        lane_div_16 = fx.get(coord_lane16, 0)
-        lane_mod_16 = fx.get(coord_lane16, 1)
+        # MFMA lane split: lane = lane_div_m * MFMA_M + lane_mod_m. Operand lanes hold row
+        # lane_mod_m and 8 K values from lane_div_m * 8; accumulator lanes hold column lane_mod_m.
+        layout_lane_m = fx.make_layout((WARP_SIZE // MFMA_M, MFMA_M), (MFMA_M, 1))
+        coord_lane_m = fx.idx2crd(fx.Int32(lane), layout_lane_m)
+        lane_div_m = fx.get(coord_lane_m, 0)
+        lane_mod_m = fx.get(coord_lane_m, 1)
 
         # Per-CTA tile base in C elements, folded into each store's linear
         # coordinate below (matching the scale-load addressing on this build;
         # add_offset on a dynamic Index is unsupported here).
         c_tile_base_elems = bx_m_idx * fx.Index(c_n) + by_n_idx
+        if const_expr(split_k > 1):
+            c_tile_base_elems = c_tile_base_elems + fx.Index(fx.block_idx.y) * fx.Index(
+                c_m * c_n
+            )
         gC = fx.rocdl.make_buffer_tensor(C, max_size=True)
         c_div = fx.logical_divide(gC, fx.make_layout(1, 1))
         c_store_atom = fx.make_copy_atom(
@@ -517,22 +684,7 @@ def _compile_kernel(
                 output_fx_dtype,
             )
 
-            def gelu_tanh(x):
-                # tanh-approx GELU (matches PyTorch approximate='tanh' and the
-                # FlyDSL preshuffle reference), expressed through a non-positive
-                # exponent so exp() cannot overflow:
-                #   0.5*x*(1 + tanh(y)),  y = sqrt(2/pi)*(x + 0.044715*x^3)
-                half_f32 = fx.Float32(0.5)
-                one_f32 = fx.Float32(1.0)
-                zero_f32 = fx.Float32(0.0)
-                two_f32 = fx.Float32(2.0)
-                x3 = x * x * x
-                y = fx.Float32(0.7978845608) * (x + fx.Float32(0.044715) * x3)
-                abs_y = fx.Float32(y).maximumf(zero_f32 - y)
-                e_neg2abs = math.exp(fx.Float32(-2.0) * abs_y)
-                denom = one_f32 + e_neg2abs
-                numerator = (y > zero_f32).select(two_f32, two_f32 * e_neg2abs)
-                return half_f32 * x * (numerator * (one_f32 / denom))
+            gelu_tanh = _gelu_tanh
 
         PIN_ACC_BASE = 0
 
@@ -543,12 +695,12 @@ def _compile_kernel(
             # Reserve a fixed physical AGPR bank for all accumulators. In the
             # SSA-lowered path, the compiler generated heavy AGPR <-> VGPR traffic,
             # including v_accvgpr_mov/read sequences, s_nop stalls, and accumulator
-            # spills. Pinning each f32x4 accumulator to a stable AGPR range keeps the
-            # scaled MFMA accumulation in place and avoids those transfers and spills.
+            # spills. Pinning each accumulator to a stable AGPR range keeps the
+            # MFMA accumulation in place and avoids those transfers and spills.
             #
-            # ACCS_PER_WAVE = 64 accumulator objects and each object is f32x4,
-            # so the physical bank is exactly 64 * 4 = 256 AGPRs: a[0:255].
-            clobbers = _reg_list("a", PIN_ACC_BASE, PIN_ACC_BASE + ACCS_PER_WAVE * 4 - 1)
+            # Each of the ACCS_PER_WAVE accumulators is ACC_REGS fp32 values, so the bank
+            # is a[0 : ACC_REGS * ACCS_PER_WAVE - 1] (all 256 AGPRs for a 256x256 tile).
+            clobbers = _reg_list("a", PIN_ACC_BASE, PIN_ACC_BASE + ACCS_PER_WAVE * ACC_REGS - 1)
             llvm.InlineAsmOp(
                 None,
                 [],
@@ -558,7 +710,7 @@ def _compile_kernel(
             )
 
         def zero_pinned_accumulators():
-            for ai in range_constexpr(ACCS_PER_WAVE * 4):
+            for ai in range_constexpr(ACCS_PER_WAVE * ACC_REGS):
                 llvm.InlineAsmOp(
                     None,
                     [],
@@ -581,88 +733,26 @@ def _compile_kernel(
             # Accept the result attribute names exposed by the supported MLIR Python bindings.
             return getattr(op, "result", getattr(op, "res", op.results[0]))
 
-        def read_pinned_accumulator(acc_idx):
-            acc_pin = PIN_ACC_BASE + acc_idx * 4
-            r0 = _inline_asm_i32(f"v_accvgpr_read_b32 $0, a[{acc_pin + 0}]", "=v")
-            r1 = _inline_asm_i32(f"v_accvgpr_read_b32 $0, a[{acc_pin + 1}]", "=v")
-            r2 = _inline_asm_i32(f"v_accvgpr_read_b32 $0, a[{acc_pin + 2}]", "=v")
-            r3 = _inline_asm_i32(f"v_accvgpr_read_b32 $0, a[{acc_pin + 3}]", "=v")
-            return Vec.from_elements([r0, r1, r2, r3], fx.Int32).bitcast(fx.Float32)
-
         def read_physical_accumulator_slot(slot_idx):
-            acc_pin = PIN_ACC_BASE + slot_idx * 4
-            r0 = _inline_asm_i32(f"v_accvgpr_read_b32 $0, a[{acc_pin + 0}]", "=v")
-            r1 = _inline_asm_i32(f"v_accvgpr_read_b32 $0, a[{acc_pin + 1}]", "=v")
-            r2 = _inline_asm_i32(f"v_accvgpr_read_b32 $0, a[{acc_pin + 2}]", "=v")
-            r3 = _inline_asm_i32(f"v_accvgpr_read_b32 $0, a[{acc_pin + 3}]", "=v")
-            return Vec.from_elements([r0, r1, r2, r3], fx.Int32).bitcast(fx.Float32)
-
-        def hot_loop_scheduler_q_refill_2n():
-            # Eight refill VMEM operations overlap four independent 8-MFMA
-            # groups (two K32 slices x two N-halves).
-            for _ in range_constexpr(4):
-                rocdl.sched_vmem(2)
-                rocdl.sched_mfma(8)
-            rocdl.sched_barrier(0)
-
-        def hot_loop_scheduler_q0_refill_a1_2n():
-            # Eight refill VMEM operations and eight distributed A-bottom LDS
-            # reads overlap four independent 8-MFMA K32 groups.
-            for _ in range_constexpr(4):
-                rocdl.sched_vmem(2)
-                rocdl.sched_dsrd(Q0_SCHED_DSRD)
-                rocdl.sched_mfma(8)
-            rocdl.sched_barrier(0)
-
-        def hot_loop_scheduler_q_prefetch_4n():
-            # Eight two-read prefetch groups overlap four complete-quadrant
-            # 16-MFMA groups (two K32 slices for each of Q2 and Q3).
-            for _ in range_constexpr(4):
-                rocdl.sched_dsrd(PREFETCH_SCHED_DSRD)
-                rocdl.sched_mfma(16)
-            rocdl.sched_barrier(0)
+            acc_pin = PIN_ACC_BASE + slot_idx * ACC_REGS
+            values = []
+            for ai in range_constexpr(ACC_REGS):
+                values.append(_inline_asm_i32(f"v_accvgpr_read_b32 $0, a[{acc_pin + ai}]", "=v"))
+            return Vec.from_elements(values, fx.Int32).bitcast(fx.Float32)
 
         def stage_a_subtile_pass(k_base, subtile, pass_in_subtile, lds_a):
             # One pass writes 256 threads * 16 B = 4 KiB. Four passes fill one
             # 128x64 half-page (16 KiB). Each half has its own LDS base.
+            if const_expr(split_k > 1):
+                k_base = k_base + k_begin
             global_base = _a_global_base_bytes(k_base, subtile, c_m, c_k, bx_m_idx)
             a_g2s.load_one(lds_a[subtile], fx.Int32(global_base), pass_in_subtile)
 
         def stage_b_subtile_pass(k_base, subtile, pass_in_subtile, lds_b):
+            if const_expr(split_k > 1):
+                k_base = k_base + k_begin
             global_base = _b_global_base_bytes(k_base, subtile, c_n, c_k, by_n_idx)
             b_g2s.load_one(lds_b[subtile], fx.Int32(global_base), pass_in_subtile)
-
-        def stage_a_subtile(k_base, subtile, lds_a):
-            for pass_in_subtile in range_constexpr(LOAD_PASSES_HALF):
-                stage_a_subtile_pass(k_base, subtile, pass_in_subtile, lds_a)
-
-        def stage_b_subtile(k_base, subtile, lds_b):
-            for pass_in_subtile in range_constexpr(LOAD_PASSES_HALF):
-                stage_b_subtile_pass(k_base, subtile, pass_in_subtile, lds_b)
-
-        def load_frag_half_at_byte_base(lds_page, row_byte_base, half):
-            # Issue exactly one 16-byte LDS read for one 16-byte half of the wave operand tile.
-            # Keeping the halves separate allows steady-state Q0 to schedule one
-            # A-bottom ds_read_b128 in each refill/MFMA chunk.
-            k_col = reg_lds_k_col0 if half == 0 else reg_lds_k_col1
-            return s2r.load_one(lds_page, fx.Int32(row_byte_base + k_col))
-
-        def pack_frag_halves(x0, x1):
-            return pack_i32x4_i32x8(x0, x1)
-
-        def load_frag_at_byte_base(lds_page, row_byte_base):
-            # Default complete-fragment path used outside the dedicated Q0 schedule.
-            x0 = load_frag_half_at_byte_base(lds_page, row_byte_base, 0)
-            x1 = load_frag_half_at_byte_base(lds_page, row_byte_base, 1)
-            return pack_frag_halves(x0, x1)
-
-        def load_b_frag(lds_b, local_row, half):
-            # B is [N, K]. Each 128-row half-page has a local row origin of 0.
-            half_row = local_row - fx.Index(half * (BLOCK_N // 2))
-            return load_frag_at_byte_base(
-                lds_b[half],
-                half_row * fx.Index(BLOCK_K * ELEM_BYTES),
-            )
 
         def load_transposed_frag_half(lds_page, local_x_tile, half):
             # Half-precision uses v_mfma_f32_16x16x32_{f16,bf16}, not the MXFP8 K128
@@ -672,8 +762,8 @@ def _compile_kernel(
             local_x_i32 = fx.Int32(local_x_tile)
             slice_idx = local_x_i32 // fx.Int32(64)
             x_in_slice = local_x_i32 % fx.Int32(64)
-            lane_div16_i32 = fx.Int32(lane_div_16)
-            lane_in16_i32 = fx.Int32(lane_mod_16)
+            lane_div16_i32 = fx.Int32(lane_div_m)
+            lane_in16_i32 = fx.Int32(lane_mod_m)
 
             source_k = lane_div16_i32 * fx.Int32(8) + lane_in16_i32 // fx.Int32(4)
             source_x_byte = x_in_slice * fx.Int32(ELEM_BYTES) + (
@@ -692,110 +782,67 @@ def _compile_kernel(
                 immediate_offset=immediate_offset,
             )
 
-        def load_transposed_frag(lds_page, local_x_tile):
-            x0 = load_transposed_frag_half(lds_page, local_x_tile, 0)
-            x1 = load_transposed_frag_half(lds_page, local_x_tile, 1)
-            return pack_frag_halves(x0, x1)
-
-        def _acc_idx(subtile_id, mi, ni):
-            return (
-                subtile_id * MFMA_M_PER_SUBTILE * MFMA_N_PER_SUBTILE + mi * MFMA_N_PER_SUBTILE + ni
+        def read_frag(op, idx, kk, page):
+            # K-step kk operand fragment idx of A ("a") or B ("b") from LDS page `page`: MFMA_M
+            # rows x MFMA_K, one 16-byte value per lane. Fragment idx lies in the operand's
+            # 128-row half-page idx // MFMA_M_PER_SUBTILE, in this wave's 64-row subtile there.
+            half, i = divmod_py(idx, MFMA_M_PER_SUBTILE)
+            if const_expr(op == "a"):
+                lds_x = lds_a0 if page == 0 else lds_a1
+                subtile_idx = reg_subtile_m_idx0 + fx.Index(half * 2)
+                transpose = a_transpose_read
+            else:
+                lds_x = lds_b0 if page == 0 else lds_b1
+                subtile_idx = reg_subtile_n_idx0 + fx.Index(half * 2)
+                transpose = b_transpose_read
+            local_x = (
+                subtile_idx * fx.Index(SUBTILE_M)
+                + fx.Index(i * MFMA_M)
+                - fx.Index(half * HALF_ROWS)
             )
-
-        def _k32_frag(full_frag, k32):
-            # A/B 16x64 half-precision wave fragments are i32x8. Each K32 MFMA
-            # consumes one contiguous i32x4 slice (eight half-precision values/lane).
-            lo = k32 * 4
-            v = Vec(full_frag)
-            return Vec.from_elements(
-                [v[lo], v[lo + 1], v[lo + 2], v[lo + 3]],
-                fx.Int32,
-            )
-
-        def _pinned_mfma_once(acc_idx, a_k32, b_k32):
-            acc_pin = PIN_ACC_BASE + acc_idx * 4
-            llvm.InlineAsmOp(
-                None,
-                [arith._to_raw(a_k32), arith._to_raw(b_k32)],
-                f"v_mfma_f32_16x16x32_{mfma_suffix} "
-                f"a[{acc_pin}:{acc_pin + 3}], "
-                "$0, $1, "
-                f"a[{acc_pin}:{acc_pin + 3}]",
-                f"v,v,~{{a{acc_pin}}},~{{a{acc_pin + 1}}},~{{a{acc_pin + 2}}},~{{a{acc_pin + 3}}}",
-                has_side_effects=True,
+            if const_expr(transpose):
+                return load_transposed_frag_half(lds_x[half], local_x, kk)
+            row = local_x + lane_mod_m
+            return s2r.load_one(
+                lds_x[half],
+                fx.Int32(row * fx.Index(BLOCK_K * ELEM_BYTES) + reg_lds_k_cols[kk]),
             )
 
         def pinned_mfma(acc_idx, a_frag, b_frag):
-            """Accumulate one logical 16x16x64 half-precision product into pinned AGPRs."""
-            for k32 in range_constexpr(2):
-                _pinned_mfma_once(
-                    acc_idx,
-                    _k32_frag(a_frag, k32),
-                    _k32_frag(b_frag, k32),
-                )
-
-        def pinned_final_mfma(dst_slot, old_acc_idx, a_frag, b_frag):
-            # The final logical K64 update is two in-place K32 MFMAs.
-            assert dst_slot == old_acc_idx
-            pinned_mfma(old_acc_idx, a_frag, b_frag)
-
-        def mfma_4n(acc_base, a_frag, b0, b1, b2, b3):
-            pinned_mfma(acc_base + 0, a_frag, b0)
-            pinned_mfma(acc_base + 1, a_frag, b1)
-            pinned_mfma(acc_base + 2, a_frag, b2)
-            pinned_mfma(acc_base + 3, a_frag, b3)
-
-        def mfma_2n(acc_base, a_frag, b0, b1):
-            pinned_mfma(acc_base + 0, a_frag, b0)
-            pinned_mfma(acc_base + 1, a_frag, b1)
-
-        def mfma_2n_4mi_k32(subtile_id, n_base, k32, a0, a1, a2, a3, b0, b1):
-            """Issue one K32 slice for a 4x2 accumulator slab."""
-            a_frags = (a0, a1, a2, a3)
-            b_frags = (b0, b1)
-            for mi in range_constexpr(4):
-                a_k32 = _k32_frag(a_frags[mi], k32)
-                for nj in range_constexpr(2):
-                    _pinned_mfma_once(
-                        _acc_idx(subtile_id, mi, n_base + nj),
-                        a_k32,
-                        _k32_frag(b_frags[nj], k32),
-                    )
-
-        def mfma_4n_4mi_k32(subtile_id, k32, a0, a1, a2, a3, b0, b1, b2, b3):
-            """Issue one K32 slice for a complete 4x4 quadrant."""
-            a_frags = (a0, a1, a2, a3)
-            b_frags = (b0, b1, b2, b3)
-            for mi in range_constexpr(4):
-                a_k32 = _k32_frag(a_frags[mi], k32)
-                for ni in range_constexpr(4):
-                    _pinned_mfma_once(
-                        _acc_idx(subtile_id, mi, ni),
-                        a_k32,
-                        _k32_frag(b_frags[ni], k32),
-                    )
+            acc_pin = PIN_ACC_BASE + acc_idx * ACC_REGS
+            acc_range = f"a[{acc_pin}:{acc_pin + ACC_REGS - 1}]"
+            llvm.InlineAsmOp(
+                None,
+                [arith._to_raw(a_frag), arith._to_raw(b_frag)],
+                f"v_mfma_f32_{MFMA_M}x{MFMA_N}x{MFMA_K}_{mfma_suffix} "
+                f"{acc_range}, $0, $1, {acc_range}",
+                "v,v," + _reg_list("a", acc_pin, acc_pin + ACC_REGS - 1),
+                has_side_effects=True,
+            )
 
         def store_acc_vector_for_logical_idx(logical_acc_idx, acc):
             subtile_id = logical_acc_idx // (MFMA_M_PER_SUBTILE * MFMA_N_PER_SUBTILE)
             local_idx = logical_acc_idx % (MFMA_M_PER_SUBTILE * MFMA_N_PER_SUBTILE)
-            sm = subtile_id // 2
-            sn = subtile_id % 2
+            sm = subtile_id // N_HALVES
+            sn = subtile_id % N_HALVES
             mi = local_idx // MFMA_N_PER_SUBTILE
             ni = local_idx % MFMA_N_PER_SUBTILE
 
             subtile_m_idx = reg_subtile_m_idx0 + fx.Index(sm * 2)
             subtile_n_idx = reg_subtile_n_idx0 + fx.Index(sn * 2)
-            row_base = subtile_m_idx * SUBTILE_M + fx.Index(mi * MFMA_M) + lane_div_16 * 4
-            col = subtile_n_idx * SUBTILE_N + fx.Index(ni * MFMA_N) + lane_mod_16
+            row_base = subtile_m_idx * SUBTILE_M + fx.Index(mi * MFMA_M) + lane_div_m * 4
+            col = subtile_n_idx * SUBTILE_N + fx.Index(ni * MFMA_N) + lane_mod_m
 
             # Bias depends only on the output-feature (N) coordinate, so read it
             # once per column (global index by_n_idx + col) and reuse across the
-            # four M rows below.
+            # M rows below.
             if const_expr(has_bias):
                 bias_value = load_bias(by_n_idx + col)
 
-            for ii in range_constexpr(4):
-                row = row_base + fx.Index(ii)
+            # Accumulator value ii of a lane sits in row block ii // 4 (4 * WARP_SIZE / MFMA_N
+            # rows each), row 4 * lane_div_m + ii % 4 within it.
+            for ii in range_constexpr(ACC_REGS):
+                row = row_base + fx.Index((ii // 4) * 4 * (WARP_SIZE // MFMA_N) + ii % 4)
                 c_idx = c_tile_base_elems + row * fx.Index(c_n) + col
 
                 # Epilogue stages run on the fp32 accumulator, in order, before
@@ -821,452 +868,160 @@ def _compile_kernel(
                 fx.memref_store_vec(Vec.filled(1, value, output_fx_dtype), reg)
                 fx.copy(c_store_atom, reg, fx.slice(c_div, (None, fx.Int32(c_idx))))
 
-        # Explicit register coordinates for HK-style four-quadrant mapping.
-        # BLOCK_M/BLOCK_N are 256x256.  Four waves map to warp positions
-        # inside each 128x128 quadrant:
-        #   cA: (warp_m,     warp_n)
-        #   cB: (warp_m,     warp_n + 2)
-        #   cC: (warp_m + 2, warp_n)
-        #   cD: (warp_m + 2, warp_n + 2)
-        reg_k_col0 = lane_div_16 * 16
-        reg_k_col1 = 64 + lane_div_16 * 16
+        def store_acc(acc_idx):
+            store_acc_vector_for_logical_idx(acc_idx, read_physical_accumulator_slot(acc_idx))
 
-        # Every fragment row differs only by multiples of 16, so row % 16 is
-        # always lane_mod_16. Hoist the logical->physical XOR mapping once.
-        _, reg_lds_k_col0 = swizzle_128(lane_mod_16, reg_k_col0)
-        _, reg_lds_k_col1 = swizzle_128(lane_mod_16, reg_k_col1)
-
+        # The four waves form a 2x2 grid over each 128x128 (A half-page, B half-page) quadrant:
+        # wave (warp_m, warp_n) owns 64x64 subtile (warp_m + 2*sm, warp_n + 2*sn) of the tile for
+        # every A half-page sm and B half-page sn.
         reg_subtile_m_idx0 = wave_id // 2
         reg_subtile_n_idx0 = wave_id % 2
+
+        # Swizzled LDS byte column of each K-step's 16-byte operand value. The 128-byte row XOR
+        # swizzle depends on row % 16 only, and every fragment row is lane_mod_m modulo 16.
+        reg_lds_k_cols = []
+        for kk in range_constexpr(K_STEPS):
+            _, k_col = swizzle_128(lane_mod_m, lane_div_m * 16 + kk * MFMA_K * ELEM_BYTES)
+            reg_lds_k_cols.append(k_col)
 
         reserve_pinned_accumulators()
         zero_pinned_accumulators()
 
-        def load_b_subtile_ni_regs(lds_b, sn, ni):
-            return _load_b_ni(
-                load_transposed_frag,
-                load_b_frag,
-                lds_b,
-                sn,
-                ni,
-                reg_subtile_n_idx0,
-                lane_mod_16,
+        # Software pipeline over K tiles, emitted from the generated schedule: each K tile
+        # ("period") interleaves its MFMAs with the operand-fragment reads, the page barriers and
+        # the global->LDS refill passes the schedule places before each MFMA. Fragments live in
+        # `regs`, keyed (K-tile offset dt, K-step, operand, index) relative to the period's tile.
+        def generic_stage_pass(k_base, op_idx, page):
+            lds_a = lds_a0 if page == 0 else lds_a1
+            lds_b = lds_b0 if page == 0 else lds_b1
+            half, pass_in_half = divmod_py(op_idx, LOAD_PASSES_HALF)
+            if const_expr(half < M_HALVES):
+                stage_a_subtile_pass(k_base, half, pass_in_half, lds_a)
+            else:
+                stage_b_subtile_pass(k_base, half - M_HALVES, pass_in_half, lds_b)
+
+        def emit_sched_groups(groups):
+            # Pin the emitted order for the LLVM scheduler: (refills, LDS reads, MFMAs) per group.
+            for n_vm, n_ds, n_mfma in groups:
+                if const_expr(n_vm > 0):
+                    rocdl.sched_vmem(n_vm)
+                if const_expr(n_ds > 0):
+                    rocdl.sched_dsrd(n_ds)
+                if const_expr(n_mfma > 0):
+                    rocdl.sched_mfma(n_mfma)
+
+        def emit_period(tile_k, parity, dt_lo, dt_hi, regs, mfmas=True, drain=False):
+            # One K tile T: tile_k(dt) is the K element offset of tile T + dt, parity = T % 2 its
+            # LDS page. Reads and refills of tiles outside [T + dt_lo, T + dt_hi] are skipped (the
+            # prologue and tail); `mfmas=False` emits only the loads (prologue). With `drain` the
+            # accumulators are stored DRAIN_DEPTH MFMAs after their last one (final K tile).
+            rocdl.sched_barrier(0)
+            groups = []
+            n_vm = 0
+            n_ds = 0
+            for i in range_constexpr(len(SCHED_SEQ)):
+                for ev in SCHED_PERIOD[i]:
+                    kind = ev[0]
+                    if const_expr(kind in ("ready", "free")):
+                        groups.append((n_vm, n_ds, 0))
+                        n_vm = 0
+                        n_ds = 0
+                        emit_sched_groups(groups)
+                        groups = []
+                        rocdl.sched_barrier(0)
+                        # The steady-state wait counts assume every later load was issued; the
+                        # tail, which skips loads past the last tile, waits for all of them.
+                        count = ev[1] if dt_hi >= MAX_DT else 0
+                        if const_expr(kind == "ready"):
+                            # This wave's loads of the page landed; the barrier makes it all waves'.
+                            barrier(vmcnt=min(count, 63))
+                        else:
+                            # This wave's reads of the page returned; after the barrier, all waves'.
+                            barrier(lgkmcnt=min(count, 15))
+                    if const_expr(kind == "refill" and dt_lo <= ev[1] <= dt_hi):
+                        generic_stage_pass(tile_k(ev[1]), ev[2], (parity + ev[1]) % 2)
+                        n_vm += 1
+                    if const_expr(kind == "read" and dt_lo <= ev[1] <= dt_hi):
+                        _, dt, kk, op, idx = ev
+                        regs[(dt, kk, op, idx)] = read_frag(op, idx, kk, (parity + dt) % 2)
+                        n_ds += FRAG_DSRD[op]
+                if const_expr(mfmas):
+                    kk, r, c = SCHED_SEQ[i]
+                    pinned_mfma(ACC_OF[(r, c)], regs[(0, kk, "a", r)], regs[(0, kk, "b", c)])
+                    groups.append((n_vm, n_ds, 1))
+                    n_vm = 0
+                    n_ds = 0
+                if const_expr(drain):
+                    for acc_idx in DRAIN_AFTER[i]:
+                        store_acc(acc_idx)
+            groups.append((n_vm, n_ds, 0))
+            if const_expr(not drain):
+                emit_sched_groups(groups)
+            rocdl.sched_barrier(0)
+            if const_expr(drain):
+                for acc_idx in DRAIN_LATE:
+                    store_acc(acc_idx)
+            # Advance to the next tile: fragments of this tile are dead.
+            return {(key[0] - 1,) + key[1:]: v for key, v in regs.items() if key[0] > 0}
+
+        def check_carried(regs):
+            assert sorted(regs) == SCHED_CARRIED, "operand ring state differs from the schedule"
+
+        n_tiles = c_k_split // BLOCK_K
+        # Steady tiles T run every event (T + MAX_DT < n_tiles): PRE_TILES of them before the
+        # loop, then K_LOOP_BODY per iteration (one per LDS page); the last MAX_DT tiles drain.
+        PRE_TILES = (K_REM - MAX_DT) % K_LOOP_BODY
+
+        # Prologue: the loads of tiles -MAX_DT .. -1, skipping negative K tiles.
+        regs = {}
+        for t in range_constexpr(-MAX_DT, 0):
+            regs = emit_period(
+                lambda dt, t=t: fx.Index((t + dt) * BLOCK_K), t % 2, -t, MAX_DT, regs, mfmas=False
             )
+        for t in range_constexpr(PRE_TILES):
+            regs = emit_period(lambda dt, t=t: fx.Index((t + dt) * BLOCK_K), t % 2, 0, MAX_DT, regs)
+        check_carried(regs)
 
-        def load_b_subtile_regs(lds_b, sn):
-            return (
-                load_b_subtile_ni_regs(lds_b, sn, 0),
-                load_b_subtile_ni_regs(lds_b, sn, 1),
-                load_b_subtile_ni_regs(lds_b, sn, 2),
-                load_b_subtile_ni_regs(lds_b, sn, 3),
-            )
-
-        def load_a_subtile_mi_half(lds_a, sm, mi, half):
-            return _load_a_half(
-                load_transposed_frag_half,
-                load_frag_half_at_byte_base,
-                lds_a,
-                sm,
-                mi,
-                half,
-                reg_subtile_m_idx0,
-                lane_mod_16,
-            )
-
-        def load_a_subtile_mi_regs(lds_a, sm, mi):
-            x0 = load_a_subtile_mi_half(lds_a, sm, mi, 0)
-            x1 = load_a_subtile_mi_half(lds_a, sm, mi, 1)
-            return pack_frag_halves(x0, x1)
-
-        def load_a_subtile_regs(lds_a, sm):
-            return (
-                load_a_subtile_mi_regs(lds_a, sm, 0),
-                load_a_subtile_mi_regs(lds_a, sm, 1),
-                load_a_subtile_mi_regs(lds_a, sm, 2),
-                load_a_subtile_mi_regs(lds_a, sm, 3),
-            )
-
-        def hk_one_k_with_refill(
-            k128,
-            cur_a,
-            cur_b,
-            next_a,
-            next_b,
-            refill_a,
-            refill_b,
-            a0_regs,
-            b0_regs,
-        ):
-
-            # Wait only far enough for the current page; the next-page refill may remain in flight.
-            barrier(vmcnt=2 * LOAD_PASSES_A_SUBTILE + 2 * LOAD_PASSES_B_SUBTILE, lgkmcnt=0)
-            rocdl.sched_barrier(0)
-
-            # A-top and B-left are both carried as complete 64-row register tiles,
-            # so their LDS half-pages can be refilled immediately.
-            a00, a01, a02, a03 = a0_regs
-            b00, b01, b02, b03 = b0_regs
-
-            b10 = load_b_subtile_ni_regs(cur_b, 1, 0)
-            b11 = load_b_subtile_ni_regs(cur_b, 1, 1)
-            b12 = load_b_subtile_ni_regs(cur_b, 1, 2)
-            b13 = load_b_subtile_ni_regs(cur_b, 1, 3)
-
-            # Refill the current ping-pong page with K+2, alternating A and B passes.
-            k_refill = fx.Index((k128 + 2) * BLOCK_K)
-
-            # Q0: interleave the current tile's A-bottom LDS reads with K+2
-            # refills and Q0 compute. Compute is K32-major across all 16
-            # independent accumulators, eliminating the two-deep same-AGPR
-            # dependency chains produced by pinned_mfma().
-            rocdl.sched_barrier(0)
-            a10_x0 = load_a_subtile_mi_half(cur_a, 1, 0, 0)
-            stage_a_subtile_pass(k_refill, 0, 0, refill_a)
-            mfma_2n_4mi_k32(0, 0, 0, a00, a01, a02, a03, b00, b01)
-
-            a10_x1 = load_a_subtile_mi_half(cur_a, 1, 0, 1)
-            stage_b_subtile_pass(k_refill, 0, 0, refill_b)
-            mfma_2n_4mi_k32(0, 2, 0, a00, a01, a02, a03, b02, b03)
-
-            a11_x0 = load_a_subtile_mi_half(cur_a, 1, 1, 0)
-            stage_a_subtile_pass(k_refill, 0, 1, refill_a)
-            # K32 slice 0 already covers K[0:32].
-
-            a11_x1 = load_a_subtile_mi_half(cur_a, 1, 1, 1)
-            stage_b_subtile_pass(k_refill, 0, 1, refill_b)
-            # Keep this refill/LDS-read slot compute-free.
-
-            a12_x0 = load_a_subtile_mi_half(cur_a, 1, 2, 0)
-            stage_a_subtile_pass(k_refill, 0, 2, refill_a)
-            mfma_2n_4mi_k32(0, 0, 1, a00, a01, a02, a03, b00, b01)
-
-            a12_x1 = load_a_subtile_mi_half(cur_a, 1, 2, 1)
-            stage_b_subtile_pass(k_refill, 0, 2, refill_b)
-            mfma_2n_4mi_k32(0, 2, 1, a00, a01, a02, a03, b02, b03)
-
-            a13_x0 = load_a_subtile_mi_half(cur_a, 1, 3, 0)
-            stage_a_subtile_pass(k_refill, 0, 3, refill_a)
-            # K32 slice 1 already covers K[32:64].
-
-            a13_x1 = load_a_subtile_mi_half(cur_a, 1, 3, 1)
-            stage_b_subtile_pass(k_refill, 0, 3, refill_b)
-            # Keep this refill/LDS-read slot compute-free.
-
-            hot_loop_scheduler_q0_refill_a1_2n()
-
-            # Retire the eight distributed A-bottom LDS reads before K+2 refills
-            # overwrite the current page's A-bottom half-page. Keep this wait as
-            # late as possible to maximize read/compute overlap.
-            rocdl.sched_barrier(0)
-            barrier(lgkmcnt=0)
-            rocdl.sched_barrier(0)
-
-            a10 = pack_frag_halves(a10_x0, a10_x1)
-            a11 = pack_frag_halves(a11_x0, a11_x1)
-            a12 = pack_frag_halves(a12_x0, a12_x1)
-            a13 = pack_frag_halves(a13_x0, a13_x1)
-
-            rocdl.sched_barrier(0)
-            stage_b_subtile_pass(k_refill, 1, 0, refill_b)
-            mfma_2n_4mi_k32(1, 0, 0, a00, a01, a02, a03, b10, b11)
-
-            stage_a_subtile_pass(k_refill, 1, 0, refill_a)
-            mfma_2n_4mi_k32(1, 2, 0, a00, a01, a02, a03, b12, b13)
-
-            stage_b_subtile_pass(k_refill, 1, 1, refill_b)
-            # K32 slice 0 already covers K[0:32].
-
-            stage_a_subtile_pass(k_refill, 1, 1, refill_a)
-            # Keep this refill slot compute-free.
-
-            stage_b_subtile_pass(k_refill, 1, 2, refill_b)
-            mfma_2n_4mi_k32(1, 0, 1, a00, a01, a02, a03, b10, b11)
-
-            stage_a_subtile_pass(k_refill, 1, 2, refill_a)
-            mfma_2n_4mi_k32(1, 2, 1, a00, a01, a02, a03, b12, b13)
-
-            stage_b_subtile_pass(k_refill, 1, 3, refill_b)
-            # K32 slice 1 already covers K[32:64].
-
-            stage_a_subtile_pass(k_refill, 1, 3, refill_a)
-            # Keep this refill slot compute-free.
-            hot_loop_scheduler_q_refill_2n()
-
-            # Leave exactly the K+2 refill and scale loads outstanding. The following
-            # LDS reads consume the already-ready next page, not the page being refilled.
-            rocdl.sched_barrier(0)
-            barrier(vmcnt=2 * LOAD_PASSES_A_SUBTILE + 2 * LOAD_PASSES_B_SUBTILE, lgkmcnt=0)
-            rocdl.sched_barrier(0)
-
-            next_a00 = load_a_subtile_mi_regs(next_a, 0, 0)
-            mfma_4n_4mi_k32(2, 0, a10, a11, a12, a13, b00, b01, b02, b03)
-
-            next_a01 = load_a_subtile_mi_regs(next_a, 0, 1)
-            # K32 slice 0 already covers K[0:32].
-
-            next_a02 = load_a_subtile_mi_regs(next_a, 0, 2)
-            mfma_4n_4mi_k32(2, 1, a10, a11, a12, a13, b00, b01, b02, b03)
-
-            next_a03 = load_a_subtile_mi_regs(next_a, 0, 3)
-            # K32 slice 1 already covers K[32:64].
-
-            next_b00 = load_b_subtile_ni_regs(next_b, 0, 0)
-            mfma_4n_4mi_k32(3, 0, a10, a11, a12, a13, b10, b11, b12, b13)
-
-            next_b01 = load_b_subtile_ni_regs(next_b, 0, 1)
-            # K32 slice 0 already covers K[0:32].
-
-            next_b02 = load_b_subtile_ni_regs(next_b, 0, 2)
-            mfma_4n_4mi_k32(3, 1, a10, a11, a12, a13, b10, b11, b12, b13)
-
-            next_b03 = load_b_subtile_ni_regs(next_b, 0, 3)
-            # K32 slice 1 already covers K[32:64].
-
-            hot_loop_scheduler_q_prefetch_4n()
-
-            next_a0_regs = (next_a00, next_a01, next_a02, next_a03)
-            next_b0_regs = (next_b00, next_b01, next_b02, next_b03)
-
-            return next_a0_regs, next_b0_regs
-
-        def hk_one_k_tail_with_next(cur_a, cur_b, next_a, next_b, a0_regs, b0_regs):
-            barrier(vmcnt=2 * LOAD_PASSES_A_SUBTILE + 2 * LOAD_PASSES_B_SUBTILE, lgkmcnt=0)
-
-            a00, a01, a02, a03 = a0_regs
-            b00, b01, b02, b03 = b0_regs
-
-            b10 = load_b_subtile_ni_regs(cur_b, 1, 0)
-            b11 = load_b_subtile_ni_regs(cur_b, 1, 1)
-            b12 = load_b_subtile_ni_regs(cur_b, 1, 2)
-            b13 = load_b_subtile_ni_regs(cur_b, 1, 3)
-
-            mfma_4n(_acc_idx(0, 0, 0), a00, b00, b01, b02, b03)
-            mfma_4n(_acc_idx(0, 1, 0), a01, b00, b01, b02, b03)
-            mfma_4n(_acc_idx(0, 2, 0), a02, b00, b01, b02, b03)
-            mfma_4n(_acc_idx(0, 3, 0), a03, b00, b01, b02, b03)
-
-            rocdl.sched_barrier(0)
-            barrier(lgkmcnt=0)
-            rocdl.sched_barrier(0)
-
-            a10 = load_a_subtile_mi_regs(cur_a, 1, 0)
-            a11 = load_a_subtile_mi_regs(cur_a, 1, 1)
-            a12 = load_a_subtile_mi_regs(cur_a, 1, 2)
-            a13 = load_a_subtile_mi_regs(cur_a, 1, 3)
-
-            mfma_4n(_acc_idx(1, 0, 0), a00, b10, b11, b12, b13)
-            mfma_4n(_acc_idx(1, 1, 0), a01, b10, b11, b12, b13)
-            mfma_4n(_acc_idx(1, 2, 0), a02, b10, b11, b12, b13)
-            mfma_4n(_acc_idx(1, 3, 0), a03, b10, b11, b12, b13)
-
-            rocdl.sched_barrier(0)
-            barrier(LOAD_PASSES_A_SUBTILE + LOAD_PASSES_B_SUBTILE, lgkmcnt=0)
-            rocdl.sched_barrier(0)
-
-            next_a00 = load_a_subtile_mi_regs(next_a, 0, 0)
-            mfma_4n(_acc_idx(2, 0, 0), a10, b00, b01, b02, b03)
-
-            next_a01 = load_a_subtile_mi_regs(next_a, 0, 1)
-            mfma_4n(_acc_idx(2, 1, 0), a11, b00, b01, b02, b03)
-
-            next_a02 = load_a_subtile_mi_regs(next_a, 0, 2)
-            mfma_4n(_acc_idx(2, 2, 0), a12, b00, b01, b02, b03)
-
-            next_a03 = load_a_subtile_mi_regs(next_a, 0, 3)
-            mfma_4n(_acc_idx(2, 3, 0), a13, b00, b01, b02, b03)
-
-            next_b00 = load_b_subtile_ni_regs(next_b, 0, 0)
-            mfma_4n(_acc_idx(3, 0, 0), a10, b10, b11, b12, b13)
-
-            next_b01 = load_b_subtile_ni_regs(next_b, 0, 1)
-            mfma_4n(_acc_idx(3, 1, 0), a11, b10, b11, b12, b13)
-
-            next_b02 = load_b_subtile_ni_regs(next_b, 0, 2)
-            mfma_4n(_acc_idx(3, 2, 0), a12, b10, b11, b12, b13)
-
-            next_b03 = load_b_subtile_ni_regs(next_b, 0, 3)
-            mfma_4n(_acc_idx(3, 3, 0), a13, b10, b11, b12, b13)
-
-            hot_loop_scheduler_q_prefetch_4n()
-
-            next_a0_regs = (next_a00, next_a01, next_a02, next_a03)
-            next_b0_regs = (next_b00, next_b01, next_b02, next_b03)
-
-            return next_a0_regs, next_b0_regs
-
-        def hk_one_k_final(cur_a, cur_b, a0_regs, b0_regs):
-            barrier(vmcnt=0, lgkmcnt=0)
-
-            a00, a01, a02, a03 = a0_regs
-            b00, b01, b02, b03 = b0_regs
-
-            # Materialize the remaining final-page A/B fragments once.  The
-            # subsequent schedule is entirely register/AGPR traffic.
-            b10 = load_b_subtile_ni_regs(cur_b, 1, 0)
-            b11 = load_b_subtile_ni_regs(cur_b, 1, 1)
-            b12 = load_b_subtile_ni_regs(cur_b, 1, 2)
-            b13 = load_b_subtile_ni_regs(cur_b, 1, 3)
-
-            rocdl.sched_barrier(0)
-            barrier(lgkmcnt=0)
-            rocdl.sched_barrier(0)
-
-            a10 = load_a_subtile_mi_regs(cur_a, 1, 0)
-            a11 = load_a_subtile_mi_regs(cur_a, 1, 1)
-            a12 = load_a_subtile_mi_regs(cur_a, 1, 2)
-            a13 = load_a_subtile_mi_regs(cur_a, 1, 3)
-
-            rocdl.sched_barrier(0)
-            barrier(lgkmcnt=0)
-            rocdl.sched_barrier(0)
-
-            a_frags = (a00, a01, a02, a03, a10, a11, a12, a13)
-            b_frags = (b00, b01, b02, b03, b10, b11, b12, b13)
-
-            # Rolling final-page epilogue.
-            #
-            # Finalize accumulators in their own physical AGPR slots, but delay
-            # each AGPR read/store until several independent final MFMAs have
-            # been issued.
-            #
-            #   MFMA 0, MFMA 1, MFMA 2, MFMA 3, drain 0,
-            #   MFMA 4, drain 1, MFMA 5, drain 2, ...
-            #
-            # The buffer stores are only issued here; they may remain in flight
-            # while later MFMAs and accumulator drains continue.
-            FINAL_EPILOGUE_DEPTH = 4
-            pending = []
-
-            for old_acc_idx in range_constexpr(ACCS_PER_WAVE):
-                subtile_id = old_acc_idx // (MFMA_M_PER_SUBTILE * MFMA_N_PER_SUBTILE)
-                local_idx = old_acc_idx % (MFMA_M_PER_SUBTILE * MFMA_N_PER_SUBTILE)
-                sm = subtile_id // 2
-                sn = subtile_id % 2
-                mi = local_idx // MFMA_N_PER_SUBTILE
-                ni = local_idx % MFMA_N_PER_SUBTILE
-
-                a_frag_idx = sm * MFMA_M_PER_SUBTILE + mi
-                b_frag_idx = sn * MFMA_N_PER_SUBTILE + ni
-
-                # Final MFMA remains in-place.  The logical accumulator's own
-                # AGPR slot is unique and cannot conflict with another pending
-                # result, so no ad-hoc physical-slot permutation is needed.
-                pinned_final_mfma(
-                    old_acc_idx,
-                    old_acc_idx,
-                    a_frags[a_frag_idx],
-                    b_frags[b_frag_idx],
-                )
-                pending.append(old_acc_idx)
-
-                # Drain the oldest completed result only after enough newer
-                # independent MFMAs have supplied the MFMA->AGPR-read spacing.
-                if len(pending) == FINAL_EPILOGUE_DEPTH:
-                    drain_acc_idx = pending.pop(0)
-                    acc = read_physical_accumulator_slot(drain_acc_idx)
-                    store_acc_vector_for_logical_idx(drain_acc_idx, acc)
-
-            # Flush the final results after all final-page MFMAs have issued.
-            for drain_acc_idx in pending:
-                acc = read_physical_accumulator_slot(drain_acc_idx)
-                store_acc_vector_for_logical_idx(drain_acc_idx, acc)
-
-        # Prologue: stage K0/K1 data into ping-pong LDS pages.
-        stage_a_subtile(fx.Index(0), 0, lds_a0)
-        stage_b_subtile(fx.Index(0), 0, lds_b0)
-        stage_b_subtile(fx.Index(0), 1, lds_b0)
-        stage_a_subtile(fx.Index(0), 1, lds_a0)
-
-        stage_a_subtile(fx.Index(BLOCK_K), 0, lds_a1)
-        stage_b_subtile(fx.Index(BLOCK_K), 0, lds_b1)
-        stage_b_subtile(fx.Index(BLOCK_K), 1, lds_b1)
-        stage_a_subtile(fx.Index(BLOCK_K), 1, lds_a1)
-
-        rocdl.sched_barrier(0)
-        barrier(vmcnt=3 * LOAD_PASSES_A_SUBTILE + 4 * LOAD_PASSES_B_SUBTILE)
-        rocdl.sched_barrier(0)
-
-        a0_regs = load_a_subtile_regs(lds_a0, 0)
-
-        rocdl.sched_barrier(0)
-        barrier(vmcnt=3 * LOAD_PASSES_A_SUBTILE + 3 * LOAD_PASSES_B_SUBTILE)
-        rocdl.sched_barrier(0)
-
-        b0_regs = load_b_subtile_regs(lds_b0, 0)
-
-        # Main HK loop: one K64 per step, alternating LDS pages; odd refill counts peel one step.
-        def refill_step(k128, page, a0_regs, b0_regs):
-            cur_a, cur_b, nxt_a, nxt_b = (
-                (lds_a0, lds_b0, lds_a1, lds_b1) if page == 0 else (lds_a1, lds_b1, lds_a0, lds_b0)
-            )
-            return hk_one_k_with_refill(
-                k128, cur_a, cur_b, nxt_a, nxt_b, cur_a, cur_b, a0_regs, b0_regs
-            )
-
-        if const_expr(K_REM == 1):
-            a0_regs, b0_regs = refill_step(0, 0, a0_regs, b0_regs)
-
-        # lane_div_16 is always carried so the epilogue's copy doesn't stay live across the loop.
         lane_roots = LoopLaneRoots(
-            (
-                lane_mod_16,
-                lane_div_16,
-                reg_subtile_m_idx0,
-                reg_subtile_n_idx0,
-                reg_lds_k_col0,
-                reg_lds_k_col1,
-            ),
-            bounds=(16, WARP_SIZE // 16, NUM_WAVES // 2, 2, 128, 128),
-            carried=(True, True, True, True, has_normal_read, has_normal_read),
+            (lane_mod_m, lane_div_m, reg_subtile_m_idx0, reg_subtile_n_idx0)
+            + tuple(reg_lds_k_cols),
+            bounds=(MFMA_M, WARP_SIZE // MFMA_M, NUM_WAVES // 2, 2) + (128,) * K_STEPS,
+            carried=(True, True, True, True) + (has_normal_read,) * K_STEPS,
         )
-
-        n_body = (c_k // BLOCK_K - 2) // K_LOOP_BODY
-        init = list(a0_regs) + list(b0_regs) + lane_roots.init()
+        n_carried = len(SCHED_CARRIED)
+        n_body = (n_tiles - MAX_DT - PRE_TILES) // K_LOOP_BODY
+        init = [regs[key] for key in SCHED_CARRIED] + lane_roots.init()
         for kb, state in scf_for_i32(0, n_body, init=init):
-            (
-                lane_mod_16,
-                lane_div_16,
-                reg_subtile_m_idx0,
-                reg_subtile_n_idx0,
-                reg_lds_k_col0,
-                reg_lds_k_col1,
-            ), carried = lane_roots.enter(state[8:])
-            k0 = fx.Int32(kb) * K_LOOP_BODY + K_REM
-            a0_regs, b0_regs = refill_step(k0, K_REM, tuple(state[:4]), tuple(state[4:8]))
-            a0_regs, b0_regs = refill_step(k0 + 1, 1 - K_REM, a0_regs, b0_regs)
-            results = yield list(a0_regs) + list(b0_regs) + carried
-        a0_regs, b0_regs = tuple(results[:4]), tuple(results[4:8])
-        (
-            lane_mod_16,
-            lane_div_16,
-            reg_subtile_m_idx0,
-            reg_subtile_n_idx0,
-            reg_lds_k_col0,
-            reg_lds_k_col1,
-        ) = lane_roots.exit(results[8:])
+            roots, carried = lane_roots.enter(state[n_carried:])
+            lane_mod_m, lane_div_m, reg_subtile_m_idx0, reg_subtile_n_idx0 = roots[:4]
+            reg_lds_k_cols = list(roots[4:])
+            regs = dict(zip(SCHED_CARRIED, state[:n_carried]))
+            t0 = fx.Int32(kb) * K_LOOP_BODY + PRE_TILES
+            for q in range_constexpr(K_LOOP_BODY):
+                regs = emit_period(
+                    lambda dt, q=q: fx.Index((t0 + (q + dt)) * BLOCK_K),
+                    (PRE_TILES + q) % 2,
+                    0,
+                    MAX_DT,
+                    regs,
+                )
+            check_carried(regs)
+            results = yield [regs[key] for key in SCHED_CARRIED] + carried
+        regs = dict(zip(SCHED_CARRIED, results[:n_carried]))
+        roots = lane_roots.exit(results[n_carried:])
+        lane_mod_m, lane_div_m, reg_subtile_m_idx0, reg_subtile_n_idx0 = roots[:4]
+        reg_lds_k_cols = list(roots[4:])
 
-        # Common two-page tail. The penultimate tile uses Q2/Q3 carry-prefetch
-        # to prepare A-top/B-left for the final tile, but performs no K+2 refill.
-        if const_expr(K_REM == 0):
-            a0_regs, b0_regs = hk_one_k_tail_with_next(
-                lds_a0,
-                lds_b0,
-                lds_a1,
-                lds_b1,
-                a0_regs,
-                b0_regs,
+        # Tail: tiles n_tiles - MAX_DT + j skip loads past the last tile; the last one drains.
+        for j in range_constexpr(MAX_DT):
+            regs = emit_period(
+                lambda dt, j=j: fx.Index(c_k_split - (MAX_DT - j - dt) * BLOCK_K),
+                (K_REM - MAX_DT + j) % 2,
+                0,
+                MAX_DT - j - 1,
+                regs,
+                drain=j == MAX_DT - 1,
             )
-            hk_one_k_final(lds_a1, lds_b1, a0_regs, b0_regs)
-        else:
-            a0_regs, b0_regs = hk_one_k_tail_with_next(
-                lds_a1,
-                lds_b1,
-                lds_a0,
-                lds_b0,
-                a0_regs,
-                b0_regs,
-            )
-            hk_one_k_final(lds_a0, lds_b0, a0_regs, b0_regs)
 
     @flyc.jit
     def launch_gemm(
@@ -1292,9 +1047,208 @@ def _compile_kernel(
             c_n,
             c_k,
             value_attrs={"rocdl.waves_per_eu": 1, "rocdl.flat_work_group_size": "256,256"},
-        ).launch(grid=(grid_x, 1, 1), block=(NUM_THREADS, 1, 1), stream=stream)
+        ).launch(grid=(grid_x, split_k, 1), block=(NUM_THREADS, 1, 1), stream=stream)
 
     return launch_gemm
+
+
+# CTA tiles, largest first. Every tile accumulates each output element over K in the same order,
+# so the tile never changes the result; the split-K count does.
+_TILES = ((256, 256), (128, 256), (256, 128), (128, 128))
+_SPLIT_K_MAX = 8
+# Split-K candidates may grow the grid to at most this many waves of CTAs.
+_SPLIT_K_MAX_WAVES = 4
+# Timings within this fraction of the fastest count as ties, resolved in candidate order (unsplit
+# and larger tiles first), so measurement noise does not pick a split.
+_TUNE_TIE_BAND = 0.01
+# Candidates are timed rotating through operand copies totalling at least this many bytes (more
+# than the L2 and MALL caches), so as on operands not already cached; at most 16 copies.
+_TUNE_ROTATE_BYTES = 512 << 20
+_TUNE_ROUNDS = 2
+# Each candidate is timed over at least this much continuous work per round: short bursts run at
+# boosted clocks that sustained load does not keep, and favor the more power-hungry tiles.
+_TUNE_WINDOW_MS = 50.0
+
+
+def _rotating_launcher(plan, operands, stream):
+    """A launch of ``plan`` on the next of ``operands``' (a, b, c) sets each call."""
+    calls = iter(range(1 << 62))
+
+    def launch():
+        a, b, c = operands[next(calls) % len(operands)]
+        launch_planned(plan, a, b, c, None, None, stream)
+
+    return launch
+
+
+@functools.lru_cache(maxsize=None)
+def _num_cus(device_index):
+    return torch.cuda.get_device_properties(device_index).multi_processor_count
+
+
+def _deterministic_algorithms_required():
+    """Whether bit-exact run-to-run reproducibility was asked for."""
+    return (
+        not bool(int(os.getenv("NVTE_ALLOW_NONDETERMINISTIC_ALGO", "1")))
+        or torch.are_deterministic_algorithms_enabled()
+    )
+
+
+def _candidates(m, n, k, num_cus, split_ks):
+    """The (tile, split_k) configurations supporting an M x N x K GEMM, in tie-break order."""
+    configs = []
+    for split_k in split_ks:
+        if k % (split_k * _BLOCK_K) or k // (split_k * _BLOCK_K) < 4:
+            continue
+        for tile in _TILES:
+            if m % tile[0] or n % tile[1]:
+                continue
+            ctas = (m // tile[0]) * (n // tile[1])
+            if split_k > 1 and ctas * split_k > _SPLIT_K_MAX_WAVES * num_cus:
+                continue
+            configs.append((tile, split_k))
+    return configs
+
+
+def _default_config(m, n, num_cus, split_k=1):
+    """Untuned choice: the tile with the fewest waves x tile area (the larger on ties)."""
+    best, best_cost = (128, 128), None
+    for tile in _TILES:
+        if m % tile[0] or n % tile[1]:
+            continue
+        cost = -(-(m // tile[0]) * (n // tile[1]) * split_k // num_cus) * tile[0] * tile[1]
+        if best_cost is None or cost < best_cost:
+            best, best_cost = tile, cost
+    return best, split_k
+
+
+# Tuned (tile, split_k) by GEMM signature; NVTE_FLYDSL_HALF_TUNE_FILE persists them as JSON.
+_TUNED = {}
+# Tile-only (unsplit) tunings made while deterministic algorithms were required; never persisted.
+_TUNED_UNSPLIT = {}
+_TUNE_FILE_LOADED = [False]
+
+
+def _tune_file():
+    return os.getenv("NVTE_FLYDSL_HALF_TUNE_FILE", "")
+
+
+def _load_tune_file():
+    path = _tune_file()
+    if _TUNE_FILE_LOADED[0] or not path:
+        return
+    _TUNE_FILE_LOADED[0] = True
+    if os.path.exists(path):
+        with open(path, encoding="utf-8") as f:
+            for key, (block_m, block_n, split_k) in json.load(f).items():
+                _TUNED.setdefault(key, ((block_m, block_n), split_k))
+
+
+def _save_tune_file():
+    path = _tune_file()
+    if path:
+        entries = {key: [*tile, split_k] for key, (tile, split_k) in _TUNED.items()}
+        tmp = f"{path}.{os.getpid()}.tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(entries, f, indent=1, sort_keys=True)
+        os.replace(tmp, path)
+
+
+def _tuned_config(m, n, k, layout, input_dtype, out_dtype, device_index):
+    """(tile, split_k) for this GEMM, timed once per signature on the device.
+
+    Every supported (tile, split_k) is launched on random operands, rotating through copies that
+    exceed the caches, and the fastest kept. Untuned
+    (_default_config, unsplit) while the stream is being captured or with
+    NVTE_FLYDSL_HALF_AUTOTUNE=0. When deterministic algorithms are required only the tile is
+    tuned: it never changes the result, but a timing-dependent split count could differ between
+    runs; a split recorded in NVTE_FLYDSL_HALF_TUNE_FILE is still used.
+    """
+    num_cus = _num_cus(device_index)
+    device_name = torch.cuda.get_device_properties(device_index).gcnArchName.split(":")[0]
+    key = f"{device_name}/{num_cus}cu {layout} {input_dtype} {out_dtype} {m}x{n}x{k}"
+    _load_tune_file()
+    config = _TUNED.get(key)
+    if config is not None:
+        return config
+    deterministic = _deterministic_algorithms_required()
+    if deterministic and key in _TUNED_UNSPLIT:
+        return _TUNED_UNSPLIT[key]
+    split_ks = (1,) if deterministic else range(1, _SPLIT_K_MAX + 1)
+    configs = _candidates(m, n, k, num_cus, split_ks)
+    if (
+        len(configs) < 2
+        or os.getenv("NVTE_FLYDSL_HALF_AUTOTUNE", "1") == "0"
+        or torch.cuda.is_current_stream_capturing()
+    ):
+        return _default_config(m, n, num_cus)
+
+    a_shape = (k, m) if layout == "NT" else (m, k)
+    b_shape = (n, k) if layout == "TN" else (k, n)
+    device = torch.device("cuda", device_index)
+    with torch.cuda.device(device):
+        # A private generator leaves the caller's random state untouched.
+        gen = torch.Generator(device=device)
+        gen.manual_seed(0)
+        set_bytes = (m * k + n * k) * input_dtype.itemsize + m * n * out_dtype.itemsize
+        copies = min(16, -(-_TUNE_ROTATE_BYTES // set_bytes))
+        operands = [
+            (
+                torch.randn(a_shape, dtype=input_dtype, device=device, generator=gen),
+                torch.randn(b_shape, dtype=input_dtype, device=device, generator=gen),
+                torch.empty((m, n), dtype=out_dtype, device=device),
+            )
+            for _ in range(copies)
+        ]
+        stream = torch.cuda.current_stream(device).cuda_stream
+        launchers = []
+        for tile, split_k in configs:
+            plan = _make_plan(
+                m, n, k, input_dtype, out_dtype, layout, "DEFAULT", tile, split_k
+            )
+            launchers.append(_rotating_launcher(plan, operands, stream))
+            launchers[-1]()  # compiles
+        # Bring the clocks up, then time the candidates in interleaved rounds, keeping each one's
+        # best, so clock or thermal drift during tuning does not favor the later candidates.
+        start = time.perf_counter()
+        while time.perf_counter() - start < 0.05:
+            launchers[0]()
+            torch.cuda.synchronize()
+        calls = [
+            max(10, copies, min(2000, int(_TUNE_WINDOW_MS / do_bench(launch, 0, 3))))
+            for launch in launchers
+        ]
+        times = [float("inf")] * len(configs)
+        for _ in range(_TUNE_ROUNDS):
+            for i, launch in enumerate(launchers):
+                times[i] = min(times[i], do_bench(launch, 0, calls[i]))
+        del operands
+    fastest = min(times)
+    config = next(cfg for cfg, t in zip(configs, times) if t <= fastest * (1 + _TUNE_TIE_BAND))
+    if deterministic:
+        # Kept apart: a later nondeterministic call may still tune the split.
+        _TUNED_UNSPLIT[key] = config
+        return config
+    _TUNED[key] = config
+    _save_tune_file()
+    return config
+
+
+def tile_config(m, n, k, layout, input_dtype, out_dtype, device_index):
+    """(tile, split_k) for an M x N x K GEMM on this device; see _tuned_config().
+
+    Overrides: ``NVTE_FLYDSL_HALF_TILE=<BLOCK_M>x<BLOCK_N>`` (each 128 or 256) fixes the tile
+    (unsplit unless ``NVTE_FLYDSL_HALF_SPLITK`` is also set); ``NVTE_FLYDSL_HALF_SPLITK=<n>``
+    fixes the split-K count, with the default tile for it.
+    """
+    tile_spec = os.getenv("NVTE_FLYDSL_HALF_TILE", "")
+    split_spec = os.getenv("NVTE_FLYDSL_HALF_SPLITK", "")
+    if tile_spec:
+        block_m, block_n = (int(d) for d in tile_spec.split("x"))
+        return (block_m, block_n), int(split_spec or 1)
+    if split_spec:
+        return _default_config(m, n, _num_cus(device_index), int(split_spec))
+    return _tuned_config(m, n, k, layout, input_dtype, out_dtype, device_index)
 
 
 def k_loop_constexprs(K):
@@ -1311,6 +1265,8 @@ def _cached_launch(
     use_xcd_remap: bool = True,
     epilogue: str = "DEFAULT",
     pointer_args: bool = False,
+    tile: tuple = (256, 256),
+    split_k: int = 1,
 ):
     return _compile_kernel(
         K_REM,
@@ -1320,7 +1276,98 @@ def _cached_launch(
         use_xcd_remap=use_xcd_remap,
         epilogue=epilogue,
         pointer_args=pointer_args,
+        tile=tile,
+        split_k=split_k,
+        # Transpose reads assemble the 16x16x32 operand layout only.
+        mfma_shape=_MFMA_SHAPE if layout == "TN" else (16, 16, 32),
     )
+
+
+_SPLIT_REDUCE_THREADS = 256
+# Elements per thread; M x N is a multiple of 128 x 128.
+_SPLIT_REDUCE_ELEMS = 4
+
+
+@functools.lru_cache(maxsize=None)
+def _cached_split_reduce_launch(split_k: int, output_dtype: torch.dtype, epilogue: str):
+    """Build the split-K reduction: Out = epilogue(sum of the split_k fp32 planes of WS) over
+    total = M x N elements, the planes added in order. Bias (fp32, N) and Aux (pre-activation,
+    the output dtype) are as for the GEMM kernel. Takes raw device addresses; the unused Bias and
+    Aux may be null."""
+    has_bias = epilogue in ("BIAS", "GELU_AUX_BIAS")
+    has_gelu = epilogue in ("GELU_AUX", "GELU_AUX_BIAS")
+    out_fx = _FX_OUTPUT_TYPES[output_dtype]
+    out_copy = fx.rocdl.BufferCopy32b if output_dtype == torch.float32 else fx.rocdl.BufferCopy16b
+    per_block = _SPLIT_REDUCE_THREADS * _SPLIT_REDUCE_ELEMS
+
+    @flyc.kernel(known_block_size=[_SPLIT_REDUCE_THREADS, 1, 1])
+    def kernel_gemm_split_reduce(
+        WS: fx.Pointer,
+        Out: fx.Pointer,
+        Bias: fx.Pointer,
+        Aux: fx.Pointer,
+        total: fx.Int32,
+        n: fx.Int32,
+    ):
+        def flat_div(ptr, size):
+            view = fx.Tensor(fx.make_view(ptr, fx.make_layout(size, 1)))
+            return fx.logical_divide(
+                fx.rocdl.make_buffer_tensor(view, max_size=True), fx.make_layout(1, 1)
+            )
+
+        f32_atom = fx.make_copy_atom(fx.rocdl.BufferCopy32b(), fx.Float32)
+        out_atom = fx.make_copy_atom(out_copy(), out_fx)
+
+        def load_f32(div, idx):
+            reg = fx.make_rmem_tensor(fx.make_layout(1, 1), fx.Float32)
+            fx.copy(f32_atom, fx.slice(div, (None, fx.Int32(idx))), reg)
+            return fx.memref_load_vec(reg)[0]
+
+        def store_out(div, idx, value):
+            if const_expr(output_dtype != torch.float32):
+                value = value.to(out_fx)
+            reg = fx.make_rmem_tensor(fx.make_layout(1, 1), out_fx)
+            fx.memref_store_vec(Vec.filled(1, value, out_fx), reg)
+            fx.copy(out_atom, reg, fx.slice(div, (None, fx.Int32(idx))))
+
+        ws_div = flat_div(WS, total * split_k)
+        out_div = flat_div(Out, total)
+        if const_expr(has_bias):
+            bias_div = flat_div(Bias, n)
+        if const_expr(has_gelu):
+            aux_div = flat_div(Aux, total)
+
+        # Each pass of a block covers _SPLIT_REDUCE_THREADS consecutive elements.
+        base = fx.Index(fx.block_idx.x) * fx.Index(per_block) + fx.Index(gpu.thread_id("x"))
+        for j in range_constexpr(_SPLIT_REDUCE_ELEMS):
+            idx = base + fx.Index(j * _SPLIT_REDUCE_THREADS)
+            value = load_f32(ws_div, idx)
+            for plane in range_constexpr(split_k - 1):
+                value = value + load_f32(ws_div, idx + fx.Index(plane + 1) * fx.Index(total))
+            if const_expr(has_bias):
+                value = value + load_f32(bias_div, idx % fx.Index(n))
+            if const_expr(has_gelu):
+                store_out(aux_div, idx, value)
+                value = _gelu_tanh(value)
+            store_out(out_div, idx, value)
+
+    @flyc.jit
+    def launch_split_reduce(
+        WS: fx.Pointer,
+        Out: fx.Pointer,
+        Bias: fx.Pointer,
+        Aux: fx.Pointer,
+        total: fx.Int32,
+        n: fx.Int32,
+        stream: fx.Stream = fx.Stream(None),
+    ):
+        kernel_gemm_split_reduce(WS, Out, Bias, Aux, total, n).launch(
+            grid=(total // per_block, 1, 1),
+            block=(_SPLIT_REDUCE_THREADS, 1, 1),
+            stream=stream,
+        )
+
+    return launch_split_reduce
 
 
 def _half_prec_matmul(
@@ -1515,13 +1562,16 @@ def doGemm(
     if C.dtype not in (torch.float16, torch.bfloat16, torch.float32):
         raise FlyDSLUnsupportedError(f"Unsupported {label} output dtype: {C.dtype}")
 
+    tile, split_k = tile_config(
+        M_runtime, N_runtime, K_runtime, layout, input_dtype, C.dtype, A.device.index
+    )
     require_block_tiling(
         M_runtime,
         N_runtime,
         K_runtime,
-        block_m=_BLOCK_M,
-        block_n=_BLOCK_N,
-        block_k=_BLOCK_K,
+        block_m=tile[0],
+        block_n=tile[1],
+        block_k=_BLOCK_K * split_k,
         label=f"{label} GEMM",
     )
     require_launch_size(f"{label} GEMM", ("A", A), ("B", B), ("C", C))
@@ -1560,6 +1610,17 @@ def doGemm(
     elif aux is not None:
         raise ValueError(f"{label} epilogue {epilogue} does not accept an aux tensor")
 
+    if split_k > 1:
+        # Split-K runs as planned: the GEMM into an fp32 workspace, then the reduction.
+        plan = plan_gemm(
+            tuple(A.shape), tuple(B.shape), input_dtype, C.dtype, layout=layout, epilogue=epilogue
+        )
+        with gemm_stream(stream) as stream:
+            launch_planned(
+                plan, A, B, C, bias.contiguous() if needs_bias else None, aux, stream
+            )
+        return
+
     launch = _cached_launch(
         *k_loop_constexprs(K_runtime),
         C.dtype,
@@ -1567,6 +1628,7 @@ def doGemm(
         _MFMA_SUFFIX[input_dtype],
         bool(use_xcd_remap),
         epilogue,
+        tile=tile,
     )
     # Preserve the original validated byte-addressed G2L path. These are
     # metadata-only dtype/flatten views of the already-contiguous row-major
@@ -1613,7 +1675,18 @@ class PlannedGemm:
     addresses), the element types of its pointer arguments, and after the first launch its
     compiled launcher."""
 
-    __slots__ = ("m", "n", "k", "launcher", "pointer_types", "compiled")
+    __slots__ = (
+        "m",
+        "n",
+        "k",
+        "launcher",
+        "pointer_types",
+        "compiled",
+        "split_k",
+        "reduce_launcher",
+        "reduce_pointer_types",
+        "reduce_compiled",
+    )
 
 
 def plan_gemm(a_shape, b_shape, input_dtype, out_dtype, *, layout, epilogue):
@@ -1649,8 +1722,17 @@ def plan_gemm(a_shape, b_shape, input_dtype, out_dtype, *, layout, epilogue):
     if epilogue not in ("DEFAULT", "BIAS", "GELU_AUX", "GELU_AUX_BIAS"):
         raise ValueError(f"Unsupported {label} epilogue: {epilogue}")
     # doGemm's checks
+    tile, split_k = tile_config(
+        m, n, k, layout, input_dtype, out_dtype, torch.cuda.current_device()
+    )
     require_block_tiling(
-        m, n, k, block_m=_BLOCK_M, block_n=_BLOCK_N, block_k=_BLOCK_K, label=f"{label} GEMM"
+        m,
+        n,
+        k,
+        block_m=tile[0],
+        block_n=tile[1],
+        block_k=_BLOCK_K * split_k,
+        label=f"{label} GEMM",
     )
     meta = functools.partial(torch.empty, device="meta")
     require_launch_size(
@@ -1659,21 +1741,37 @@ def plan_gemm(a_shape, b_shape, input_dtype, out_dtype, *, layout, epilogue):
         ("B", meta(b_shape, dtype=input_dtype)),
         ("C", meta((m, n), dtype=out_dtype)),
     )
+    return _make_plan(
+        m, n, k, input_dtype, out_dtype, layout, epilogue, tile, split_k
+    )
 
+
+def _make_plan(m, n, k, input_dtype, out_dtype, layout, epilogue, tile, split_k):
+    """The PlannedGemm for a checked GEMM signature and kernel configuration."""
     plan = PlannedGemm()
     plan.m, plan.n, plan.k = m, n, k
+    plan.split_k = split_k
+    # A split GEMM stores fp32 partials; the reduction applies the epilogue.
+    gemm_dtype = torch.float32 if split_k > 1 else out_dtype
     plan.launcher = _cached_launch(
-        *k_loop_constexprs(k),
-        out_dtype,
+        *k_loop_constexprs(k // split_k),
+        gemm_dtype,
         layout,
         _MFMA_SUFFIX[input_dtype],
         True,
-        epilogue,
+        "DEFAULT" if split_k > 1 else epilogue,
         pointer_args=True,
+        tile=tile,
+        split_k=split_k,
     )
-    c_type = _FX_OUTPUT_TYPES[out_dtype]
-    plan.pointer_types = (fx.Uint8, fx.Uint8, c_type, fx.Float32, c_type)
+    gemm_c_type = _FX_OUTPUT_TYPES[gemm_dtype]
+    plan.pointer_types = (fx.Uint8, fx.Uint8, gemm_c_type, fx.Float32, gemm_c_type)
     plan.compiled = None
+    plan.reduce_launcher = plan.reduce_pointer_types = plan.reduce_compiled = None
+    if split_k > 1:
+        plan.reduce_launcher = _cached_split_reduce_launch(split_k, out_dtype, epilogue)
+        c_type = _FX_OUTPUT_TYPES[out_dtype]
+        plan.reduce_pointer_types = (fx.Float32, c_type, fx.Float32, c_type)
     return plan
 
 
@@ -1685,6 +1783,9 @@ def launch_planned(plan, a, b, C, bias, aux, stream):
     vector of plan.n elements or None; all on one device. Launches on the raw stream handle
     `stream`, which must be that device's current stream.
     """
+    if plan.split_k > 1:
+        _launch_planned_split(plan, a, b, C, bias, aux, stream)
+        return
     ptrs = (
         a.data_ptr(),
         b.data_ptr(),
@@ -1700,4 +1801,32 @@ def launch_planned(plan, a, b, C, bias, aux, stream):
     args = [flyc.from_c_void_p(t, p) for t, p in zip(plan.pointer_types, ptrs)]
     plan.compiled = launch_compiled(
         plan.launcher, plan.pointer_types, *args, plan.m, plan.n, plan.k, stream
+    )
+
+
+def _launch_planned_split(plan, a, b, C, bias, aux, stream):
+    """launch_planned() for a split-K plan: the GEMM into a fresh fp32 workspace of split_k
+    M x N planes, then the reduction into C (and aux)."""
+    total = plan.m * plan.n
+    ws = torch.empty(plan.split_k * total, dtype=torch.float32, device=a.device)
+    if isinstance(stream, torch.cuda.Stream) and stream != torch.cuda.current_stream(a.device):
+        ws.record_stream(stream)
+    gemm_ptrs = (a.data_ptr(), b.data_ptr(), ws.data_ptr(), 0, 0)
+    reduce_ptrs = (
+        ws.data_ptr(),
+        C.data_ptr(),
+        0 if bias is None else bias.data_ptr(),
+        0 if aux is None else aux.data_ptr(),
+    )
+    if plan.compiled is not None:
+        plan.compiled(*gemm_ptrs, plan.m, plan.n, plan.k, stream)
+        plan.reduce_compiled(*reduce_ptrs, total, plan.n, stream)
+        return
+    args = [flyc.from_c_void_p(t, p) for t, p in zip(plan.pointer_types, gemm_ptrs)]
+    plan.compiled = launch_compiled(
+        plan.launcher, plan.pointer_types, *args, plan.m, plan.n, plan.k, stream
+    )
+    args = [flyc.from_c_void_p(t, p) for t, p in zip(plan.reduce_pointer_types, reduce_ptrs)]
+    plan.reduce_compiled = launch_compiled(
+        plan.reduce_launcher, plan.reduce_pointer_types, *args, total, plan.n, stream
     )
