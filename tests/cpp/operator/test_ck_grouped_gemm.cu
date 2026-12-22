@@ -7,6 +7,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <functional>
 #include <iostream>
 #include <string>
@@ -380,6 +381,34 @@ std::string capture_stderr(const std::function<void()>& fn) {
   return captured;
 }
 
+// Sets an environment variable while it lives and restores its previous value (or unsets it)
+// on destruction, so a test cannot leak the setting into later tests in the same binary.
+class ScopedEnv {
+ public:
+  ScopedEnv(const char* name, const char* value) : name_(name) {
+    const char* prev = std::getenv(name);
+    had_prev_ = prev != nullptr;
+    if (had_prev_) {
+      prev_ = prev;
+    }
+    setenv(name, value, 1);
+  }
+  ~ScopedEnv() {
+    if (had_prev_) {
+      setenv(name_.c_str(), prev_.c_str(), 1);
+    } else {
+      unsetenv(name_.c_str());
+    }
+  }
+  ScopedEnv(const ScopedEnv&) = delete;
+  ScopedEnv& operator=(const ScopedEnv&) = delete;
+
+ private:
+  std::string name_;
+  std::string prev_;
+  bool had_prev_;
+};
+
 // Busy-waits for `ticks` clock64() cycles, capped at max_iters iterations.
 __global__ void spin_kernel(long long ticks, long long max_iters) {
   const long long start = clock64();
@@ -642,8 +671,8 @@ INSTANTIATE_TEST_SUITE_P(OperatorTest, GroupedGEMMTestSuite,
 // Queue several grouped GEMMs behind a long-running kernel, check the host did not block, then
 // check every call's result.
 TEST(CKGroupedGemmKargsTest, NonBlockingWithCallsInFlight) {
-  setenv("NVTE_USE_CK_GROUPED_GEMM", "1", 1);
-  setenv("NVTE_CUTLASS_GROUPED_GEMM_WARN_FALLBACK", "1", 1);
+  const ScopedEnv use_ck("NVTE_USE_CK_GROUPED_GEMM", "1");
+  const ScopedEnv warn_fallback("NVTE_CUTLASS_GROUPED_GEMM_WARN_FALLBACK", "1");
 
   cudaDeviceProp prop;
   (void)cudaGetDeviceProperties(&prop, 0);

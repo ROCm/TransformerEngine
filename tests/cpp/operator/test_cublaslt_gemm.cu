@@ -2137,6 +2137,38 @@ INSTANTIATE_TEST_SUITE_P(
         HkEpilogueParams{"SplitKAlphaAccumulate", 768, 4096, 1024, kTN, false, false, 0.5f, 1.0f, false}),
     [](const testing::TestParamInfo<HkEpilogueParams>& info) { return std::string(info.param.name); });
 
+namespace {
+
+// Sets an environment variable while it lives and restores its previous value (or unsets it)
+// on destruction, so a test cannot leak the setting into later tests in the same binary.
+class ScopedEnv {
+ public:
+  ScopedEnv(const char* name, const char* value) : name_(name) {
+    const char* prev = std::getenv(name);
+    had_prev_ = prev != nullptr;
+    if (had_prev_) {
+      prev_ = prev;
+    }
+    setenv(name, value, 1);
+  }
+  ~ScopedEnv() {
+    if (had_prev_) {
+      setenv(name_.c_str(), prev_.c_str(), 1);
+    } else {
+      unsetenv(name_.c_str());
+    }
+  }
+  ScopedEnv(const ScopedEnv&) = delete;
+  ScopedEnv& operator=(const ScopedEnv&) = delete;
+
+ private:
+  std::string name_;
+  std::string prev_;
+  bool had_prev_;
+};
+
+}  // namespace
+
 // FP32 GEMMs with a bias epilogue through hipBLASLt. hipBLASLt has no algorithm for some of them
 // (e.g. bias grad on gfx1250), in which case TE runs the GEMM without the epilogue and applies the
 // bias or computes the bias grad separately.
@@ -2150,7 +2182,7 @@ struct HipblasltBiasParams {
 void performHipblasltBiasTest(const HipblasltBiasParams& p) {
   cudaDeviceProp prop;
   (void)cudaGetDeviceProperties(&prop, 0);
-  setenv("NVTE_ROCM_USE_HIPBLASLT", "1", 1);
+  const ScopedEnv use_hipblaslt("NVTE_ROCM_USE_HIPBLASLT", "1");
   const TestParams params = {p.m, p.k, p.n, false, false, p.layout.first, p.layout.second,
                              NVTEScalingMode::NVTE_DELAYED_TENSOR_SCALING, true};
   Tensor A("A", params.transa ? TShape{p.m, p.k} : TShape{p.k, p.m}, DType::kFloat32);
