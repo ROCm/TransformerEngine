@@ -2137,4 +2137,87 @@ INSTANTIATE_TEST_SUITE_P(
         HkEpilogueParams{"SplitKAlphaAccumulate", 768, 4096, 1024, kTN, false, false, 0.5f, 1.0f, false}),
     [](const testing::TestParamInfo<HkEpilogueParams>& info) { return std::string(info.param.name); });
 
+// FP32 GEMMs with a bias epilogue through hipBLASLt. hipBLASLt has no algorithm for some of them
+// (e.g. bias grad on gfx1250), in which case TE runs the GEMM without the epilogue and applies the
+// bias or computes the bias grad separately.
+struct HipblasltBiasParams {
+  const char* name;
+  size_t m, k, n;
+  Layout layout;
+  bool grad;
+};
+
+void performHipblasltBiasTest(const HipblasltBiasParams& p) {
+  cudaDeviceProp prop;
+  (void)cudaGetDeviceProperties(&prop, 0);
+  setenv("NVTE_ROCM_USE_HIPBLASLT", "1", 1);
+  const TestParams params = {p.m, p.k, p.n, false, false, p.layout.first, p.layout.second,
+                             NVTEScalingMode::NVTE_DELAYED_TENSOR_SCALING, true};
+  Tensor A("A", params.transa ? TShape{p.m, p.k} : TShape{p.k, p.m}, DType::kFloat32);
+  Tensor B("B", params.transb ? TShape{p.k, p.n} : TShape{p.n, p.k}, DType::kFloat32);
+  Tensor D("D", TShape{p.n, p.m}, DType::kFloat32);
+  Tensor product("product", TShape{p.n, p.m}, DType::kFloat32);
+  // The bias is an input of length m in the forward GEMM; with grad it is the output
+  // bias_grad[j] = sum_k op(B)[k, j] of length n.
+  Tensor bias("bias", TShape{p.grad ? p.n : p.m}, DType::kFloat32);
+  Tensor gelu_aux;
+  Tensor Workspace("Workspace", TShape{134'217'728}, DType::kByte);
+  fillUniform(&A);
+  fillUniform(&B);
+  if (!p.grad) {
+    fillUniform(&bias);
+  }
+
+  run_reference<fp32, fp32, fp32, fp32, fp32>(params, A, B, nullptr, product, product, nullptr);
+  product.to_cpu();
+  std::vector<fp32> ref_d(p.m * p.n);
+  for (size_t j = 0; j < p.n; ++j) {
+    for (size_t i = 0; i < p.m; ++i) {
+      const float b = p.grad ? 0.0f : bias.rowwise_cpu_dptr<fp32>()[i];
+      ref_d[j * p.m + i] = product.rowwise_cpu_dptr<fp32>()[j * p.m + i] + b;
+    }
+  }
+
+  nvte_cublas_gemm_scaled(A.data(), B.data(), D.data(), bias.data(), gelu_aux.data(),
+                          params.transa, params.transb, p.grad, Workspace.data(), 1.0f, 0.0f,
+                          false, prop.multiProcessorCount, 0);
+  D.to_cpu();
+  (void)cudaDeviceSynchronize();
+  auto err = cudaGetLastError();
+  ASSERT_EQ(err, cudaSuccess) << cudaGetErrorString(err);
+
+  auto [atol, rtol] = getTestTolerances(DType::kFloat32, false, false);
+  compareResults("D", D, ref_d.data(), true, atol, rtol);
+  if (p.grad) {
+    std::vector<fp32> ref_bias_grad(p.n);
+    for (size_t j = 0; j < p.n; ++j) {
+      double sum = 0.0;
+      for (size_t kk = 0; kk < p.k; ++kk) {
+        const size_t idx = params.transb ? kk * p.n + j : j * p.k + kk;
+        sum += B.rowwise_cpu_dptr<fp32>()[idx];
+      }
+      ref_bias_grad[j] = static_cast<fp32>(sum);
+    }
+    bias.to_cpu();
+    compareResults("bias_grad", bias, ref_bias_grad.data(), true, atol, rtol);
+  }
+}
+
+class HipblasltBiasGEMMTestSuite : public ::testing::TestWithParam<HipblasltBiasParams> {};
+
+TEST_P(HipblasltBiasGEMMTestSuite, Testfp32xfp32) {
+  performHipblasltBiasTest(GetParam());
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    OperatorTest, HipblasltBiasGEMMTestSuite,
+    ::testing::Values(
+        HipblasltBiasParams{"BiasGrad_NT", 520, 200, 1000, kNT, true},
+        HipblasltBiasParams{"BiasGrad_NN", 520, 200, 1000, kNN, true},
+        HipblasltBiasParams{"Bias_TN", 520, 200, 1000, kTN, false},
+        HipblasltBiasParams{"Bias_NN", 520, 200, 1000, kNN, false}),
+    [](const testing::TestParamInfo<HipblasltBiasParams>& info) {
+      return std::string(info.param.name);
+    });
+
 #endif  // __HIP_PLATFORM_AMD__

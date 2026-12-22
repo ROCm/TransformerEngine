@@ -4,8 +4,10 @@
  * License for AMD contributions = MIT. See LICENSE for more information
  ************************************************************************/
 
+#include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <functional>
 #include <iostream>
 #include <string>
 #include <utility>
@@ -339,6 +341,52 @@ std::pair<double, double> getTestTolerances(const DType type, bool use_fp8, bool
   return {atol, rtol};
 }
 
+// Runs fn with stderr redirected to a temp file and returns what was written. stderr is restored
+// even if fn throws, and the captured text is echoed so it stays in the test log.
+std::string capture_stderr(const std::function<void()>& fn) {
+  std::fflush(stderr);
+  std::cerr.flush();
+  const int saved_stderr_fd = dup(fileno(stderr));
+  std::FILE* captured_file = std::tmpfile();
+  NVTE_CHECK(captured_file != nullptr, "Failed to create temp file for stderr capture");
+  dup2(fileno(captured_file), fileno(stderr));
+
+  std::string exception_msg;
+  try {
+    fn();
+  } catch (const std::exception& e) {
+    exception_msg = e.what();
+  } catch (...) {
+    exception_msg = "unknown exception";
+  }
+
+  std::cerr.flush();
+  std::fflush(stderr);
+  dup2(saved_stderr_fd, fileno(stderr));
+  close(saved_stderr_fd);
+
+  std::string captured;
+  std::rewind(captured_file);
+  char rdbuf[4096];
+  size_t nread;
+  while ((nread = std::fread(rdbuf, 1, sizeof(rdbuf), captured_file)) > 0) {
+    captured.append(rdbuf, nread);
+  }
+  std::fclose(captured_file);
+  if (!captured.empty()) {
+    std::cerr << captured;
+  }
+  NVTE_CHECK(exception_msg.empty(), "Grouped GEMM threw: ", exception_msg, "\n", captured);
+  return captured;
+}
+
+// Busy-waits for `ticks` clock64() cycles, capped at max_iters iterations.
+__global__ void spin_kernel(long long ticks, long long max_iters) {
+  const long long start = clock64();
+  for (long long i = 0; i < max_iters && clock64() - start < ticks; ++i) {
+  }
+}
+
 }  // namespace
 
 struct GroupedGemmCase {
@@ -578,6 +626,9 @@ static const std::vector<GroupedGemmCase> kGroupedGemmCases = {
     {"TN_noaccum", 256, 128, 256, true, false, false},
     {"NT_accum_384x256x512", 384, 256, 512, false, true, true},
     {"TN_noaccum_384x256x512", 384, 256, 512, true, false, false},
+    // K >= 384 runs the pipeline's hot loop (3+ K tiles of 128).
+    {"TN_noaccum_512x1536x1024", 512, 1536, 1024, true, false, false},
+    {"NN_noaccum_512x1536x1024", 512, 1536, 1024, false, false, false},
 };
 
 INSTANTIATE_TEST_SUITE_P(OperatorTest, GroupedGEMMTestSuite,
@@ -585,5 +636,133 @@ INSTANTIATE_TEST_SUITE_P(OperatorTest, GroupedGEMMTestSuite,
                          [](const testing::TestParamInfo<GroupedGEMMTestSuite::ParamType>& info) {
                            return std::string(info.param.label);
                          });
+
+// CK copies its kernel arguments from host memory before every launch. That copy must not wait
+// for the GPU, and a staging buffer must not be reused while a queued copy still reads it.
+// Queue several grouped GEMMs behind a long-running kernel, check the host did not block, then
+// check every call's result.
+TEST(CKGroupedGemmKargsTest, NonBlockingWithCallsInFlight) {
+  setenv("NVTE_USE_CK_GROUPED_GEMM", "1", 1);
+  setenv("NVTE_CUTLASS_GROUPED_GEMM_WARN_FALLBACK", "1", 1);
+
+  cudaDeviceProp prop;
+  (void)cudaGetDeviceProperties(&prop, 0);
+
+  constexpr size_t m = 256, k = 256, n = 256;
+  const std::vector<int> group_counts = {2, 5, 8, 3, 12, 4};
+  const size_t num_calls = group_counts.size();
+
+  TestParams gp{};
+  gp.m = m;
+  gp.k = k;
+  gp.n = n;
+  gp.transa = true;
+  gp.transb = false;
+  gp.scaling_mode = NVTEScalingMode::NVTE_DELAYED_TENSOR_SCALING;
+
+  std::vector<std::vector<Tensor>> A(num_calls), B(num_calls), D(num_calls), Ref(num_calls);
+  std::vector<std::vector<Tensor>> empty_bias(num_calls), empty_gelu(num_calls);
+  std::vector<std::vector<NVTETensor>> A_ptrs(num_calls), B_ptrs(num_calls), D_ptrs(num_calls);
+  std::vector<std::vector<NVTETensor>> bias_ptrs(num_calls), gelu_ptrs(num_calls);
+  for (size_t c = 0; c < num_calls; ++c) {
+    const int groups = group_counts[c];
+    A[c].reserve(groups);
+    B[c].reserve(groups);
+    D[c].reserve(groups);
+    Ref[c].reserve(groups);
+    empty_bias[c].resize(groups);
+    empty_gelu[c].resize(groups);
+    for (int g = 0; g < groups; ++g) {
+      const std::string id = std::to_string(c) + "_" + std::to_string(g);
+      A[c].emplace_back("kA" + id, TShape{m, k}, DType::kBFloat16);
+      B[c].emplace_back("kB" + id, TShape{n, k}, DType::kBFloat16);
+      D[c].emplace_back("kD" + id, TShape{n, m}, DType::kBFloat16);
+      Ref[c].emplace_back("kRef" + id, TShape{n, m}, DType::kFloat32);
+      fillUniform(&A[c][g]);
+      fillUniform(&B[c][g]);
+      run_reference<bf16, bf16, bf16, bf16, fp32>(gp, A[c][g], B[c][g], nullptr, D[c][g],
+                                                  Ref[c][g], nullptr);
+      A_ptrs[c].push_back(A[c][g].data());
+      B_ptrs[c].push_back(B[c][g].data());
+      D_ptrs[c].push_back(D[c][g].data());
+      bias_ptrs[c].push_back(empty_bias[c][g].data());
+      gelu_ptrs[c].push_back(empty_gelu[c][g].data());
+    }
+  }
+
+  const int num_streams = nvte_get_num_compute_streams();
+  std::vector<Tensor> workspaces;
+  std::vector<NVTETensor> workspace_ptrs(num_streams);
+  workspaces.reserve(num_streams);
+  for (int s = 0; s < num_streams; ++s) {
+    workspaces.emplace_back("kws" + std::to_string(s), TShape{67'108'864}, DType::kByte);
+    workspace_ptrs[s] = workspaces[s].data();
+  }
+
+  cudaEvent_t spin_start, spin_end;
+  NVTE_CHECK_CUDA(cudaEventCreate(&spin_start));
+  NVTE_CHECK_CUDA(cudaEventCreate(&spin_end));
+
+  // Calibrate clock64() against events, then spin for ~300 ms.
+  constexpr long long kMaxIters = 1LL << 40;
+  constexpr long long kCalibrationTicks = 1LL << 24;
+  NVTE_CHECK_CUDA(cudaEventRecord(spin_start, 0));
+  spin_kernel<<<1, 1, 0, 0>>>(kCalibrationTicks, kMaxIters);
+  NVTE_CHECK_CUDA(cudaEventRecord(spin_end, 0));
+  NVTE_CHECK_CUDA(cudaEventSynchronize(spin_end));
+  float calibration_ms = 0;
+  NVTE_CHECK_CUDA(cudaEventElapsedTime(&calibration_ms, spin_start, spin_end));
+  ASSERT_GT(calibration_ms, 0.0f);
+  const long long spin_ticks = static_cast<long long>(300.0 / calibration_ms * kCalibrationTicks);
+
+  auto enqueue_all = [&]() {
+    NVTE_CHECK_CUDA(cudaEventRecord(spin_start, 0));
+    spin_kernel<<<1, 1, 0, 0>>>(spin_ticks, kMaxIters);
+    NVTE_CHECK_CUDA(cudaGetLastError());
+    NVTE_CHECK_CUDA(cudaEventRecord(spin_end, 0));
+    const auto t0 = std::chrono::steady_clock::now();
+    for (size_t c = 0; c < num_calls; ++c) {
+      nvte_multi_tensor_gemm(A_ptrs[c].data(), B_ptrs[c].data(), D_ptrs[c].data(),
+                             bias_ptrs[c].data(), gelu_ptrs[c].data(), group_counts[c],
+                             gp.transa, gp.transb, /*grad=*/false, workspace_ptrs.data(),
+                             /*accumulate=*/false, /*use_split_accumulator=*/false,
+                             prop.multiProcessorCount, 0);
+    }
+    const auto t1 = std::chrono::steady_clock::now();
+    NVTE_CHECK_CUDA(cudaDeviceSynchronize());
+    return std::chrono::duration<double, std::milli>(t1 - t0).count();
+  };
+
+  // The first pass allocates the staging buffers; the second runs in steady state.
+  double host_ms = 0;
+  const std::string captured = capture_stderr([&]() {
+    enqueue_all();
+    host_ms = enqueue_all();
+  });
+  ASSERT_EQ(captured.find("Fallback to cuBLAS grouped GEMM"), std::string::npos) << captured;
+
+  float spin_ms = 0;
+  NVTE_CHECK_CUDA(cudaEventElapsedTime(&spin_ms, spin_start, spin_end));
+  NVTE_CHECK_CUDA(cudaEventDestroy(spin_start));
+  NVTE_CHECK_CUDA(cudaEventDestroy(spin_end));
+  EXPECT_LT(host_ms, 0.5 * spin_ms)
+      << "Enqueueing " << num_calls << " grouped GEMMs took " << host_ms
+      << " ms on the host while the GPU was busy for " << spin_ms << " ms";
+
+  auto [atol, rtol] = getTestTolerances(DType::kBFloat16, false, false);
+  for (size_t c = 0; c < num_calls; ++c) {
+    for (int g = 0; g < group_counts[c]; ++g) {
+      D[c][g].to_cpu();
+      Ref[c][g].to_cpu();
+      const float* prod = Ref[c][g].rowwise_cpu_dptr<float>();
+      std::vector<bf16> expected(m * n);
+      for (size_t e = 0; e < m * n; ++e) {
+        expected[e] = static_cast<bf16>(prod[e]);
+      }
+      compareResults("call" + std::to_string(c) + "_D" + std::to_string(g), D[c][g],
+                     expected.data(), true, atol, rtol);
+    }
+  }
+}
 
 #endif  // __HIP_PLATFORM_AMD__
