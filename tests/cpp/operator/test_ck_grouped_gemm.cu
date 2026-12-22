@@ -658,6 +658,9 @@ static const std::vector<GroupedGemmCase> kGroupedGemmCases = {
     // K >= 384 runs the pipeline's hot loop (3+ K tiles of 128).
     {"TN_noaccum_512x1536x1024", 512, 1536, 1024, true, false, false},
     {"NN_noaccum_512x1536x1024", 512, 1536, 1024, false, false, false},
+    // The same hot loop at a size the emulated gfx1250 CI run (ci/rocjitsu.sh) can afford.
+    {"TN_noaccum_128x512x128", 128, 512, 128, true, false, false},
+    {"NN_noaccum_128x512x128", 128, 512, 128, false, false, false},
 };
 
 INSTANTIATE_TEST_SUITE_P(OperatorTest, GroupedGEMMTestSuite,

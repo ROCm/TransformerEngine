@@ -789,6 +789,15 @@ static std::vector<CaseConfig> make_cases() {
       CaseConfig{512, 1000, 1024, 4, kTN, kFP8FP8, true, false, {0, 72, 136, 304}},
       // CK takes no K tail (K % 128 != 0); the grouped GEMM falls back.
       CaseConfig{512, 1024, 160, 2, kTN, kFP8FP8, true, false, {}, true},
+      // The swizzled, accumulate, split and K-tail cases above at a size the emulated gfx1250 CI
+      // run (ci/rocjitsu.sh) can afford. It selects them by their M256_ and M128_ names.
+      CaseConfig{256, 256, 256, 2, kNN, kFP8FP8, true},
+      CaseConfig{256, 256, 256, 2, kNT, kFP8FP8, true},
+      CaseConfig{256, 256, 256, 2, kTN, kFP8FP8, true},
+      CaseConfig{256, 256, 256, 2, kNT, kFP8FP8, true, true, {}, true},
+      CaseConfig{256, 200, 256, 4, kTN, kFP8FP8, false, false, {0, 40, 72, 144}},
+      CaseConfig{256, 200, 256, 4, kTN, kFP8FP8, true, false, {0, 40, 72, 144}},
+      CaseConfig{128, 256, 160, 2, kTN, kFP8FP8, true, false, {}, true},
   };
 
   std::vector<CaseConfig> cases;
