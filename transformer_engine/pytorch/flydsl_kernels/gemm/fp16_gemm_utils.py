@@ -14,10 +14,9 @@ core selects its own MFMA opcode. The module keeps its historical
 
 import flydsl.expr as fx
 from flydsl._mlir import ir
-from flydsl._mlir.dialects import llvm as _llvm, vector
+from flydsl._mlir.dialects import llvm as _llvm, rocdl as _rocdl, vector
 from flydsl.expr import range_constexpr
 from flydsl.expr.typing import Vector as Vec
-from flydsl.expr.utils.arith import _to_raw as as_mlir_value
 
 # Dtype-independent primitives live in the shared module; re-export them so the
 # GEMM kernels can keep importing them from this per-dtype module unchanged.
@@ -42,6 +41,19 @@ def make_byte_buffer_tensor(arg):
     BF16, and FP32 all share this maker.
     """
     return fx.rocdl.make_buffer_tensor(arg, max_size=False)
+
+
+def swizzle_tr(row, col_in_bytes):
+    """XOR swizzle of a transpose-read [K64, X64] slice (128-byte rows); self-inverse.
+
+    Returns (row, swizzled byte column): the 32-byte column chunk is XORed with row bits 1
+    and 3. Each LDS cycle of a ``ds_read_b64_tr_b16`` serves rows k..k+3 and k+8..k+11, 32
+    bytes each; with 64 4-byte banks, rows k and k+2 (and k+8, k+10) would otherwise hit the
+    same banks. Bits 0 and 2 are left out, so rows k+1 (the other 128 bytes of the banks) and
+    k+4 (the second read of the pair) keep the chunk: row k+4 sits at a constant 0x200 offset.
+    """
+    key = (row // 2) % 2 + ((row // 8) % 2) * 2
+    return row, col_in_bytes ^ (key * 32)
 
 
 def compute_global_transpose_swizzle(
@@ -71,7 +83,7 @@ def compute_global_transpose_swizzle(
 
         # XOR swizzle is self-inverse for this layout. Map the physical LDS
         # chunk back to its logical K/X-byte source coordinate.
-        logical_k, logical_x_bytes = swizzle_128(physical_k, col_bytes)
+        logical_k, logical_x_bytes = swizzle_tr(physical_k, col_bytes)
         offsets.append(logical_k * leading_dim_bytes + slice_idx * 64 * 2 + logical_x_bytes)
     return offsets
 
@@ -150,34 +162,26 @@ class S2RLoader:
         immediate_offset=0,
     ):
         """Issue one gfx950 ``ds_read_b64_tr_b16`` and return i32x2."""
-        if immediate_offset == 0:
-            asm = "ds_read_b64_tr_b16 $0, $1 offset:0\n"
-        elif immediate_offset == 0x1000:
-            asm = "ds_read_b64_tr_b16 $0, $1 offset:4096\n"
-        else:
+        # The DS instruction offset is an unsigned 16-bit byte count.
+        if not 0 <= immediate_offset < 0x10000 or immediate_offset % 8:
             raise ValueError(
-                "ds_read_b64_tr_b16 supports immediate offsets 0 and 0x1000, "
+                "ds_read_b64_tr_b16 supports 8-byte aligned immediate offsets below 0x10000, "
                 f"got {immediate_offset:#x}"
             )
-
-        base_i32 = fx.Int32(fx.ptrtoint(lds_src.ptr))
-        addr_i32 = base_i32 + fx.Int32(byte_offset)
-        raw_type = ir.VectorType.get(
-            [2],
-            ir.IntegerType.get_signless(32),
-        )
-        raw = _llvm.inline_asm(
-            raw_type,
-            [as_mlir_value(addr_i32)],
-            asm,
-            "=v,v,~{memory}",
-            has_side_effects=True,
-        )
-        return Vec(
-            vector.BitCastOp(raw_type, raw).result,
-            (2,),
-            fx.Int32,
-        )
+        # The ROCDL intrinsic (not inline asm) lets LLVM see the LDS read, so the waitcnt
+        # inserter orders every use of the result after the data lands. The pointer is derived
+        # from the LDS buffer (no inttoptr), so LLVM can tell the read from in-flight DMA writes to
+        # other buffers and does not wait for them. The immediate offset is a constant GEP, which
+        # LLVM folds into the instruction's offset field.
+        ptr = fx.to_llvm_ptr(fx.add_offset(lds_src.ptr, fx.make_int_tuple(byte_offset)))
+        ptr_type = ptr.type
+        if immediate_offset:
+            i8 = ir.IntegerType.get_signless(8)
+            ptr = _llvm.GEPOp(ptr_type, ptr, [], [immediate_offset], i8, None).result
+        raw_type = ir.VectorType.get([4], ir.IntegerType.get_signless(16))
+        raw = _rocdl.ds_read_tr16_b64(raw_type, ptr)
+        i32x2 = ir.VectorType.get([2], ir.IntegerType.get_signless(32))
+        return Vec(vector.BitCastOp(i32x2, raw).result, (2,), fx.Int32)
 
     def load_one_transpose(
         self,

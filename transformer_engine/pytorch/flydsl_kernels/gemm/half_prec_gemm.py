@@ -10,7 +10,7 @@ opcode is selected at compile time via ``mfma_suffix``, so each (dtype,
 output, layout) combination still compiles to its own cached binary with no
 runtime dtype branch.
 
-K is a runtime argument; binaries are compiled per K64-tile parity, not per K.
+K is a runtime argument; binaries are compiled per K-tile parity, not per K.
 
 All supported layouts share the same generator while compiling to separate
 cached binaries:
@@ -61,6 +61,7 @@ from .fp16_gemm_utils import (
     divmod,
     make_byte_buffer_tensor,
     swizzle_128,
+    swizzle_tr,
     xcd_swizzle,
     barrier,
 )
@@ -86,17 +87,20 @@ def _gelu_tanh(x):
     return half_f32 * x * (numerator * (one_f32 / denom))
 
 
-_BLOCK_K = 64
-BLOCK_K = _BLOCK_K
+# LDS stages each operand K tile as K64 slabs: 128-byte rows of 16-bit values, XOR-swizzled.
+SLAB_K = 64
+# BLOCK_K choices, and the LDS bytes per CTA that bound them: two pages of (BLOCK_M + BLOCK_N) x
+# BLOCK_K 16-bit values must fit.
+_BLOCK_KS = (64, 128)
+_LDS_BYTES = 160 << 10
 
 NUM_THREADS = 256
 WARP_SIZE = 64
 NUM_WAVES = NUM_THREADS // WARP_SIZE
 
-# K64 tiles per runtime K-loop iteration (one per LDS page).
+# K tiles per runtime K-loop iteration (one per LDS page).
 K_LOOP_BODY = 2
 
-assert BLOCK_K == 64
 # DO NOT CHANGE THE FOLLOWING LINE.
 assert NUM_THREADS == 256
 
@@ -254,10 +258,22 @@ def _ring_schedule(
     }
 
 
+def _lds_fits(tile):
+    """Whether two LDS pages of a (BLOCK_M, BLOCK_N, BLOCK_K) tile's 16-bit operands fit."""
+    return 2 * (tile[0] + tile[1]) * tile[2] * 2 <= _LDS_BYTES
+
+
+class _LdsView:
+    """LDS bytes at a constant offset into an LDS array, addressed like it through ``.ptr``."""
+
+    def __init__(self, base, offset):
+        self.ptr = fx.add_offset(base.ptr, fx.make_int_tuple(offset))
+
+
 def _kernel_schedule(tile, mfma_shape, layout):
     """K-loop schedule of one kernel specialization (see _ring_schedule)."""
     mfma_m, mfma_n, mfma_k = mfma_shape
-    k_steps = _BLOCK_K // mfma_k
+    k_steps = tile[2] // mfma_k
     # Per K-step a wave reads one fragment per 16 rows of each operand half it covers: a 64-row
     # subtile of each 128-row half-page.
     n_a = tile[0] // 128 * (64 // mfma_m)
@@ -279,7 +295,7 @@ def _kernel_schedule(tile, mfma_shape, layout):
         frag_dsrd,
         -(-_LDS_READ_CYCLES // mfma_cycles),
         -(-tile_read_bytes // (_LDS_BYTES_PER_CYCLE * mfma_cycles)),
-        (tile[0] + tile[1]) * _BLOCK_K * 2 // (NUM_THREADS * 16),
+        (tile[0] + tile[1]) * tile[2] * 2 // (NUM_THREADS * 16),
         n_a * n_b,
         64 // mfma_m,
     )
@@ -292,7 +308,7 @@ def _compile_kernel(
     use_xcd_remap: bool = True,
     epilogue: str = "DEFAULT",
     pointer_args: bool = False,
-    tile: tuple = (256, 256),
+    tile: tuple = (256, 256, 64),
     split_k: int = 1,
     mfma_shape: tuple = (16, 16, 32),
 ):
@@ -301,9 +317,10 @@ def _compile_kernel(
     ``mfma_shape`` (M, N, K) and ``mfma_suffix`` select the
     ``v_mfma_f32_{M}x{N}x{K}_{f16,bf16}`` opcode; the K-loop schedule is generated
     from the tile and MFMA geometry (see ``_ring_schedule``).
-    ``K_REM`` is the K64 tile count mod ``K_LOOP_BODY``; runtime K must contain
-    at least four K64 tiles. Runtime M/N are expected to be exact multiples of
-    ``BLOCK_M``/``BLOCK_N``; the kernel has no edge masks.
+    ``tile`` is (BLOCK_M, BLOCK_N, BLOCK_K). ``K_REM`` is the K-tile count mod
+    ``K_LOOP_BODY``; runtime K must contain at least four K tiles. Runtime M/N
+    are expected to be exact multiples of ``BLOCK_M``/``BLOCK_N``; the kernel
+    has no edge masks.
 
     ``epilogue`` selects the fused post-GEMM stages, resolved at compile time
     so the store loop stays branch-free:
@@ -338,12 +355,17 @@ def _compile_kernel(
     b_transpose_read = layout in ("NN", "NT")
     has_normal_read = not (a_transpose_read and b_transpose_read)
 
-    BLOCK_M, BLOCK_N = tile
-    BLOCK_K = _BLOCK_K
-    if BLOCK_M not in (128, 256) or BLOCK_N not in (128, 256):
-        raise ValueError(f"Unsupported half-precision tile: {BLOCK_M}x{BLOCK_N}")
-    # Operands are staged as 128-row LDS half-pages; a tile has one or two per operand, and each
-    # wave owns one 64x64 subtile per (A half-page, B half-page) pair.
+    BLOCK_M, BLOCK_N, BLOCK_K = tile
+    if (
+        BLOCK_M not in (128, 256)
+        or BLOCK_N not in (128, 256)
+        or BLOCK_K not in _BLOCK_KS
+        or not _lds_fits(tile)
+    ):
+        raise ValueError(f"Unsupported half-precision tile: {BLOCK_M}x{BLOCK_N}x{BLOCK_K}")
+    # Operands are staged as 128-row LDS half-pages, each BLOCK_K / SLAB_K K64 slabs; a tile has
+    # one or two per operand, and each wave owns one 64x64 subtile per (A half-page, B
+    # half-page) pair.
     HALF_ROWS = 128
     M_HALVES = BLOCK_M // HALF_ROWS
     N_HALVES = BLOCK_N // HALF_ROWS
@@ -362,6 +384,7 @@ def _compile_kernel(
     if (a_transpose_read or b_transpose_read) and tuple(mfma_shape) != (16, 16, 32):
         raise ValueError(f"{layout} supports only the 16x16x32 MFMA, got {mfma_shape}")
     K_STEPS = BLOCK_K // MFMA_K
+    KSTEPS_PER_SLAB = SLAB_K // MFMA_K
     # fp32 accumulator values per lane of one MFMA.
     ACC_REGS = MFMA_M * MFMA_N // WARP_SIZE
 
@@ -390,9 +413,11 @@ def _compile_kernel(
 
     assert K_REM in range(K_LOOP_BODY), f"K_REM must be in [0, {K_LOOP_BODY}), got {K_REM}"
 
-    LDS_ELEMS_HALF = HALF_ROWS * BLOCK_K
-    LDS_BYTES_HALF = LDS_ELEMS_HALF * ELEM_BYTES
-    LOAD_PASSES_HALF = LDS_BYTES_HALF // (NUM_THREADS * VEC_BYTES)
+    K_SLABS = BLOCK_K // SLAB_K
+    SLAB_BYTES = HALF_ROWS * SLAB_K * ELEM_BYTES
+    LDS_BYTES_HALF = K_SLABS * SLAB_BYTES
+    # Global->LDS passes (16 bytes per thread) per slab.
+    LOAD_PASSES_SLAB = SLAB_BYTES // (NUM_THREADS * VEC_BYTES)
 
     # Resolve layout-specific global addressing before capture.
 
@@ -445,8 +470,8 @@ def _compile_kernel(
             ) + k_base * fx.Index(ELEM_BYTES)
 
     # Resolve global staging maps before FlyDSL captures ``kernel_gemm``.
-    # Half-precision uses K64, so each transpose-read half-page is two independent
-    # [K64, X64] slices with 128-byte physical rows.
+    # Offsets are per K64 slab: each transpose-read slab is two independent [K64, X64] slices
+    # with 128-byte physical rows.
     if a_transpose_read:
 
         def _a_global_offsets(lane, wave_id, c_m, c_k):
@@ -454,7 +479,7 @@ def _compile_kernel(
                 lane,
                 wave_id,
                 _a_leading_dim_bytes(c_m, c_k),
-                LOAD_PASSES_HALF,
+                LOAD_PASSES_SLAB,
             )
 
     else:
@@ -464,7 +489,7 @@ def _compile_kernel(
                 lane,
                 wave_id,
                 _a_leading_dim_bytes(c_m, c_k),
-                LOAD_PASSES_HALF,
+                LOAD_PASSES_SLAB,
                 preshuffled=False,
             )
 
@@ -475,7 +500,7 @@ def _compile_kernel(
                 lane,
                 wave_id,
                 _b_leading_dim_bytes(c_n, c_k),
-                LOAD_PASSES_HALF,
+                LOAD_PASSES_SLAB,
             )
 
     else:
@@ -485,14 +510,14 @@ def _compile_kernel(
                 lane,
                 wave_id,
                 _b_leading_dim_bytes(c_n, c_k),
-                LOAD_PASSES_HALF,
+                LOAD_PASSES_SLAB,
                 preshuffled=False,
             )
 
     # K-loop schedule, generated from the tile and MFMA geometry (see _ring_schedule). Per K-step
     # a wave reads A_FRAGS + B_FRAGS operand fragments (one 16-byte value per lane, FRAG_DSRD LDS
     # instructions each) and issues one MFMA per accumulator.
-    LOAD_PASSES_TILE = (M_HALVES + N_HALVES) * LOAD_PASSES_HALF
+    LOAD_PASSES_TILE = (M_HALVES + N_HALVES) * K_SLABS * LOAD_PASSES_SLAB
     A_FRAGS = M_HALVES * MFMA_M_PER_SUBTILE
     B_FRAGS = N_HALVES * MFMA_N_PER_SUBTILE
     FRAG_DSRD = {"a": 2 if a_transpose_read else 1, "b": 2 if b_transpose_read else 1}
@@ -533,14 +558,18 @@ def _compile_kernel(
     def _flat_view(ptr, size):
         return fx.Tensor(fx.make_view(ptr, fx.make_layout(size, 1)))
 
+    def lds_slab(lds_half, slab):
+        # K64 slab `slab` of an LDS half-page, as the loaders address it (through `.ptr`).
+        return lds_half if slab == 0 else _LdsView(lds_half, slab * SLAB_BYTES)
+
     # Second half-pages are unused (16-byte stubs) when the operand tile is a single half-page.
     LDS_BYTES_A_HALF1 = LDS_BYTES_HALF if M_HALVES == 2 else 16
     LDS_BYTES_B_HALF1 = LDS_BYTES_HALF if N_HALVES == 2 else 16
 
     @fx.struct
     class SharedStorage:
-        # Preserve the passing TN byte-staging contract exactly.  A half-precision K64
-        # half-page is 128 rows x 128 bytes = 16 KiB.
+        # Preserve the passing TN byte-staging contract exactly. A half-page is K_SLABS
+        # consecutive K64 slabs of 128 rows x 128 bytes = 16 KiB.
         a0_0: fx.Array[fx.Uint8, LDS_BYTES_HALF, 16]
         a0_1: fx.Array[fx.Uint8, LDS_BYTES_A_HALF1, 16]
         a1_0: fx.Array[fx.Uint8, LDS_BYTES_HALF, 16]
@@ -624,14 +653,14 @@ def _compile_kernel(
         a_g2s = G2SLoader(
             a_div,
             gl_off_a,
-            LOAD_PASSES_HALF,
+            LOAD_PASSES_SLAB,
             fx.Uint8.ir_type,
             wave_id,
         )
         b_g2s = G2SLoader(
             b_div,
             gl_off_b,
-            LOAD_PASSES_HALF,
+            LOAD_PASSES_SLAB,
             fx.Uint8.ir_type,
             wave_id,
         )
@@ -740,21 +769,23 @@ def _compile_kernel(
                 values.append(_inline_asm_i32(f"v_accvgpr_read_b32 $0, a[{acc_pin + ai}]", "=v"))
             return Vec.from_elements(values, fx.Int32).bitcast(fx.Float32)
 
-        def stage_a_subtile_pass(k_base, subtile, pass_in_subtile, lds_a):
+        def stage_a_subtile_pass(k_base, subtile, slab, pass_in_slab, lds_a):
             # One pass writes 256 threads * 16 B = 4 KiB. Four passes fill one
-            # 128x64 half-page (16 KiB). Each half has its own LDS base.
+            # 128x64 slab (16 KiB) of a half-page. Each half has its own LDS base.
+            k_base = k_base + fx.Index(slab * SLAB_K)
             if const_expr(split_k > 1):
                 k_base = k_base + k_begin
             global_base = _a_global_base_bytes(k_base, subtile, c_m, c_k, bx_m_idx)
-            a_g2s.load_one(lds_a[subtile], fx.Int32(global_base), pass_in_subtile)
+            a_g2s.load_one(lds_slab(lds_a[subtile], slab), fx.Int32(global_base), pass_in_slab)
 
-        def stage_b_subtile_pass(k_base, subtile, pass_in_subtile, lds_b):
+        def stage_b_subtile_pass(k_base, subtile, slab, pass_in_slab, lds_b):
+            k_base = k_base + fx.Index(slab * SLAB_K)
             if const_expr(split_k > 1):
                 k_base = k_base + k_begin
             global_base = _b_global_base_bytes(k_base, subtile, c_n, c_k, by_n_idx)
-            b_g2s.load_one(lds_b[subtile], fx.Int32(global_base), pass_in_subtile)
+            b_g2s.load_one(lds_slab(lds_b[subtile], slab), fx.Int32(global_base), pass_in_slab)
 
-        def load_transposed_frag_half(lds_page, local_x_tile, half):
+        def load_transposed_frag_half(lds_page, local_x_tile, half, slab):
             # Half-precision uses v_mfma_f32_16x16x32_{f16,bf16}, not the MXFP8 K128
             # instruction.  A 128-X half-page is therefore two independent
             # swizzled [K64, X64] half-precision slices. One ds_read_b64_tr_b16 returns
@@ -770,11 +801,13 @@ def _compile_kernel(
                 lane_in16_i32 % fx.Int32(4)
             ) * fx.Int32(8)
 
-            physical_k, physical_x = swizzle_128(source_k, source_x_byte)
+            physical_k, physical_x = swizzle_tr(source_k, source_x_byte)
             slice_base = slice_idx * fx.Int32(64 * 128)
             base = slice_base + physical_k * fx.Int32(128) + physical_x
-            other = base ^ fx.Int32(0x220)
-            immediate_offset = 0 if half == 0 else 0x1000
+            # The second read covers K rows +4, which swizzle_tr() leaves at the same column.
+            other = base ^ fx.Int32(0x200)
+            # K32 half `half` of K64 slab `slab`, folded into the instruction offset.
+            immediate_offset = slab * SLAB_BYTES + half * 0x1000
             return s2r.load_one_transpose(
                 lds_page,
                 base,
@@ -787,6 +820,7 @@ def _compile_kernel(
             # rows x MFMA_K, one 16-byte value per lane. Fragment idx lies in the operand's
             # 128-row half-page idx // MFMA_M_PER_SUBTILE, in this wave's 64-row subtile there.
             half, i = divmod_py(idx, MFMA_M_PER_SUBTILE)
+            slab, kk = divmod_py(kk, KSTEPS_PER_SLAB)
             if const_expr(op == "a"):
                 lds_x = lds_a0 if page == 0 else lds_a1
                 subtile_idx = reg_subtile_m_idx0 + fx.Index(half * 2)
@@ -801,11 +835,13 @@ def _compile_kernel(
                 - fx.Index(half * HALF_ROWS)
             )
             if const_expr(transpose):
-                return load_transposed_frag_half(lds_x[half], local_x, kk)
+                return load_transposed_frag_half(lds_x[half], local_x, kk, slab)
             row = local_x + lane_mod_m
             return s2r.load_one(
                 lds_x[half],
-                fx.Int32(row * fx.Index(BLOCK_K * ELEM_BYTES) + reg_lds_k_cols[kk]),
+                fx.Int32(
+                    row * fx.Index(SLAB_K * ELEM_BYTES) + reg_lds_k_cols[kk] + slab * SLAB_BYTES
+                ),
             )
 
         def pinned_mfma(acc_idx, a_frag, b_frag):
@@ -880,7 +916,7 @@ def _compile_kernel(
         # Swizzled LDS byte column of each K-step's 16-byte operand value. The 128-byte row XOR
         # swizzle depends on row % 16 only, and every fragment row is lane_mod_m modulo 16.
         reg_lds_k_cols = []
-        for kk in range_constexpr(K_STEPS):
+        for kk in range_constexpr(KSTEPS_PER_SLAB):
             _, k_col = swizzle_128(lane_mod_m, lane_div_m * 16 + kk * MFMA_K * ELEM_BYTES)
             reg_lds_k_cols.append(k_col)
 
@@ -894,11 +930,12 @@ def _compile_kernel(
         def generic_stage_pass(k_base, op_idx, page):
             lds_a = lds_a0 if page == 0 else lds_a1
             lds_b = lds_b0 if page == 0 else lds_b1
-            half, pass_in_half = divmod_py(op_idx, LOAD_PASSES_HALF)
+            half, rest = divmod_py(op_idx, K_SLABS * LOAD_PASSES_SLAB)
+            slab, pass_in_slab = divmod_py(rest, LOAD_PASSES_SLAB)
             if const_expr(half < M_HALVES):
-                stage_a_subtile_pass(k_base, half, pass_in_half, lds_a)
+                stage_a_subtile_pass(k_base, half, slab, pass_in_slab, lds_a)
             else:
-                stage_b_subtile_pass(k_base, half - M_HALVES, pass_in_half, lds_b)
+                stage_b_subtile_pass(k_base, half - M_HALVES, slab, pass_in_slab, lds_b)
 
         def emit_sched_groups(groups):
             # Pin the emitted order for the LLVM scheduler: (refills, LDS reads, MFMAs) per group.
@@ -985,8 +1022,8 @@ def _compile_kernel(
         lane_roots = LoopLaneRoots(
             (lane_mod_m, lane_div_m, reg_subtile_m_idx0, reg_subtile_n_idx0)
             + tuple(reg_lds_k_cols),
-            bounds=(MFMA_M, WARP_SIZE // MFMA_M, NUM_WAVES // 2, 2) + (128,) * K_STEPS,
-            carried=(True, True, True, True) + (has_normal_read,) * K_STEPS,
+            bounds=(MFMA_M, WARP_SIZE // MFMA_M, NUM_WAVES // 2, 2) + (128,) * KSTEPS_PER_SLAB,
+            carried=(True, True, True, True) + (has_normal_read,) * KSTEPS_PER_SLAB,
         )
         n_carried = len(SCHED_CARRIED)
         n_body = (n_tiles - MAX_DT - PRE_TILES) // K_LOOP_BODY
@@ -1052,9 +1089,17 @@ def _compile_kernel(
     return launch_gemm
 
 
-# CTA tiles, largest first. Every tile accumulates each output element over K in the same order,
-# so the tile never changes the result; the split-K count does.
-_TILES = ((256, 256), (128, 256), (256, 128), (128, 128))
+# CTA tiles (BLOCK_M, BLOCK_N, BLOCK_K): output tiles largest first, each with the BLOCK_Ks whose
+# two LDS pages fit. Every tile accumulates each output element over K in the same order, so the
+# tile never changes the result; the split-K count does.
+_TILES = tuple(
+    (block_m, block_n, block_k)
+    for block_m, block_n in ((256, 256), (128, 256), (256, 128), (128, 128))
+    for block_k in _BLOCK_KS
+    if _lds_fits((block_m, block_n, block_k))
+)
+# Runtime K must hold at least this many K tiles (the K-loop prologue and tail).
+_MIN_K_TILES = 4
 _SPLIT_K_MAX = 8
 # Split-K candidates may grow the grid to at most this many waves of CTAs.
 _SPLIT_K_MAX_WAVES = 4
@@ -1094,14 +1139,19 @@ def _deterministic_algorithms_required():
     )
 
 
+def _tile_supports(tile, m, n, k, split_k=1):
+    """Whether a (BLOCK_M, BLOCK_N, BLOCK_K) tile and split count tile an M x N x K GEMM."""
+    block_m, block_n, block_k = tile
+    k_tiles, k_rem = divmod(k, split_k * block_k)
+    return not (m % block_m or n % block_n or k_rem or k_tiles < _MIN_K_TILES)
+
+
 def _candidates(m, n, k, num_cus, split_ks):
     """The (tile, split_k) configurations supporting an M x N x K GEMM, in tie-break order."""
     configs = []
     for split_k in split_ks:
-        if k % (split_k * _BLOCK_K) or k // (split_k * _BLOCK_K) < 4:
-            continue
         for tile in _TILES:
-            if m % tile[0] or n % tile[1]:
+            if not _tile_supports(tile, m, n, k, split_k):
                 continue
             ctas = (m // tile[0]) * (n // tile[1])
             if split_k > 1 and ctas * split_k > _SPLIT_K_MAX_WAVES * num_cus:
@@ -1110,11 +1160,12 @@ def _candidates(m, n, k, num_cus, split_ks):
     return configs
 
 
-def _default_config(m, n, num_cus, split_k=1):
-    """Untuned choice: the tile with the fewest waves x tile area (the larger on ties)."""
-    best, best_cost = (128, 128), None
+def _default_config(m, n, k, num_cus, split_k=1):
+    """Untuned choice: the tile with the fewest waves x tile area (the larger, then the shallower
+    BLOCK_K, on ties)."""
+    best, best_cost = (128, 128, 64), None
     for tile in _TILES:
-        if m % tile[0] or n % tile[1]:
+        if not _tile_supports(tile, m, n, k, split_k):
             continue
         cost = -(-(m // tile[0]) * (n // tile[1]) * split_k // num_cus) * tile[0] * tile[1]
         if best_cost is None or cost < best_cost:
@@ -1122,7 +1173,8 @@ def _default_config(m, n, num_cus, split_k=1):
     return best, split_k
 
 
-# Tuned (tile, split_k) by GEMM signature; NVTE_FLYDSL_HALF_TUNE_FILE persists them as JSON.
+# Tuned (tile, split_k) by GEMM signature; NVTE_FLYDSL_HALF_TUNE_FILE persists them as JSON
+# [BLOCK_M, BLOCK_N, BLOCK_K, split_k] (or [BLOCK_M, BLOCK_N, split_k], BLOCK_K 64).
 _TUNED = {}
 # Tile-only (unsplit) tunings made while deterministic algorithms were required; never persisted.
 _TUNED_UNSPLIT = {}
@@ -1140,8 +1192,9 @@ def _load_tune_file():
     _TUNE_FILE_LOADED[0] = True
     if os.path.exists(path):
         with open(path, encoding="utf-8") as f:
-            for key, (block_m, block_n, split_k) in json.load(f).items():
-                _TUNED.setdefault(key, ((block_m, block_n), split_k))
+            for key, entry in json.load(f).items():
+                *tile, split_k = entry
+                _TUNED.setdefault(key, ((*tile, 64)[:3], split_k))
 
 
 def _save_tune_file():
@@ -1181,7 +1234,7 @@ def _tuned_config(m, n, k, layout, input_dtype, out_dtype, device_index):
         or os.getenv("NVTE_FLYDSL_HALF_AUTOTUNE", "1") == "0"
         or torch.cuda.is_current_stream_capturing()
     ):
-        return _default_config(m, n, num_cus)
+        return _default_config(m, n, k, num_cus)
 
     a_shape = (k, m) if layout == "NT" else (m, k)
     b_shape = (n, k) if layout == "TN" else (k, n)
@@ -1237,23 +1290,23 @@ def _tuned_config(m, n, k, layout, input_dtype, out_dtype, device_index):
 def tile_config(m, n, k, layout, input_dtype, out_dtype, device_index):
     """(tile, split_k) for an M x N x K GEMM on this device; see _tuned_config().
 
-    Overrides: ``NVTE_FLYDSL_HALF_TILE=<BLOCK_M>x<BLOCK_N>`` (each 128 or 256) fixes the tile
-    (unsplit unless ``NVTE_FLYDSL_HALF_SPLITK`` is also set); ``NVTE_FLYDSL_HALF_SPLITK=<n>``
-    fixes the split-K count, with the default tile for it.
+    Overrides: ``NVTE_FLYDSL_HALF_TILE=<BLOCK_M>x<BLOCK_N>[x<BLOCK_K>]`` (BLOCK_M/N 128 or 256,
+    BLOCK_K 64 by default) fixes the tile (unsplit unless ``NVTE_FLYDSL_HALF_SPLITK`` is also
+    set); ``NVTE_FLYDSL_HALF_SPLITK=<n>`` fixes the split-K count, with the default tile for it.
     """
     tile_spec = os.getenv("NVTE_FLYDSL_HALF_TILE", "")
     split_spec = os.getenv("NVTE_FLYDSL_HALF_SPLITK", "")
     if tile_spec:
-        block_m, block_n = (int(d) for d in tile_spec.split("x"))
-        return (block_m, block_n), int(split_spec or 1)
+        tile = tuple(int(d) for d in tile_spec.split("x"))
+        return (*tile, 64)[:3], int(split_spec or 1)
     if split_spec:
-        return _default_config(m, n, _num_cus(device_index), int(split_spec))
+        return _default_config(m, n, k, _num_cus(device_index), int(split_spec))
     return _tuned_config(m, n, k, layout, input_dtype, out_dtype, device_index)
 
 
-def k_loop_constexprs(K):
-    """(K_REM,): K64 tiles mod K_LOOP_BODY; kernels compile per remainder, not per K."""
-    return ((K // _BLOCK_K) % K_LOOP_BODY,)
+def k_loop_constexprs(K, block_k):
+    """(K_REM,): K tiles mod K_LOOP_BODY; kernels compile per remainder, not per K."""
+    return ((K // block_k) % K_LOOP_BODY,)
 
 
 @functools.lru_cache(maxsize=None)
@@ -1265,7 +1318,7 @@ def _cached_launch(
     use_xcd_remap: bool = True,
     epilogue: str = "DEFAULT",
     pointer_args: bool = False,
-    tile: tuple = (256, 256),
+    tile: tuple = (256, 256, 64),
     split_k: int = 1,
 ):
     return _compile_kernel(
@@ -1571,8 +1624,9 @@ def doGemm(
         K_runtime,
         block_m=tile[0],
         block_n=tile[1],
-        block_k=_BLOCK_K * split_k,
+        block_k=tile[2] * split_k,
         label=f"{label} GEMM",
+        min_k_tiles=_MIN_K_TILES,
     )
     require_launch_size(f"{label} GEMM", ("A", A), ("B", B), ("C", C))
 
@@ -1622,7 +1676,7 @@ def doGemm(
         return
 
     launch = _cached_launch(
-        *k_loop_constexprs(K_runtime),
+        *k_loop_constexprs(K_runtime, tile[2]),
         C.dtype,
         layout,
         _MFMA_SUFFIX[input_dtype],
@@ -1731,8 +1785,9 @@ def plan_gemm(a_shape, b_shape, input_dtype, out_dtype, *, layout, epilogue):
         k,
         block_m=tile[0],
         block_n=tile[1],
-        block_k=_BLOCK_K * split_k,
+        block_k=tile[2] * split_k,
         label=f"{label} GEMM",
+        min_k_tiles=_MIN_K_TILES,
     )
     meta = functools.partial(torch.empty, device="meta")
     require_launch_size(
@@ -1754,7 +1809,7 @@ def _make_plan(m, n, k, input_dtype, out_dtype, layout, epilogue, tile, split_k)
     # A split GEMM stores fp32 partials; the reduction applies the epilogue.
     gemm_dtype = torch.float32 if split_k > 1 else out_dtype
     plan.launcher = _cached_launch(
-        *k_loop_constexprs(k // split_k),
+        *k_loop_constexprs(k // split_k, tile[2]),
         gemm_dtype,
         layout,
         _MFMA_SUFFIX[input_dtype],
