@@ -58,7 +58,7 @@ RECIPES = build_recipes()
 # (rocm_gemm.cu) selects hipBLASLt (1) or HipKittens (0) for mxfp8 and, on gfx1250, bf16
 # (legacy NVTE_ROCM_USE_HIPBLASLT_MXFP8=1 forces hipBLASLt). fp8 has a single backend.
 # Blockwise FP8 (fp8_block_*) GEMMs only run on HipKittens (rocm_gemm.cu). FlyDSL
-# (gfx950-only, BF16/FP8/MXFP8) is NVTE_GEMM_BACKEND=FLYDSL (cpp_extensions/gemm.py).
+# (gfx950: BF16/FP8/MXFP8, gfx1250: MXFP8) is NVTE_GEMM_BACKEND=FLYDSL (cpp_extensions/gemm.py).
 # mxfp4 has no selector: on gfx1250 every MXFP4 GEMM runs FlyDSL (PR #786, no fallback);
 # on gfx950 it runs AITER a4w4 unless NVTE_ROCM_USE_HIPBLASLT_MXFP4=1 (cpp_extensions/
 # gemm.py); that hipBLASLt path fails in the te.Linear backward, so it isn't benchmarked.
@@ -115,13 +115,15 @@ def _triton_gemm_supported():
     return _triton_gemm_env() is not None
 
 
-@functools.lru_cache(maxsize=1)
-def _flydsl_gemm_supported():
+@functools.lru_cache(maxsize=None)
+def _flydsl_gemm_supported(precision):
+    """FlyDSL dense GEMM backend: gfx950 (BF16/FP8/MXFP8) or gfx1250 (MXFP8), flydsl installed."""
     if not te_honors_env(_GEMM_BACKEND):
         return False
     try:
         from transformer_engine.pytorch.utils import get_device_compute_capability
-        if get_device_compute_capability() != (9, 5):
+        cc = get_device_compute_capability()
+        if cc != (9, 5) and (cc != (12, 5) or precision != "mxfp8"):
             return False
         from transformer_engine.pytorch.flydsl_kernels.gemm import (  # noqa: F401
             te_generic_gemm_flydsl,
@@ -309,8 +311,9 @@ def test_gemm(microbench, case, monkeypatch):
             and _device_cc() == (9, 5) and (case["N"] % 256 or case["K"] % 256)):
         pytest.skip("HipKittens MXFP8 GEMM needs 256-aligned N/K")
     if (case["Backend"] == "flydsl" and case["Precision"] != "mxfp4"
-            and not _flydsl_gemm_supported()):
-        pytest.skip("FlyDSL GEMM backend not available (needs gfx950 + flydsl package)")
+            and not _flydsl_gemm_supported(case["Precision"])):
+        pytest.skip("FlyDSL GEMM backend not available (needs gfx950, or gfx1250 for MXFP8, "
+                    "and the flydsl package)")
     if case["Backend"] == "aiter" and importlib.util.find_spec("aiter") is None:
         pytest.skip("aiter is not installed (required for the MXFP4 GEMM backend)")
     # Triton's selector varies by TE version (NVTE_GEMM_BACKEND=TRITON or legacy toggle).
