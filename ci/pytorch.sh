@@ -159,6 +159,7 @@ run_test_config_mgpu(){
     run_default_fa 1 distributed/test_parallel_cross_entropy.py
     run_default_fa 1 distributed/test_torch_fsdp2.py
     run_default_fa 2 distributed/test_torch_fsdp2_fp8.py
+    check_supported kosmos && run_default_fa 2 distributed/test_kosmos_moe.py
     if [ $_fus_attn = ck ]; then
         run 2 attention/test_attention_with_cp.py -k "with_fused"
     elif [ $_fus_attn = flash ]; then
