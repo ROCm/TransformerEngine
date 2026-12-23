@@ -14,8 +14,9 @@ Each family self-gates on backend *availability*:
 - The ``test_triton_*`` family runs when ``pytorch-triton-rocm`` is importable
   (the Triton GEMM path has no arch gate, so it runs on gfx942 and gfx950).
 - The ``test_flydsl_*`` family runs when the version-gated ``flydsl`` package is
-  importable and the device is gfx950; the ``test_flydsl_*_mxfp4`` tests run on
-  gfx1250 instead (the only arch the FlyDSL MXFP4 path currently supports).
+  importable and the device is gfx950; the ``test_flydsl_*_mxfp4`` and
+  ``test_flydsl_gfx1250_*`` tests run on gfx1250 instead (the only arch the FlyDSL
+  MXFP4 path currently supports, and the gfx1250 MXFP8 path).
 
 Triton coverage: fp32 / fp16 / bf16 / same-format FP8 / mixed FP8 (skipped for a
 compiler bug) / MXFP8 across TN / NN / NT, plus bias / bias-grad epilogues and a
@@ -34,7 +35,11 @@ config: fp32 / fp16 / bf16, same- and mixed-format tensor-wise FP8, same- and
 mixed-format MXFP8, TN / NN / NT, batched multidim FP8, the fused forward BIAS
 epilogue, and the fused GELU_AUX / GELU_AUX_BIAS epilogues. BGRADB and DGELU are
 not implemented on any FlyDSL path yet. MXFP4 (gfx1250) covers TN / NN / NT
-with FP32 / BF16 / FP16 output against a torch.matmul reference only. FlyDSL kernels require tile-aligned
+with FP32 / BF16 / FP16 output against a torch.matmul reference only. MXFP8 on
+gfx1250 (E4M3, GEMM-swizzled scales) covers TN / NN / NT with M / N edges and FP32 /
+BF16 / FP16 output against both references, every output tile shape with split-K and
+the K stagger, the configurations it hands back to the C++ backend, and te.Linear
+forward and backward. FlyDSL kernels require tile-aligned
 launch dimensions, so its shapes are aligned to the 256x256x128 kernel contract
 rather than reusing the odd-sized Triton edge-mask cases.
 """
@@ -108,6 +113,12 @@ _flydsl_mxfp4_available = _CAP == (12, 5) and _flydsl_gemm_importable()
 requires_flydsl_mxfp4_backend = pytest.mark.skipif(
     not _flydsl_mxfp4_available,
     reason="FlyDSL MXFP4 GEMM tests require a supported flydsl version on gfx1250",
+)
+
+# FlyDSL MXFP8 on gfx1250 shares that condition.
+requires_flydsl_gfx1250_mxfp8_backend = pytest.mark.skipif(
+    not _flydsl_mxfp4_available,
+    reason="FlyDSL gfx1250 MXFP8 GEMM tests require a supported flydsl version on gfx1250",
 )
 
 if _flydsl_available or _flydsl_mxfp4_available:
@@ -200,6 +211,17 @@ FLYDSL_MXFP4_SHAPES = [
     (512, 640, 512),  # odd K tile count
     (512, 4096, 512),  # K > 2048: scales streamed in the K loop
     (512, 3200, 512),  # streamed scales with a partial last scale group
+]
+
+# The gfx1250 MXFP8 kernel handles M / N edges and K tails (all multiples of 32).
+FLYDSL_GFX1250_MXFP8_SHAPES = [
+    (512, 512, 512),
+    (768, 1024, 1280),  # 3 x 5 output tiles
+    (7392, 512, 1024),  # output columns end mid-tile
+    (544, 768, 800),  # both output dims end mid-tile
+    (512, 1248, 768),  # K ends 224 into its last 256-K slice
+    (544, 864, 800),  # K tail of 96 (one partial scale row), mid-tile M and N
+    (256, 160, 512),  # K below one 256-K slice
 ]
 
 LAYOUTS = ["TN", "NN", "NT"]
@@ -959,6 +981,23 @@ def _assert_flydsl_ran(use_flydsl, fell_back):
         )
 
 
+def _record_flydsl_compiles(monkeypatch):
+    """Empty launch_compiled's cache and the gfx950 fast-path plans (which hold their compiled
+    launchers) and return the list of the launchers compiled from now on."""
+    from transformer_engine.pytorch.flydsl_kernels.gemm import gemm_common_utils, gemm_wrappers
+
+    compiled, compile_ = [], gemm_common_utils.flyc.compile
+    monkeypatch.setattr(gemm_common_utils, "_COMPILED_LAUNCHES", {})
+    for plans in ("_FAST_PLANS_GFX950", "_FAST_FP8_PLANS_GFX950", "_FAST_HALF_PLANS_GFX950"):
+        monkeypatch.setattr(gemm_wrappers, plans, {})
+    monkeypatch.setattr(
+        gemm_common_utils.flyc,
+        "compile",
+        lambda launcher, *args: compiled.append(launcher) or compile_(launcher, *args),
+    )
+    return compiled
+
+
 def flydsl_call_gemm(A, B, layout, out_dtype, use_flydsl=True):
     """Call ``general_gemm`` through either FlyDSL or the native C++ path."""
     _set_backend(use_flydsl, "FLYDSL")
@@ -1078,6 +1117,24 @@ def test_flydsl_vs_pytorch_regular(M, K, N, layout, dtype):
 
 
 @requires_flydsl_backend
+def test_flydsl_compiles_once_per_variant(monkeypatch):
+    """GEMMs of one kernel variant reuse one compiled launcher, whatever their shape: flydsl 0.5
+    re-traces a launcher on every direct call."""
+    compiled = _record_flydsl_compiles(monkeypatch)
+    torch.manual_seed(42)
+    for M, K, N in [(512, 512, 512), (1024, 512, 1024)]:  # same K: one variant
+        A_shape, B_shape = get_shapes("TN", M, K, N)
+        A = torch.randn(A_shape, dtype=torch.bfloat16, device="cuda") * 0.5
+        B = torch.randn(B_shape, dtype=torch.bfloat16, device="cuda") * 0.5
+
+        output = flydsl_call_gemm(A, B, "TN", out_dtype=torch.bfloat16, use_flydsl=True)
+        expected = compute_pytorch_reference(A.float(), B.float(), "TN")
+
+        assert_gemm_close(output, expected, atol=1e-3, rtol=1e-2)
+    assert len(compiled) == 1
+
+
+@requires_flydsl_backend
 @pytest.mark.parametrize("M, K, N", FLYDSL_SHAPES)
 @pytest.mark.parametrize("layout", LAYOUTS)
 @pytest.mark.parametrize("fp8_format", FLYDSL_FP8_FORMAT_COMBOS, ids=FLYDSL_FP8_FORMAT_IDS)
@@ -1175,6 +1232,349 @@ def test_flydsl_mxfp8_unsupported_shape_falls_back():
     assert_gemm_close(output, expected, atol=5e-3, rtol=1e-2)
 
 
+@requires_flydsl_backend
+@requires_mxfp8_support
+@pytest.mark.parametrize("epilogue", ["plain", "out", "bias", "gelu", "gelu_bias"])
+@pytest.mark.parametrize("swizzled", [False, True], ids=["compact", "gemm_flagged"])
+@pytest.mark.parametrize("input_3d", [False, True], ids=["2d", "3d"])
+@pytest.mark.parametrize(
+    "fp8_format", FLYDSL_FP8_FORMAT_COMBOS[:2], ids=FLYDSL_FP8_FORMAT_IDS[:2]
+)
+@pytest.mark.parametrize("layout", LAYOUTS)
+@pytest.mark.parametrize("workspace", ["te", "too_small"])
+def test_flydsl_mxfp8_fast_path(
+    layout, fp8_format, input_3d, swizzled, epilogue, workspace, monkeypatch
+):
+    """general_gemm runs the common gfx950 MXFP8 GEMMs (epilogues, a given output, 3-D inputs)
+    through fast_gemm_gfx950, which gives what te_generic_gemm_flydsl gives, bit for bit, with
+    the packed scales in TE's GEMM workspace or, if that's too small, in a new allocation."""
+    from transformer_engine.pytorch.cpp_extensions import gemm as gemm_module
+
+    os.environ["NVTE_ROCM_ENABLE_MXFP8"] = "1"
+    torch.manual_seed(42)
+    M, K, N = 512, 640, 1024  # M != N, odd K128 tile count
+    fp8_a, fp8_b = fp8_format
+    A_f32, B_f32 = create_regular_tensors(M, K, N, layout, dtype=torch.float32)
+    # gfx950 can't dequantize GEMM-flagged MXFP8, so take the output shape from the inputs.
+    out_shape = compute_pytorch_reference(A_f32, B_f32, layout).shape
+    if input_3d:
+        B_f32 = B_f32.view(2, B_f32.shape[0] // 2, B_f32.shape[1])
+    A = _mxfp8(A_f32, swizzled=swizzled, fp8_dtype=fp8_a)
+    B = _mxfp8(B_f32, swizzled=swizzled, fp8_dtype=fp8_b)
+    has_bias = epilogue in ("bias", "gelu_bias")
+    gelu = epilogue in ("gelu", "gelu_bias")
+    bias = (
+        torch.randn(out_shape[-1], dtype=torch.bfloat16, device="cuda") if has_bias else None
+    )
+
+    def gemm():
+        _set_backend(True, "FLYDSL")
+        out = None
+        if epilogue == "out":
+            out = torch.empty(out_shape, dtype=torch.bfloat16, device="cuda")
+        (D, _, gelu_input, _), fell_back = _run_capturing_fallback(
+            lambda: general_gemm(
+                A=A,
+                B=B,
+                out_dtype=torch.bfloat16,
+                layout=layout,
+                out=out,
+                bias=bias,
+                gelu=gelu,
+            )
+        )
+        _assert_flydsl_ran(True, fell_back)
+        assert out is None or D is out
+        return D, gelu_input
+
+    gemm()  # imports the FlyDSL entry points
+    fast_gfx1250, fast, generic, unsupported = gemm_module._flydsl_gemm_fns
+    taken = []
+
+    def spy(*args, **kwargs):
+        if workspace == "too_small":
+            args = (*args[:13], 0, *args[14:])  # workspaceSize
+        result = fast(*args, **kwargs)
+        taken.append(result is not None)
+        return result
+
+    monkeypatch.setattr(
+        gemm_module, "_flydsl_gemm_fns", (fast_gfx1250, spy, generic, unsupported)
+    )
+    fast_out = gemm()
+    assert taken == [True]
+    monkeypatch.setattr(
+        gemm_module,
+        "_flydsl_gemm_fns",
+        (fast_gfx1250, lambda *args, **kwargs: None, generic, unsupported),
+    )
+    general_out = gemm()
+    for fast_t, general_t in zip(fast_out, general_out):
+        assert (fast_t is None) == (general_t is None)
+        if fast_t is not None:
+            assert fast_t.shape == general_t.shape and fast_t.dtype == general_t.dtype
+            assert torch.equal(fast_t, general_t)
+
+
+@requires_flydsl_backend
+@requires_mxfp8_support
+@pytest.mark.parametrize("case", ["untileable", "wrong_out_dtype", "accumulate", "dgelu"])
+def test_flydsl_mxfp8_fast_path_declines(case, monkeypatch):
+    """fast_gemm_gfx950 leaves the MXFP8 calls it doesn't plan to te_generic_gemm_flydsl, which then
+    runs, falls back from or rejects them as before, also once such a call has been seen."""
+    from transformer_engine.pytorch.cpp_extensions import gemm as gemm_module
+
+    os.environ["NVTE_ROCM_ENABLE_MXFP8"] = "1"
+    _set_backend(True, "FLYDSL")
+    torch.manual_seed(42)
+    M = 128 if case == "untileable" else 512  # M % 256 != 0: FlyDSL falls back
+    A, B, _, _ = create_mxfp8_tensors(M, 512, 512, "TN")
+    out = torch.zeros(M, 512, dtype=torch.float32, device="cuda")
+    kwargs = {
+        "untileable": {},
+        "wrong_out_dtype": {"out": out},  # out is FP32, the call asks for BF16
+        "accumulate": {"out": out, "accumulate": True},
+        "dgelu": {"gelu": True, "grad": True},
+    }[case]
+
+    def gemm():
+        try:
+            general_gemm(A=A, B=B, out_dtype=torch.bfloat16, layout="TN", **kwargs)
+        except Exception:  # pylint: disable=broad-except
+            pass  # the generic path's outcome (fall back or raise) is not what's tested here
+
+    gemm()  # imports the FlyDSL entry points
+    fast_gfx1250, fast, generic, unsupported = gemm_module._flydsl_gemm_fns
+    taken, generic_calls = [], []
+
+    def spy(*args, **kw):
+        result = fast(*args, **kw)
+        taken.append(result is not None)
+        return result
+
+    def generic_spy(*args, **kw):
+        generic_calls.append(True)
+        return generic(*args, **kw)
+
+    monkeypatch.setattr(
+        gemm_module, "_flydsl_gemm_fns", (fast_gfx1250, spy, generic_spy, unsupported)
+    )
+    for _ in range(2):  # the second call hits the cached "not planned" entry
+        gemm()
+    assert taken == [False, False]
+    assert generic_calls == [True, True]
+
+
+def _fp8(t, fp8_dtype, scale):
+    return Float8Quantizer(
+        scale=torch.full([1], scale, dtype=torch.float32, device="cuda"),
+        amax=torch.empty([1], dtype=torch.float32, device="cuda"),
+        fp8_dtype=fp8_dtype,
+    )(t)
+
+
+def _spy_fast_gemm(gemm_module, monkeypatch, fast_fn=None):
+    """Route general_gemm's gfx950 fast path through a spy; returns (taken, generic_calls)."""
+    fast_gfx1250, fast, generic, unsupported = gemm_module._flydsl_gemm_fns
+    taken, generic_calls = [], []
+
+    def spy(*args, **kwargs):
+        result = (fast_fn or fast)(*args, **kwargs)
+        taken.append(result is not None)
+        return result
+
+    def generic_spy(*args, **kwargs):
+        generic_calls.append(True)
+        return generic(*args, **kwargs)
+
+    monkeypatch.setattr(
+        gemm_module, "_flydsl_gemm_fns", (fast_gfx1250, spy, generic_spy, unsupported)
+    )
+    return taken, generic_calls
+
+
+@requires_flydsl_backend
+@pytest.mark.parametrize("epilogue", ["plain", "out", "bias", "gelu", "gelu_bias"])
+@pytest.mark.parametrize("input_3d", [False, True], ids=["2d", "3d"])
+@pytest.mark.parametrize("fp8_format", FLYDSL_FP8_FORMAT_COMBOS, ids=FLYDSL_FP8_FORMAT_IDS)
+@pytest.mark.parametrize("layout", LAYOUTS)
+def test_flydsl_fp8_fast_path(layout, fp8_format, input_3d, epilogue, monkeypatch):
+    """general_gemm runs the common gfx950 tensor-wise FP8 GEMMs (epilogues, a given output, 3-D
+    inputs, non-unit scales) through fast_gemm_gfx950, which gives what te_generic_gemm_flydsl
+    gives, bit for bit."""
+    from transformer_engine.pytorch.cpp_extensions import gemm as gemm_module
+
+    torch.manual_seed(42)
+    M, K, N = 512, 640, 1024  # M != N, odd K128 tile count
+    A_f32, B_f32 = create_regular_tensors(M, K, N, layout, dtype=torch.float32)
+    out_shape = compute_pytorch_reference(A_f32, B_f32, layout).shape
+    if input_3d:
+        B_f32 = B_f32.view(2, B_f32.shape[0] // 2, B_f32.shape[1])
+    A = _fp8(A_f32, fp8_format[0], 2.0)
+    B = _fp8(B_f32, fp8_format[1], 0.5)
+    bias = (
+        torch.randn(out_shape[-1], dtype=torch.bfloat16, device="cuda")
+        if epilogue in ("bias", "gelu_bias")
+        else None
+    )
+    gelu = epilogue in ("gelu", "gelu_bias")
+
+    def gemm():
+        _set_backend(True, "FLYDSL")
+        out = None
+        if epilogue == "out":
+            out = torch.empty(out_shape, dtype=torch.bfloat16, device="cuda")
+        (D, _, gelu_input, _), fell_back = _run_capturing_fallback(
+            lambda: general_gemm(
+                A=A, B=B, out_dtype=torch.bfloat16, layout=layout, out=out, bias=bias, gelu=gelu
+            )
+        )
+        _assert_flydsl_ran(True, fell_back)
+        assert out is None or D is out
+        return D, gelu_input
+
+    gemm()  # imports the FlyDSL entry points
+    taken, _ = _spy_fast_gemm(gemm_module, monkeypatch)
+    fast_out = gemm()
+    assert taken == [True]
+    monkeypatch.undo()
+    _spy_fast_gemm(gemm_module, monkeypatch, fast_fn=lambda *args, **kwargs: None)
+    general_out = gemm()
+    for fast_t, general_t in zip(fast_out, general_out):
+        assert (fast_t is None) == (general_t is None)
+        if fast_t is not None:
+            assert fast_t.shape == general_t.shape and fast_t.dtype == general_t.dtype
+            assert torch.equal(fast_t, general_t)
+
+
+@requires_flydsl_backend
+@pytest.mark.parametrize("case", ["untileable", "accumulate", "dgelu", "no_transpose"])
+def test_flydsl_fp8_fast_path_declines(case, monkeypatch):
+    """fast_gemm_gfx950 leaves the FP8 calls it doesn't plan to te_generic_gemm_flydsl, which
+    then runs, falls back from or rejects them as before, also once such a call has been seen."""
+    from transformer_engine.pytorch.cpp_extensions import gemm as gemm_module
+
+    _set_backend(True, "FLYDSL")
+    torch.manual_seed(42)
+    M = 128 if case == "untileable" else 512  # M % 256 != 0: FlyDSL falls back
+    layout = "NT" if case == "no_transpose" else "TN"
+    A_f32, B_f32 = create_regular_tensors(M, 512, 512, layout, dtype=torch.float32)
+    A, B = _fp8(A_f32, E4M3, 1.0), _fp8(B_f32, E4M3, 1.0)
+    if case == "no_transpose":
+        A._transpose_invalid = True
+    out = torch.zeros(M, 512, dtype=torch.bfloat16, device="cuda")
+    kwargs = {
+        "untileable": {},
+        "accumulate": {"out": out, "accumulate": True},
+        "dgelu": {"gelu": True, "grad": True},
+        "no_transpose": {},
+    }[case]
+
+    def gemm():
+        try:
+            general_gemm(A=A, B=B, out_dtype=torch.bfloat16, layout=layout, **kwargs)
+        except Exception:  # pylint: disable=broad-except
+            pass  # the generic path's outcome (fall back or raise) is not what's tested here
+
+    gemm()  # imports the FlyDSL entry points
+    taken, generic_calls = _spy_fast_gemm(gemm_module, monkeypatch)
+    for _ in range(2):  # the second call hits the cached "not planned" entry, if any
+        gemm()
+    assert taken == [False, False]
+    assert generic_calls == [True, True]
+
+
+@requires_flydsl_backend
+@pytest.mark.parametrize("epilogue", ["plain", "out", "bias", "gelu", "gelu_bias"])
+@pytest.mark.parametrize("input_3d", [False, True], ids=["2d", "3d"])
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16], ids=["bf16", "fp16"])
+@pytest.mark.parametrize("layout", LAYOUTS)
+def test_flydsl_half_fast_path(layout, dtype, input_3d, epilogue, monkeypatch):
+    """general_gemm runs the common gfx950 BF16 / FP16 GEMMs (epilogues, a given output, 3-D
+    inputs) through fast_gemm_gfx950, which gives what te_generic_gemm_flydsl gives, bit for
+    bit."""
+    from transformer_engine.pytorch.cpp_extensions import gemm as gemm_module
+
+    torch.manual_seed(42)
+    M, K, N = 512, 640, 1024  # M != N, odd K64 tile count
+    A, B = create_regular_tensors(M, K, N, layout, dtype=dtype)
+    out_shape = compute_pytorch_reference(A.float(), B.float(), layout).shape
+    if input_3d:
+        B = B.view(2, B.shape[0] // 2, B.shape[1])
+        out_shape = (2, out_shape[0] // 2, out_shape[1]) if layout[1] == "N" else out_shape
+    bias = (
+        torch.randn(out_shape[-1], dtype=dtype, device="cuda")
+        if epilogue in ("bias", "gelu_bias")
+        else None
+    )
+    gelu = epilogue in ("gelu", "gelu_bias")
+
+    def gemm():
+        _set_backend(True, "FLYDSL")
+        out = None
+        if epilogue == "out":
+            out = torch.empty(out_shape, dtype=dtype, device="cuda")
+        (D, _, gelu_input, _), fell_back = _run_capturing_fallback(
+            lambda: general_gemm(
+                A=A, B=B, out_dtype=dtype, layout=layout, out=out, bias=bias, gelu=gelu
+            )
+        )
+        _assert_flydsl_ran(True, fell_back)
+        assert out is None or D is out
+        return D, gelu_input
+
+    gemm()  # imports the FlyDSL entry points
+    taken, _ = _spy_fast_gemm(gemm_module, monkeypatch)
+    fast_out = gemm()
+    assert taken == [True]
+    monkeypatch.undo()
+    _spy_fast_gemm(gemm_module, monkeypatch, fast_fn=lambda *args, **kwargs: None)
+    general_out = gemm()
+    for fast_t, general_t in zip(fast_out, general_out):
+        assert (fast_t is None) == (general_t is None)
+        if fast_t is not None:
+            assert fast_t.shape == general_t.shape and fast_t.dtype == general_t.dtype
+            assert torch.equal(fast_t, general_t)
+
+
+@requires_flydsl_backend
+@pytest.mark.parametrize(
+    "case", ["untileable", "accumulate", "dgelu", "out_shape", "non_contiguous"]
+)
+def test_flydsl_half_fast_path_declines(case, monkeypatch):
+    """fast_gemm_gfx950 leaves the BF16 calls it doesn't plan or can't run as planned to
+    te_generic_gemm_flydsl, which then runs, falls back from or rejects them as before."""
+    from transformer_engine.pytorch.cpp_extensions import gemm as gemm_module
+
+    _set_backend(True, "FLYDSL")
+    torch.manual_seed(42)
+    M = 64 if case == "untileable" else 512  # M % 128 != 0: FlyDSL falls back
+    A, B = create_regular_tensors(M, 512, 512, "TN", dtype=torch.bfloat16)
+    if case == "non_contiguous":
+        B = torch.randn(512, M, dtype=torch.bfloat16, device="cuda").t()
+    out = torch.zeros(M, 512, dtype=torch.bfloat16, device="cuda")
+    kwargs = {
+        "untileable": {},
+        "accumulate": {"out": out, "accumulate": True},
+        "dgelu": {"gelu": True, "grad": True},
+        "out_shape": {"out": out.view(2 * M, 256)},  # right size, wrong shape
+        "non_contiguous": {},
+    }[case]
+
+    def gemm():
+        try:
+            general_gemm(A=A, B=B, out_dtype=torch.bfloat16, layout="TN", **kwargs)
+        except Exception:  # pylint: disable=broad-except
+            pass  # the generic path's outcome (fall back or raise) is not what's tested here
+
+    gemm()  # imports the FlyDSL entry points
+    taken, generic_calls = _spy_fast_gemm(gemm_module, monkeypatch)
+    for _ in range(2):  # the second call hits the cached plan or "not planned" entry
+        gemm()
+    assert taken == [False, False]
+    assert generic_calls == [True, True]
+
+
 @requires_flydsl_mxfp4_backend
 @pytest.mark.parametrize("M, K, N", FLYDSL_MXFP4_SHAPES)
 @pytest.mark.parametrize("layout", LAYOUTS)
@@ -1213,6 +1613,536 @@ def test_flydsl_mxfp4_unsupported_shape_raises():
     A_mxfp4, B_mxfp4, _, _ = create_mxfp4_tensors(128, 512, 256, "TN")
     with pytest.raises(FlyDSLUnsupportedError):
         te_generic_gemm_flydsl(A_mxfp4, True, B_mxfp4, False, None, None, tex.DType.kBFloat16)
+
+
+@requires_flydsl_mxfp4_backend
+def test_flydsl_mxfp4_compiles_once_per_variant(monkeypatch):
+    """MXFP4 GEMMs with the same K remainder and output dtype reuse one compiled launcher,
+    whatever their shape: flydsl 0.5 re-traces a launcher on every direct call (~0.4 s)."""
+    compiled = _record_flydsl_compiles(monkeypatch)
+    torch.manual_seed(42)
+    for M, K, N in [(512, 512, 512), (512, 512, 1024)]:  # same K: one variant
+        A_mxfp4, B_mxfp4, A_deq, B_deq = create_mxfp4_tensors(M, K, N, "TN")
+
+        output = flydsl_call_gemm(A_mxfp4, B_mxfp4, "TN", out_dtype=torch.bfloat16, use_flydsl=True)
+        expected = compute_pytorch_reference(A_deq, B_deq, "TN")
+
+        assert_gemm_close(output, expected, atol=5e-3, rtol=1e-2)
+    assert len(compiled) == 1
+
+
+# --- FlyDSL MXFP8 on gfx1250 --------------------------------------------------
+#
+# The gfx1250 kernel reads TE's MXFP8 storage as is (rowwise data K-contiguous, columnwise data
+# MN-contiguous) with GEMM-swizzled scales. References dequantize each operand in the orientation
+# the GEMM reads: columnwise for A when transa is False and for B when transb is True.
+
+
+E4M3, E5M2 = tex.DType.kFloat8E4M3, tex.DType.kFloat8E5M2
+
+
+def _mxfp8(t, *, swizzled, fp8_dtype=E4M3, rowwise=True, columnwise=True):
+    quantizer = MXFP8Quantizer(fp8_dtype=fp8_dtype, rowwise=rowwise, columnwise=columnwise)
+    quantizer.optimize_for_gemm = swizzled
+    return quantizer(t)
+
+
+def create_gfx1250_mxfp8_tensors(M, K, N, layout, fp8_dtypes=(E4M3, E4M3)):
+    """GEMM-swizzled MXFP8 inputs (A and B in fp8_dtypes) plus FP32 references of the operand
+    orientations used."""
+    A_f32, B_f32 = create_regular_tensors(M, K, N, layout, dtype=torch.float32)
+    A_col, B_col = layout[0] == "N", layout[1] == "T"
+    a_fmt, b_fmt = fp8_dtypes
+    A_ref = _mxfp8(A_f32, swizzled=False, fp8_dtype=a_fmt, rowwise=not A_col, columnwise=A_col)
+    B_ref = _mxfp8(B_f32, swizzled=False, fp8_dtype=b_fmt, rowwise=not B_col, columnwise=B_col)
+    return (
+        _mxfp8(A_f32, swizzled=True, fp8_dtype=a_fmt),
+        _mxfp8(B_f32, swizzled=True, fp8_dtype=b_fmt),
+        A_ref.dequantize(dtype=torch.float32),
+        B_ref.dequantize(dtype=torch.float32),
+    )
+
+
+@requires_flydsl_gfx1250_mxfp8_backend
+@pytest.mark.parametrize("M, K, N", FLYDSL_GFX1250_MXFP8_SHAPES)
+@pytest.mark.parametrize("layout", LAYOUTS)
+@pytest.mark.parametrize(
+    "out_dtype", [torch.float32, torch.bfloat16, torch.float16], ids=["fp32", "bf16", "fp16"]
+)
+def test_flydsl_gfx1250_vs_pytorch_mxfp8(M, K, N, layout, out_dtype):
+    """Test gfx1250 MXFP8 FlyDSL GEMMs against an FP32 PyTorch reference."""
+    torch.manual_seed(42)
+    A, B, A_ref, B_ref = create_gfx1250_mxfp8_tensors(M, K, N, layout)
+    output = flydsl_call_gemm(A, B, layout, out_dtype=out_dtype, use_flydsl=True)
+    expected = compute_pytorch_reference(A_ref, B_ref, layout)
+    assert output.dtype == out_dtype
+    # The FP8 WMMA's internal sums are not exact FP32 (HipKittens matches FlyDSL bit for bit), so
+    # FP32 output uses the MXFP8 tolerance of test_flydsl_vs_pytorch_mxfp8.
+    assert_gemm_close(output, expected, atol=5e-3, rtol=1e-2)
+
+
+@requires_flydsl_gfx1250_mxfp8_backend
+@pytest.mark.parametrize("M, K, N", FLYDSL_GFX1250_MXFP8_SHAPES)
+@pytest.mark.parametrize("layout", LAYOUTS)
+def test_flydsl_gfx1250_vs_cpp_mxfp8(M, K, N, layout):
+    """Test gfx1250 MXFP8 FlyDSL GEMMs against native C++ (HipKittens)."""
+    torch.manual_seed(42)
+    A, B, _, _ = create_gfx1250_mxfp8_tensors(M, K, N, layout)
+    flydsl_out = flydsl_call_gemm(A, B, layout, out_dtype=torch.float32, use_flydsl=True)
+    cpp_out = flydsl_call_gemm(A, B, layout, out_dtype=torch.float32, use_flydsl=False)
+    assert_gemm_close(flydsl_out, cpp_out, atol=1e-3, rtol=1e-4)
+
+
+@requires_flydsl_gfx1250_mxfp8_backend
+@pytest.mark.parametrize(
+    "tiles, splits, out_dtype",
+    [
+        ((128, 128), 1, torch.float32),
+        ((256, 128), 1, torch.float32),
+        ((128, 256), 1, torch.float32),
+        ((256, 256), 1, torch.float32),
+        ((256, 128), 2, torch.float32),
+        ((128, 128), 3, torch.bfloat16),
+        ((256, 256), 3, torch.float16),
+    ],
+    ids=lambda v: str(v).replace("torch.", "").replace(", ", "x"),
+)
+@pytest.mark.parametrize("layout", LAYOUTS)
+def test_flydsl_gfx1250_mxfp8_tiles_splits(tiles, splits, out_dtype, layout, monkeypatch):
+    """Each output tile shape and split-K (uneven K splits, reduced into each output dtype)
+    matches the FP32 reference, with both output dims ending mid-tile, a K tail (1184 = 4 * 256 +
+    160) and the K stagger forced on (step 1, so the workgroup rows take every rotation)."""
+    from transformer_engine.pytorch.flydsl_kernels.gemm import mxfp8_gemm_gfx1250
+
+    monkeypatch.setattr(
+        mxfp8_gemm_gfx1250, "plan_gemm", lambda m, n, k, num_cus, max_splits: (*tiles, splits)
+    )
+    monkeypatch.setattr(mxfp8_gemm_gfx1250, "_stagger_step", lambda workgroups, num_cus: 1)
+    torch.manual_seed(42)
+    A, B, A_ref, B_ref = create_gfx1250_mxfp8_tensors(544, 1184, 800, layout)
+    output = flydsl_call_gemm(A, B, layout, out_dtype=out_dtype, use_flydsl=True)
+    expected = compute_pytorch_reference(A_ref, B_ref, layout)
+    assert_gemm_close(output, expected, atol=5e-3, rtol=1e-2)
+
+
+@requires_flydsl_gfx1250_mxfp8_backend
+@pytest.mark.parametrize("fp8_dtypes", [(E4M3, E5M2), (E5M2, E4M3), (E5M2, E5M2)])
+@pytest.mark.parametrize("layout", LAYOUTS)
+def test_flydsl_gfx1250_mxfp8_formats(fp8_dtypes, layout):
+    """E5M2 operands, alone or with E4M3, against the FP32 reference and native C++ (HipKittens)."""
+    torch.manual_seed(42)
+    A, B, A_ref, B_ref = create_gfx1250_mxfp8_tensors(544, 1280, 800, layout, fp8_dtypes)
+    output = flydsl_call_gemm(A, B, layout, out_dtype=torch.float32, use_flydsl=True)
+    expected = compute_pytorch_reference(A_ref, B_ref, layout)
+    assert_gemm_close(output, expected, atol=5e-3, rtol=1e-2)
+    cpp_out = flydsl_call_gemm(A, B, layout, out_dtype=torch.float32, use_flydsl=False)
+    assert_gemm_close(output, cpp_out, atol=1e-3, rtol=1e-4)
+
+
+# Epilogues: (alpha, beta, bias dtype, GELU); beta != 0 accumulates into the given output.
+GFX1250_EPILOGUES = {
+    "accumulate": (1.0, 1.0, None, False),
+    "alpha_beta": (0.5, -0.25, None, False),
+    "bias_bf16": (1.0, 0.0, torch.bfloat16, False),
+    "bias_fp32_accumulate": (1.0, 1.0, torch.float32, False),
+    "gelu": (1.0, 0.0, None, True),
+    "gelu_bias_alpha": (0.5, 0.0, torch.bfloat16, True),
+}
+
+
+def _gfx1250_epilogue_gemm(A, B, layout, out_dtype, epilogue, d_init, bias, use_flydsl):
+    """general_gemm with one of GFX1250_EPILOGUES; returns (output, gelu_input)."""
+    alpha, beta, _, gelu = GFX1250_EPILOGUES[epilogue]
+    _set_backend(use_flydsl, "FLYDSL")
+    (output, bias_grad, gelu_input, _), fell_back = _run_capturing_fallback(
+        lambda: general_gemm(
+            A=A,
+            B=B,
+            out_dtype=out_dtype,
+            layout=layout,
+            out=d_init.clone() if beta else None,
+            alpha=alpha,
+            beta=beta if beta else None,
+            accumulate=beta != 0,
+            bias=bias,
+            gelu=gelu,
+        )
+    )
+    _assert_flydsl_ran(use_flydsl, fell_back)
+    assert bias_grad is None
+    assert (gelu_input is not None) == gelu
+    return output, gelu_input
+
+
+@requires_flydsl_gfx1250_mxfp8_backend
+@pytest.mark.parametrize("epilogue", list(GFX1250_EPILOGUES))
+@pytest.mark.parametrize("splits", [None, 3], ids=["auto", "split3"])
+@pytest.mark.parametrize("out_dtype", [torch.float32, torch.bfloat16], ids=["fp32", "bf16"])
+@pytest.mark.parametrize("layout", LAYOUTS)
+def test_flydsl_gfx1250_mxfp8_epilogue(epilogue, splits, out_dtype, layout, monkeypatch):
+    """D = gelu?(alpha * A B + beta * D + bias) against the FP32 reference: accumulation, also
+    through the split-K reduction, alpha, BF16 and FP32 bias, and GELU with its saved input."""
+    from transformer_engine.pytorch.flydsl_kernels.gemm import mxfp8_gemm_gfx1250
+
+    alpha, beta, bias_dtype, gelu = GFX1250_EPILOGUES[epilogue]
+    if splits is not None:
+        if bias_dtype is not None or gelu:
+            pytest.skip("bias and GELU run without split-K")
+        monkeypatch.setattr(
+            mxfp8_gemm_gfx1250, "plan_gemm", lambda m, n, k, num_cus, max_splits: (128, 128, splits)
+        )
+    torch.manual_seed(42)
+    A, B, A_ref, B_ref = create_gfx1250_mxfp8_tensors(544, 1280, 800, layout)
+    expected = alpha * compute_pytorch_reference(A_ref, B_ref, layout)
+    d_init = torch.randn(expected.shape, dtype=out_dtype, device="cuda")
+    bias = None
+    if bias_dtype is not None:
+        bias = torch.randn(expected.shape[-1], dtype=bias_dtype, device="cuda")
+        expected = expected + bias.float()
+    if beta:
+        expected = expected + beta * d_init.float()
+    output, gelu_input = _gfx1250_epilogue_gemm(
+        A, B, layout, out_dtype, epilogue, d_init, bias, use_flydsl=True
+    )
+    assert output.dtype == out_dtype
+    if gelu:
+        # Like TE's C++ GEMM, the GELU input comes in the bias dtype (BF16 without bias).
+        assert gelu_input.dtype == (bias_dtype or torch.bfloat16)
+        assert_gemm_close(gelu_input, expected, atol=5e-3, rtol=1e-2)
+        expected = gelu_tanh_ref(expected)
+    assert_gemm_close(output, expected, atol=5e-3, rtol=1e-2)
+
+
+@requires_flydsl_gfx1250_mxfp8_backend
+@pytest.mark.parametrize("epilogue", list(GFX1250_EPILOGUES))
+def test_flydsl_gfx1250_vs_cpp_mxfp8_epilogue(epilogue):
+    """TN epilogues (the layout HipKittens' GELU epilogues take) match native C++."""
+    torch.manual_seed(42)
+    _, _, bias_dtype, gelu = GFX1250_EPILOGUES[epilogue]
+    # HipKittens' bias epilogue takes the output dtype (or BF16 with FP32 output).
+    out_dtype = torch.float32 if bias_dtype == torch.float32 else torch.bfloat16
+    A, B, A_ref, B_ref = create_gfx1250_mxfp8_tensors(544, 1280, 800, "TN")
+    shape = compute_pytorch_reference(A_ref, B_ref, "TN").shape
+    d_init = torch.randn(shape, dtype=out_dtype, device="cuda")
+    bias = None
+    if bias_dtype is not None:
+        bias = torch.randn(shape[-1], dtype=bias_dtype, device="cuda")
+    results = [
+        _gfx1250_epilogue_gemm(A, B, "TN", out_dtype, epilogue, d_init, bias, use_flydsl)
+        for use_flydsl in (True, False)
+    ]
+    assert_gemm_close(results[0][0], results[1][0], atol=5e-3, rtol=1e-2)
+    if gelu:
+        assert results[0][1].dtype == results[1][1].dtype
+        assert_gemm_close(results[0][1], results[1][1], atol=5e-3, rtol=1e-2)
+
+
+@requires_flydsl_gfx1250_mxfp8_backend
+@pytest.mark.parametrize("epilogue", ["plain", *GFX1250_EPILOGUES])
+@pytest.mark.parametrize("M, K, N", [(544, 1184, 800), (256, 8192, 256)], ids=["edges", "split_k"])
+@pytest.mark.parametrize("input_3d", [False, True], ids=["2d", "3d"])
+@pytest.mark.parametrize("layout", LAYOUTS)
+def test_flydsl_gfx1250_mxfp8_fast_path(layout, input_3d, M, K, N, epilogue, monkeypatch):
+    """general_gemm runs the common gfx1250 MXFP8 GEMMs (epilogues, the planner's split-K, 3-D
+    inputs) through fast_mxfp8_gfx1250, which gives what te_generic_gemm_flydsl gives, bit for
+    bit."""
+    from transformer_engine.pytorch.cpp_extensions import gemm as gemm_module
+
+    alpha, beta, bias_dtype, gelu = {"plain": (1.0, 0.0, None, False), **GFX1250_EPILOGUES}[
+        epilogue
+    ]
+    torch.manual_seed(42)
+    A, B, A_ref, B_ref = create_gfx1250_mxfp8_tensors(M, K, N, layout)
+    if input_3d:
+        _, B_f32 = create_regular_tensors(M, K, N, layout, dtype=torch.float32)
+        B = _mxfp8(B_f32.view(2, B_f32.shape[0] // 2, B_f32.shape[1]), swizzled=True)
+    shape = compute_pytorch_reference(A_ref, B_ref, layout).shape
+    d_init = torch.randn(shape, dtype=torch.bfloat16, device="cuda")
+    bias = None if bias_dtype is None else torch.randn(shape[-1], dtype=bias_dtype, device="cuda")
+
+    def gemm():
+        _set_backend(True, "FLYDSL")
+        (out, _, gelu_input, _), fell_back = _run_capturing_fallback(
+            lambda: general_gemm(
+                A=A,
+                B=B,
+                out_dtype=torch.bfloat16,
+                layout=layout,
+                out=d_init.clone() if beta else None,
+                alpha=alpha,
+                beta=beta if beta else None,
+                accumulate=beta != 0,
+                bias=bias,
+                gelu=gelu,
+            )
+        )
+        _assert_flydsl_ran(True, fell_back)
+        return out, gelu_input
+
+    gemm()  # imports the FlyDSL entry points
+    fast, fast_gfx950, generic, unsupported = gemm_module._flydsl_gemm_fns
+    taken = []
+
+    def spy(*args, **kwargs):
+        result = fast(*args, **kwargs)
+        taken.append(result is not None)
+        return result
+
+    monkeypatch.setattr(
+        gemm_module, "_flydsl_gemm_fns", (spy, fast_gfx950, generic, unsupported)
+    )
+    fast_out = gemm()
+    assert taken == [True]
+    monkeypatch.setattr(
+        gemm_module,
+        "_flydsl_gemm_fns",
+        (lambda *args, **kwargs: None, fast_gfx950, generic, unsupported),
+    )
+    general_out = gemm()
+    for fast_t, general_t in zip(fast_out, general_out):
+        assert (fast_t is None) == (general_t is None)
+        if fast_t is not None:
+            assert fast_t.shape == general_t.shape and fast_t.dtype == general_t.dtype
+            assert torch.equal(fast_t, general_t)
+
+
+@requires_flydsl_gfx1250_mxfp8_backend
+@pytest.mark.parametrize("layout", LAYOUTS)
+def test_flydsl_gfx1250_mxfp8_compact_scales(layout):
+    """Operands with compact scales (e.g. primary FP8 weights, which are not pre-swizzled) get
+    swizzled scales for each GEMM, as in TE's C++ GEMM: results match those of GEMM-swizzled
+    operands bit for bit, and the operands keep their compact scales."""
+    torch.manual_seed(42)
+    A_f32, B_f32 = create_regular_tensors(544, 864, 800, layout, dtype=torch.float32)
+    A, B = _mxfp8(A_f32, swizzled=False), _mxfp8(B_f32, swizzled=False)
+    scales = [(t._rowwise_scale_inv.clone(), t._columnwise_scale_inv.clone()) for t in (A, B)]
+    A_swz, B_swz = _mxfp8(A_f32, swizzled=True), _mxfp8(B_f32, swizzled=True)
+    expected = flydsl_call_gemm(A_swz, B_swz, layout, out_dtype=torch.float32)
+    for operands in ((A, B_swz), (A_swz, B), (A, B)):
+        assert torch.equal(flydsl_call_gemm(*operands, layout, out_dtype=torch.float32), expected)
+    for t, (rowwise, columnwise) in zip((A, B), scales):
+        assert not t._with_gemm_swizzled_scales
+        assert torch.equal(t._rowwise_scale_inv, rowwise)
+        assert torch.equal(t._columnwise_scale_inv, columnwise)
+
+
+@requires_flydsl_gfx1250_mxfp8_backend
+@pytest.mark.parametrize(
+    "config",
+    ["bias_grad", "gelu_grad", "gelu_accumulate", "quantizer"],
+)
+def test_flydsl_gfx1250_mxfp8_unsupported_raises(config):
+    """gfx1250 MXFP8 configs the kernel does not serve raise FlyDSLUnsupportedError (fallback)."""
+    from transformer_engine.pytorch.flydsl_kernels.gemm import (
+        FlyDSLUnsupportedError,
+        te_generic_gemm_flydsl,
+    )
+
+    torch.manual_seed(42)
+    M, K, N = 512, 512, 512
+    A_f32, B_f32 = create_regular_tensors(M, K, N, "TN", dtype=torch.float32)
+    A, B = _mxfp8(A_f32, swizzled=True), _mxfp8(B_f32, swizzled=True)
+    D, quantizer, kwargs = None, None, {}
+    if config == "bias_grad":
+        kwargs = dict(bias=torch.randn(N, device="cuda", dtype=torch.bfloat16), grad=True)
+    elif config == "gelu_grad":
+        kwargs = dict(gelu=True, grad=True)
+    elif config == "gelu_accumulate":
+        D = torch.zeros(M, N, device="cuda", dtype=torch.bfloat16)
+        kwargs = dict(gelu=True, accumulate=True, beta=1.0, bias_type=tex.DType.kBFloat16)
+    elif config == "quantizer":
+        quantizer = MXFP8Quantizer(fp8_dtype=E4M3, rowwise=True, columnwise=True)
+    with pytest.raises(FlyDSLUnsupportedError):
+        te_generic_gemm_flydsl(A, True, B, False, D, quantizer, tex.DType.kBFloat16, **kwargs)
+
+
+# Tensors above 4 GiB: operand offsets of late slot fills and output offsets need 64-bit math.
+# Each case peaks at 16 GiB of GPU memory.
+GFX1250_LARGE_FREE_BYTES = 24 << 30
+GFX1250_LARGE_CASES = [
+    "colwise_A_NN",
+    "colwise_B_NT",
+    "rowwise_A_TN",
+    "output_gelu_bias",
+    "output_accumulate",
+]
+
+
+def _pm1(*shape):
+    """Random +-1 (BF16): MXFP8 holds +-1 exactly, so GEMMs of them are exact integer sums."""
+    return torch.empty(shape, dtype=torch.bfloat16, device="cuda").bernoulli_().mul_(2).sub_(1)
+
+
+@requires_flydsl_gfx1250_mxfp8_backend
+@pytest.mark.parametrize("case", GFX1250_LARGE_CASES)
+def test_flydsl_gfx1250_mxfp8_large_tensors(case):
+    """4.5 GiB operands (MN- or K-contiguous), outputs and GELU inputs match exact references.
+    Operands are +-1, so results are exact integers; a large operand is the outer product of two
+    sign vectors, which makes the expected output an outer product as well."""
+    if torch.cuda.mem_get_info()[0] < GFX1250_LARGE_FREE_BYTES:
+        pytest.skip(f"needs {GFX1250_LARGE_FREE_BYTES >> 30} GiB of free GPU memory")
+    torch.manual_seed(42)
+    k_big, mn_big = 65536, 73728  # 4.5 GiB of FP8
+    if case == "colwise_A_NN":  # A (K, M), read columnwise: MN-contiguous kernel operand b
+        s, t, B_ref = _pm1(k_big), _pm1(mn_big), _pm1(32, k_big)
+        A = _mxfp8(torch.outer(s, t), swizzled=True, rowwise=False, columnwise=True)
+        B = _mxfp8(B_ref, swizzled=True, rowwise=True, columnwise=False)
+        output = flydsl_call_gemm(A, B, "NN", out_dtype=torch.float32)
+        assert torch.equal(output, torch.outer(B_ref.float() @ s.float(), t.float()))
+        return
+    if case == "colwise_B_NT":  # B (K, N), read columnwise: MN-contiguous kernel operand a
+        s, u, A_ref = _pm1(k_big), _pm1(mn_big), _pm1(k_big, 32)
+        A = _mxfp8(A_ref, swizzled=True, rowwise=False, columnwise=True)
+        B = _mxfp8(torch.outer(s, u), swizzled=True, rowwise=False, columnwise=True)
+        output = flydsl_call_gemm(A, B, "NT", out_dtype=torch.float32)
+        assert torch.equal(output, torch.outer(u.float(), s.float() @ A_ref.float()))
+        return
+    if case == "rowwise_A_TN":  # A (M, K), read rowwise: K-contiguous kernel operand b
+        s, t, B_ref = _pm1(k_big), _pm1(mn_big), _pm1(32, k_big)
+        A = _mxfp8(torch.outer(t, s), swizzled=True, rowwise=True, columnwise=False)
+        B = _mxfp8(B_ref, swizzled=True, rowwise=True, columnwise=False)
+        output = flydsl_call_gemm(A, B, "TN", out_dtype=torch.float32)
+        assert torch.equal(output, torch.outer(B_ref.float() @ s.float(), t.float()))
+        return
+    # TN with a BF16 output (and GELU input) of N x M = 65536 x 36864: 4.5 GiB each.
+    rows, cols = 65536, 36864
+    A_ref, B_ref = _pm1(cols, 32), _pm1(rows, 32)
+    A = _mxfp8(A_ref, swizzled=True, rowwise=True, columnwise=False)
+    B = _mxfp8(B_ref, swizzled=True, rowwise=True, columnwise=False)
+    if case == "output_gelu_bias":
+        bias = _pm1(cols)
+        output, gelu_input = flydsl_call_gemm_with_gelu(A, B, "TN", torch.bfloat16, bias=bias)
+    else:
+        d_init = _pm1(rows, cols)
+        output, _ = _gfx1250_epilogue_gemm(
+            A, B, "TN", torch.bfloat16, "accumulate", d_init, None, use_flydsl=True
+        )
+    block = 8192  # rows compared at once, bounding the FP32 temporaries
+    for r in range(0, rows, block):
+        expected = B_ref[r : r + block].float() @ A_ref.float().T
+        if case == "output_gelu_bias":
+            expected += bias.float()
+            assert torch.equal(gelu_input[r : r + block].float(), expected)
+            expected = gelu_tanh_ref(expected)
+            assert_gemm_close(output[r : r + block], expected, atol=5e-3, rtol=1e-2)
+        else:
+            expected += d_init[r : r + block].float()
+            assert torch.equal(output[r : r + block].float(), expected)
+
+
+# --- CU reservation (NVTE_EXT_MARGIN_SM) ---------------------------------------
+
+
+def _gpu_time_ms(fn, reps=10):
+    """GPU time of one fn() call in ms: the launches queue up behind a GPU busy-wait, so the timed
+    window holds no host launch overhead."""
+    start, end = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
+    torch.cuda._sleep(20_000_000)
+    start.record()
+    for _ in range(reps):
+        fn()
+    end.record()
+    torch.cuda.synchronize()
+    return start.elapsed_time(end) / reps
+
+
+@pytest.mark.parametrize("kind", ["bf16", "mxfp8"])
+def test_flydsl_cu_reservation(kind, monkeypatch):
+    """NVTE_EXT_MARGIN_SM confines FlyDSL GEMMs to the CUs it leaves, as it does the C++ GEMMs: on
+    5% of the CUs, a GEMM runs over 5x slower than on all of them and matches the reference."""
+    if not (_flydsl_available if kind == "bf16" else _flydsl_mxfp4_available):
+        pytest.skip(f"FlyDSL {kind} GEMMs run on {'gfx950' if kind == 'bf16' else 'gfx1250'}")
+    torch.manual_seed(42)
+    M, K, N = 4096, 2048, 4096
+    if kind == "bf16":
+        A, B = create_regular_tensors(M, K, N, "TN", dtype=torch.bfloat16)
+        A_ref, B_ref, tols = A.float(), B.float(), dict(atol=1e-3, rtol=1e-2)
+    else:
+        A, B, A_ref, B_ref = create_gfx1250_mxfp8_tensors(M, K, N, "TN")
+        tols = dict(atol=5e-3, rtol=1e-2)
+
+    def gemm():
+        return flydsl_call_gemm(A, B, "TN", out_dtype=torch.float32)
+
+    cus = torch.cuda.get_device_properties(torch.cuda.current_device()).multi_processor_count
+    margin = str(cus - cus * 5 // 100)
+    monkeypatch.setenv("NVTE_EXT_MARGIN_SM", margin)
+    assert_gemm_close(gemm(), compute_pytorch_reference(A_ref, B_ref, "TN"), **tols)
+    # Full and reserved samples alternate, so a clock change moves both; anything else running
+    # only adds time, so the fastest sample of each is compared.
+    full, reserved = [], []
+    for _ in range(5):
+        monkeypatch.delenv("NVTE_EXT_MARGIN_SM")
+        full.append(_gpu_time_ms(gemm))
+        monkeypatch.setenv("NVTE_EXT_MARGIN_SM", margin)
+        reserved.append(_gpu_time_ms(gemm))
+    assert min(reserved) > 5 * min(full), f"{min(reserved)} ms reserved vs {min(full)} ms full"
+
+
+@requires_flydsl_gfx1250_mxfp8_backend
+def test_flydsl_cu_reservation_graph_capture(monkeypatch):
+    """Under NVTE_EXT_MARGIN_SM, a CUDA graph captures FlyDSL GEMMs on the capturing stream (graph
+    replay does not use a stream's queue, which holds the CU mask), and they replay correctly."""
+    torch.manual_seed(42)
+    A, B, _, _ = create_gfx1250_mxfp8_tensors(512, 1024, 768, "TN")
+    eager = flydsl_call_gemm(A, B, "TN", out_dtype=torch.float32)
+    monkeypatch.setenv("NVTE_EXT_MARGIN_SM", "16")
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        captured = flydsl_call_gemm(A, B, "TN", out_dtype=torch.float32)
+    graph.replay()
+    torch.cuda.synchronize()
+    assert torch.equal(captured, eager)
+
+
+@requires_flydsl_gfx1250_mxfp8_backend
+@requires_mxfp8_support
+@pytest.mark.parametrize("bias", [False, True], ids=["no_bias", "bias"])
+@pytest.mark.parametrize("fuse_wgrad_accumulation", [False, True], ids=["wgrad", "main_grad"])
+@pytest.mark.parametrize("fp8_weights", [False, True], ids=["bf16_weights", "fp8_weights"])
+def test_flydsl_gfx1250_mxfp8_linear(bias, fuse_wgrad_accumulation, fp8_weights):
+    """te.Linear forward and backward under the MXFP8 recipe on FlyDSL (TN fprop with its fused
+    bias, NN dgrad, NT wgrad accumulating into main_grad, all run by FlyDSL) match the native C++
+    backend, also with primary FP8 weights (quantized_model_init), whose scales are compact."""
+    import transformer_engine.pytorch as te
+    from transformer_engine.common.recipe import MXFP8BlockScaling
+
+    torch.manual_seed(42)
+    in_features, out_features = 1024, 768
+    x0 = torch.randn(2, 512, in_features, device="cuda", dtype=torch.bfloat16)
+    dy = torch.randn(2, 512, out_features, device="cuda", dtype=torch.bfloat16)
+
+    def fwd_bwd():
+        torch.manual_seed(7)
+        with te.quantized_model_init(enabled=fp8_weights, recipe=MXFP8BlockScaling()):
+            linear = te.Linear(
+                in_features,
+                out_features,
+                bias=bias,
+                params_dtype=torch.bfloat16,
+                fuse_wgrad_accumulation=fuse_wgrad_accumulation,
+            )
+        if bias:
+            with torch.no_grad():
+                linear.bias.normal_()
+        if fuse_wgrad_accumulation:
+            linear.weight.main_grad = torch.full(
+                linear.weight.shape, 0.5, device="cuda", dtype=torch.float32
+            )
+        x = x0.clone().requires_grad_(True)
+        with te.autocast(enabled=True, recipe=MXFP8BlockScaling()):
+            y = linear(x)
+        y.backward(dy)
+        wgrad = linear.weight.main_grad if fuse_wgrad_accumulation else linear.weight.grad
+        return (y.detach(), x.grad, wgrad) + ((linear.bias.grad,) if bias else ())
+
+    results = {}
+    for use_flydsl in (True, False):
+        _set_backend(use_flydsl, "FLYDSL")
+        results[use_flydsl], fell_back = _run_capturing_fallback(fwd_bwd)
+        _assert_flydsl_ran(use_flydsl, fell_back)
+    for flydsl_t, cpp_t in zip(results[True], results[False]):
+        assert_gemm_close(flydsl_t, cpp_t, atol=5e-3, rtol=1e-2)
 
 
 # --- Approach 2: FlyDSL vs native C++ ``generic_gemm`` reference --------------

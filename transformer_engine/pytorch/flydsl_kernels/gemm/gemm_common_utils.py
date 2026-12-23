@@ -12,7 +12,9 @@ private copies. Anything that varies by element type (global-swizzle layouts,
 G2S/S2R loaders, buffer-tensor makers) stays in the per-dtype modules.
 """
 
+import flydsl.compiler as flyc
 import flydsl.expr as fx
+import torch
 from flydsl._mlir import ir
 from flydsl._mlir.dialects import llvm, scf
 from flydsl.expr import arith, const_expr, range_constexpr, rocdl
@@ -123,6 +125,65 @@ def require_launch_size(label, *tensors):
                 f"FlyDSL {label} operand {name} is {nbytes} bytes, which exceeds "
                 f"the int32 launch-argument limit of {_MAX_LAUNCH_BYTES}"
             )
+
+
+# Compiled launchers by variant (see launch_compiled).
+_COMPILED_LAUNCHES = {}
+
+
+def _launch_arg_variant(arg):
+    if isinstance(arg, torch.Tensor):
+        strides = arg.stride()
+        return arg.dtype, arg.device, len(strides), strides.index(1) if 1 in strides else -1
+    return type(arg)
+
+
+def launch_compiled(launcher, key, *args):
+    """Launch the ``@flyc.jit`` function ``launcher`` with the positional ``args``, compiled once
+    per variant.
+
+    flydsl 0.5 traces a ``@flyc.jit`` function on every direct call, even when its kernel is
+    cached (about 0.4 s per gfx1250 MXFP4 GEMM); only a ``flyc.compile`` result skips that. A
+    variant is the launcher, ``key`` (whatever else its code depends on, such as its constexpr
+    arguments, which a compiled launcher ignores) and each argument's type, or a tensor's dtype,
+    device, rank and stride-1 dimension: flydsl compiles torch tensors with dynamic shapes and
+    strides, so one compile serves every shape, as flydsl's own cache does. The compiling call
+    launches the kernel too.
+
+    Returns the compiled launcher (None in flydsl's compile-only mode), which a caller that has
+    checked its arguments' variant itself may call directly with the same kinds of arguments.
+    """
+    variant = (launcher, key, *map(_launch_arg_variant, args))
+    compiled = _COMPILED_LAUNCHES.get(variant)
+    if compiled is not None:
+        compiled(*args)
+        return compiled
+    compiled = flyc.compile(launcher, *args)
+    if compiled is not None:  # None in flydsl's compile-only mode
+        _COMPILED_LAUNCHES[variant] = compiled
+    return compiled
+
+
+# One zeroed 1-element tensor per (dtype, device), by dummy_buffer.
+_DUMMY_BUFFERS = {}
+
+
+def dummy_buffer(dtype: torch.dtype, device: torch.device) -> torch.Tensor:
+    """A zeroed 1-element tensor for a kernel's unused optional operand (bias or aux).
+
+    The kernels read bias and write aux only in the epilogues that use them, so one tensor per
+    dtype and device can stand in for every call, saving an allocation and a fill kernel per
+    GEMM. While a CUDA graph is being captured a new tensor is returned instead: caching one
+    allocated in the graph's private pool would tie it to that graph.
+    """
+    key = (dtype, device)
+    buf = _DUMMY_BUFFERS.get(key)
+    if buf is None:
+        buf = torch.zeros(1, dtype=dtype, device=device)
+        if torch.cuda.is_current_stream_capturing():
+            return buf
+        _DUMMY_BUFFERS[key] = buf
+    return buf
 
 
 def cdiv(numer: int, denom: int) -> int:
