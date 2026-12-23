@@ -33,6 +33,9 @@ namespace grouped_gemm {
 using RowMajor = ck_tile::tensor_layout::gemm::RowMajor;
 using ColMajor = ck_tile::tensor_layout::gemm::ColumnMajor;
 
+// Stages through pinned memory: hipMemcpyAsync from pageable memory can block until the stream drains.
+void copy_kargs_to_device_async(void* dst, const void* src, size_t bytes, hipStream_t stream);
+
 template <typename TileCfg>
 using GroupedGemmShape = ck_tile::TileGemmShape<
     ck_tile::sequence<TileCfg::M_Tile, TileCfg::N_Tile, TileCfg::K_Tile>,
@@ -180,11 +183,10 @@ static inline bool launch_grouped_gemm_kernel(const DescContainer& descs,
     return false;
   }
 
-  NVTE_CHECK_CUDA(hipMemcpyAsync(ctx.workspace,
-                                  kargs.data(),
-                                  kargs.size() * sizeof(typename decltype(kargs)::value_type),
-                                  hipMemcpyHostToDevice,
-                                  ctx.stream));
+  copy_kargs_to_device_async(ctx.workspace,
+                             kargs.data(),
+                             kargs.size() * sizeof(typename decltype(kargs)::value_type),
+                             ctx.stream);
 
   ck_tile::launch_kernel(
       stream_cfg, ck_tile::make_kernel<kBlockPerCu>(

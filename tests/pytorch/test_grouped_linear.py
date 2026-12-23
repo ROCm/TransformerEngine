@@ -170,6 +170,19 @@ def get_nvfp4_inp_supported_dtypes(recipe: recipe.Recipe, dtype: torch.dtype) ->
     return supported_input_dtypes
 
 
+def grouped_gemm_backend_from_env() -> bool:
+    """Whether the environment selects a grouped GEMM backend, which is not bit-exact with the
+    per-GEMM reference."""
+    return any(
+        os.getenv(name, "0") == "1"
+        for name in (
+            "NVTE_USE_CUTLASS_GROUPED_GEMM",
+            "NVTE_USE_CK_GROUPED_GEMM",
+            "NVTE_USE_HIPKITTENS_GROUPED_GEMM",
+        )
+    )
+
+
 def dtype_tols(dtype: torch.dtype) -> Dict[str, float]:
     if dtype == torch.float32:
         return dict(rtol=1.3e-6, atol=1e-5)
@@ -438,7 +451,7 @@ def test_grouped_linear_accuracy(
     )
 
     atol, rtol = 0, 0
-    if use_cutlass:
+    if use_cutlass or grouped_gemm_backend_from_env():
         atol, rtol = 1e-3, 1e-3
         if IS_HIP_EXTENSION:
             atol, rtol = 1e-3, 8e-3

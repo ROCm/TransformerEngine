@@ -67,13 +67,17 @@ struct GroupedGemKernelParam_Wmma {
 //    -> [MN/32, KScale/4, 32, 4]
 //
 // For A scales, rows=M and output_rows is M padded to M_Warp_Tile.
-// For B scales, rows=N and output_rows is currently N.
-template <typename ScaleType, ck_tile::index_t ScaleBlockSize, bool KStride>
+// For B scales, rows=N and output_rows is N padded to N_Warp_Tile.
+// GemmSwizzled is swizzle.cu's [KScale/4, MN_pad, 4] layout.
+enum struct MxScaleSrcLayout { RowwiseCompact, ColwiseCompact, GemmSwizzled };
+
+template <typename ScaleType, ck_tile::index_t ScaleBlockSize, MxScaleSrcLayout SrcLayout>
 __global__ void preshuffle_scale_gfx1250_kernel(const ScaleType *__restrict__ src,
                                                 ScaleType *__restrict__ dst,
                                                 int actual_rows,
                                                 int output_rows,
-                                                int KScale) {
+                                                int KScale,
+                                                int src_stride) {
   static_assert(ScaleBlockSize == 32 && sizeof(ScaleType) == 1,
                 "gfx1250 scale preshuffle only supports 8-bit scale with ScaleBlockSize=32");
   constexpr int MPerXdlops = 16;
@@ -99,23 +103,28 @@ __global__ void preshuffle_scale_gfx1250_kernel(const ScaleType *__restrict__ sr
       (iKRepeat * KStep * KPack) * (MNStep * MNPack) +
       tempmn * (KStep * KPack) +
       tempk;
-  ScaleType value{};
+  // CK requires finite padding scales; a default-constructed e8m0 is NaN (0xFF).
+  const auto *src_bytes = reinterpret_cast<const uint8_t *>(src);
+  uint8_t value         = 0;
   if (mn < actual_rows) {
-    if constexpr (KStride) {
-      value = src[mn * KScale + k];
+    if constexpr (SrcLayout == MxScaleSrcLayout::RowwiseCompact) {
+      value = src_bytes[mn * src_stride + k];
+    } else if constexpr (SrcLayout == MxScaleSrcLayout::ColwiseCompact) {
+      value = src_bytes[k * src_stride + mn];
     } else {
-      value = src[k * actual_rows + mn];
+      value = src_bytes[(k / KStep) * src_stride * KStep + mn * KStep + k % KStep];
     }
   }
-  dst[outputIndex] = value;
+  reinterpret_cast<uint8_t *>(dst)[outputIndex] = value;
 }
 
-template <typename ScaleType, ck_tile::index_t ScaleBlockSize, bool KStride>
+template <typename ScaleType, ck_tile::index_t ScaleBlockSize, MxScaleSrcLayout SrcLayout>
 void preShuffleScaleBuffer_gfx1250(const ScaleType *src,
                                    ScaleType *dst,
                                    int actual_rows,
                                    int output_rows,
                                    int KScale,
+                                   int src_stride,
                                    hipStream_t stream) {
   constexpr int KPerXdlops = 128;
   constexpr int KStep      = KPerXdlops / ScaleBlockSize; // 4
@@ -124,9 +133,12 @@ void preShuffleScaleBuffer_gfx1250(const ScaleType *src,
                "i.e. original K must be a multiple of 128 for ScaleBlockSize=32.");
   }
   const int total = output_rows * KScale;
+  if (total == 0) {
+    return;
+  }
   constexpr int block_size = 256;
   const int grid_size      = (total + block_size - 1) / block_size;
-  hipLaunchKernelGGL((preshuffle_scale_gfx1250_kernel<ScaleType, ScaleBlockSize, KStride>),
+  hipLaunchKernelGGL((preshuffle_scale_gfx1250_kernel<ScaleType, ScaleBlockSize, SrcLayout>),
                      dim3(grid_size),
                      dim3(block_size),
                      0,
@@ -135,8 +147,34 @@ void preShuffleScaleBuffer_gfx1250(const ScaleType *src,
                      dst,
                      actual_rows,
                      output_rows,
-                     KScale);
+                     KScale,
+                     src_stride);
   NVTE_CHECK_CUDA(hipGetLastError());
+}
+
+template <typename ScaleType>
+void preShuffleTEScales_gfx1250(const transformer_engine::SimpleTensor &scales,
+                                bool columnwise,
+                                bool gemm_swizzled,
+                                ScaleType *dst,
+                                int actual_rows,
+                                int output_rows,
+                                int KScale,
+                                hipStream_t stream) {
+  const auto *src = reinterpret_cast<const ScaleType *>(scales.dptr);
+  // Rowwise scale_inv is [MN_pad, KScale_pad], columnwise [KScale_pad, MN_pad]; swizzled keeps the shape.
+  const int mn_pad   = static_cast<int>(columnwise ? scales.shape[1] : scales.shape[0]);
+  const int k_stride = static_cast<int>(scales.shape[1]);
+  if (gemm_swizzled) {
+    preShuffleScaleBuffer_gfx1250<ScaleType, ScaleBlockSize, MxScaleSrcLayout::GemmSwizzled>(
+      src, dst, actual_rows, output_rows, KScale, mn_pad, stream);
+  } else if (columnwise) {
+    preShuffleScaleBuffer_gfx1250<ScaleType, ScaleBlockSize, MxScaleSrcLayout::ColwiseCompact>(
+      src, dst, actual_rows, output_rows, KScale, mn_pad, stream);
+  } else {
+    preShuffleScaleBuffer_gfx1250<ScaleType, ScaleBlockSize, MxScaleSrcLayout::RowwiseCompact>(
+      src, dst, actual_rows, output_rows, KScale, k_stride, stream);
+  }
 }
 
 template <typename Kernel>
@@ -277,11 +315,10 @@ bool invoke_mx_grouped_gemm(const std::vector<mx_grouped_gemm_kargs> &descs,
       }
       const dim3 blocks = Kernel::BlockSize();
       const dim3 grids  = Kernel::GridSize(kargs);
-      NVTE_CHECK_CUDA(hipMemcpyAsync(ctx.workspace,
-                                     kargs.data(),
-                                     kargs.size() * sizeof(typename decltype(kargs)::value_type),
-                                     hipMemcpyHostToDevice,
-                                     ctx.stream));
+      copy_kargs_to_device_async(ctx.workspace,
+                                 kargs.data(),
+                                 kargs.size() * sizeof(typename decltype(kargs)::value_type),
+                                 ctx.stream);
       ck_tile::ignore = ck_tile::launch_kernel(
         stream_cfg, ck_tile::make_kernel<MXFP8GemmConfig::kBlockPerCu>(
                       Gfx1250OnlyKernel<Kernel>{}, grids, blocks, 0,
@@ -300,7 +337,7 @@ bool ck_tile_mx_grouped_gemm(const NVTETensor *A,
                              bool transA,
                              bool transB,
                              NVTETensor *workspace,
-                             bool accumulate,  // ignored for now
+                             bool accumulate,
                              hipStream_t stream) {
 
   const bool warn_fallback =
@@ -315,6 +352,15 @@ bool ck_tile_mx_grouped_gemm(const NVTETensor *A,
 
   if (group_num <= 0) {
     return true;
+  }
+
+  // The TDM epilogue always overwrites C, and CK's MX GEMM cannot read D back as a fused D tensor
+  // (MxGemmKernel's D-tensor path does not compile), so accumulate falls back.
+  if (accumulate) {
+    if (warn_fallback) {
+      NVTE_WARN("ck_tile_mx_grouped_gemm: accumulate is not supported. Falling back.");
+    }
+    return false;
   }
 
   // Normalize input mats
@@ -343,15 +389,6 @@ bool ck_tile_mx_grouped_gemm(const NVTETensor *A,
   const auto &B0_data = use_b_colwise_data ? B0_te->columnwise_data : B0_te->data;
   const auto &A0_scale = use_a_colwise_data ? A0_te->columnwise_scale_inv : A0_te->scale_inv;
   const auto &B0_scale = use_b_colwise_data ? B0_te->columnwise_scale_inv : B0_te->scale_inv;
-
-  NVTE_CHECK(A0_data.dptr != nullptr,
-             "ck_tile_mx_grouped_gemm: A[0] data is not initialized");
-  NVTE_CHECK(B0_data.dptr != nullptr,
-             "ck_tile_mx_grouped_gemm: B[0] data is not initialized");
-  NVTE_CHECK(A0_scale.dptr != nullptr,
-             "ck_tile_mx_grouped_gemm: A[0] scale_inv is not initialized");
-  NVTE_CHECK(B0_scale.dptr != nullptr,
-             "ck_tile_mx_grouped_gemm: B[0] scale_inv is not initialized");
 
   const auto a_scale_dtype = A0_scale.dtype;
   const auto b_scale_dtype = B0_scale.dtype;
@@ -394,7 +431,7 @@ bool ck_tile_mx_grouped_gemm(const NVTETensor *A,
     .stream = stream,
     .use_a_columnwise_data = use_a_colwise_data,
     .use_b_columnwise_data = use_b_colwise_data,
-    .accumulate = false,
+    .accumulate = accumulate,
   };
 
   const ck_tile::stream_config s{ctx.stream};
@@ -441,22 +478,10 @@ bool ck_tile_mx_grouped_gemm(const NVTETensor *A,
     if (!get_flat_2d_dims(*D_te, Dd0, Dd1)) {
       NVTE_ERROR("ck_tile_mx_grouped_gemm: expected rank>=2 for normalized D in group ", i);
     }
-    if (a.dptr == nullptr || b.dptr == nullptr || a_scales.dptr == nullptr ||
-        b_scales.dptr == nullptr) {
-      NVTE_ERROR("ck_tile_mx_grouped_gemm: effective A/B data or scale_inv is missing.");
-    }
-    if (a_scales.shape.size() != 2 || b_scales.shape.size() != 2) {
-      NVTE_ERROR("ck_tile_mx_grouped_gemm: expected effective A/B scale_inv tensors to be rank-2.");
-    }
-
     const size_t M = ctx.transA ? Ad1 : Ad0;
     const size_t K = ctx.transA ? Ad0 : Ad1;
     const size_t N = ctx.transB ? Bd0 : Bd1;
     const size_t Kb = ctx.transB ? Bd1 : Bd0;
-    if (K % ScaleBlockSize != 0) {
-      NVTE_ERROR("ck_tile_mx_grouped_gemm: K must be a multiple of ScaleBlockSize for MX GEMM", i);
-    }
-    const int KScale = static_cast<int>(K / ScaleBlockSize);
     if (Kb != K) {
       NVTE_ERROR("ck_tile_mx_grouped_gemm: K mismatch between A and B in group ", i,
                   ". op(A)=", M, "x", K, ", op(B)=", Kb, "x", N);
@@ -465,6 +490,33 @@ bool ck_tile_mx_grouped_gemm(const NVTETensor *A,
       NVTE_ERROR("ck_tile_mx_grouped_gemm: D shape mismatch in group ", i,
                   ". D=", Dd0, "x", Dd1, ", expected=", M, "x", N);
     }
+
+    // CK rejects empty problems.
+    if (M == 0 || N == 0) {
+      continue;
+    }
+    if (K == 0) {
+      NVTE_CHECK_CUDA(hipMemsetAsync(d.dptr, 0, M * N * typeToSize(d.dtype), stream));
+      continue;
+    }
+
+    if (a.dptr == nullptr || b.dptr == nullptr || a_scales.dptr == nullptr ||
+        b_scales.dptr == nullptr) {
+      NVTE_ERROR("ck_tile_mx_grouped_gemm: effective A/B data or scale_inv is missing.");
+    }
+    if (a_scales.shape.size() != 2 || b_scales.shape.size() != 2) {
+      NVTE_ERROR("ck_tile_mx_grouped_gemm: expected effective A/B scale_inv tensors to be rank-2.");
+    }
+
+    // No K tails: KPerBlock is 128.
+    if (K % (4 * ScaleBlockSize) != 0) {
+      if (warn_fallback) {
+        NVTE_WARN("ck_tile_mx_grouped_gemm: K=", K, " in group ", i,
+                  " is not a multiple of 128. Falling back.");
+      }
+      return false;
+    }
+    const int KScale = static_cast<int>(K / ScaleBlockSize);
 
     const ck_tile::index_t stride_A = static_cast<ck_tile::index_t>(Ad1);
     const ck_tile::index_t stride_B = static_cast<ck_tile::index_t>(Bd1);
@@ -477,7 +529,10 @@ bool ck_tile_mx_grouped_gemm(const NVTETensor *A,
         static_cast<ck_tile::index_t>(M),
         static_cast<ck_tile::index_t>(GroupedGemKernelParam_Wmma::M_Warp_Tile));
     const int b_scale_actual_rows = static_cast<int>(N);
-    const int b_scale_output_rows = static_cast<int>(N);
+    const int b_scale_output_rows =
+      ck_tile::integer_least_multiple(
+        static_cast<ck_tile::index_t>(N),
+        static_cast<ck_tile::index_t>(GroupedGemKernelParam_Wmma::N_Warp_Tile));
     const size_t a_scale_shuffled_bytes =
       static_cast<size_t>(a_scale_output_rows) *
       static_cast<size_t>(KScale) *
@@ -505,38 +560,24 @@ bool ck_tile_mx_grouped_gemm(const NVTETensor *A,
 
     // CK expects canonical pre-shuffled scale buffers laid out as
     // A: [M, KScale] and B: [N, KScale], independent of A/B data layouts.
-    // TE rowwise MXFP8 scale_inv is [rows, KScale] and can be read with
-    // KStride=true. TE columnwise_scale_inv is [KScale, rows] and must be
-    // read with KStride=false before writing CK's canonical shuffled layout.
-    if (ctx.use_a_columnwise_data) {
-      preShuffleScaleBuffer_gfx1250<AScaleType, ScaleBlockSize, false>(
-        reinterpret_cast<const AScaleType *>(a_scales.dptr),
-        reinterpret_cast<AScaleType *>(a_scale_shuffled_ptr),
-        a_scale_actual_rows, a_scale_output_rows, KScale, stream);
-    } else {
-      preShuffleScaleBuffer_gfx1250<AScaleType, ScaleBlockSize, true>(
-        reinterpret_cast<const AScaleType *>(a_scales.dptr),
-        reinterpret_cast<AScaleType *>(a_scale_shuffled_ptr),
-        a_scale_actual_rows, a_scale_output_rows, KScale, stream);
-    }
-
-    if (ctx.use_b_columnwise_data) {
-      preShuffleScaleBuffer_gfx1250<BScaleType, ScaleBlockSize, false>(
-        reinterpret_cast<const BScaleType *>(b_scales.dptr),
-        reinterpret_cast<BScaleType *>(b_scale_shuffled_ptr),
-        b_scale_actual_rows, b_scale_output_rows, KScale, stream);
-    } else {
-      preShuffleScaleBuffer_gfx1250<BScaleType, ScaleBlockSize, true>(
-        reinterpret_cast<const BScaleType *>(b_scales.dptr),
-        reinterpret_cast<BScaleType *>(b_scale_shuffled_ptr),
-        b_scale_actual_rows, b_scale_output_rows, KScale, stream);
-    }
+    preShuffleTEScales_gfx1250<AScaleType>(
+      a_scales, ctx.use_a_columnwise_data, A_te->with_gemm_swizzled_scales,
+      reinterpret_cast<AScaleType *>(a_scale_shuffled_ptr),
+      a_scale_actual_rows, a_scale_output_rows, KScale, stream);
+    preShuffleTEScales_gfx1250<BScaleType>(
+      b_scales, ctx.use_b_columnwise_data, B_te->with_gemm_swizzled_scales,
+      reinterpret_cast<BScaleType *>(b_scale_shuffled_ptr),
+      b_scale_actual_rows, b_scale_output_rows, KScale, stream);
     descs.emplace_back(mx_grouped_gemm_kargs(
       a.dptr, a_scale_shuffled_ptr, b.dptr, b_scale_shuffled_ptr,
       {/*ds_ptr*/}, d.dptr, 1,  // kbatch
       M, N, K, stride_A, stride_B, {/*stride_Ds*/}, stride_E));
   }
   ctx.workspace_bytes = scale_workspace_end;
+
+  if (descs.empty()) {
+    return true;
+  }
 
   // Invoke the GEMM.
   bool ok = false;
@@ -552,6 +593,7 @@ bool ck_tile_mx_grouped_gemm(const NVTETensor *A,
       });  // NOLINT(*)
     });  // NOLINT(*)
   });  // NOLINT(*)
+
   return ok;
 }
 

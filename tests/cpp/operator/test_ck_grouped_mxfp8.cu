@@ -13,13 +13,17 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <cstdint>
+#include <functional>
+#include <iostream>
 #include <limits>
 #include <sstream>
 #include <string>
 #include <type_traits>
 #include <vector>
+#include <unistd.h>
 
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
@@ -27,6 +31,7 @@
 
 #include <transformer_engine/cast.h>
 #include <transformer_engine/gemm.h>
+#include <transformer_engine/multi_stream.h>
 #include <transformer_engine/transformer_engine.h>
 
 #include "../test_common.h"
@@ -79,6 +84,13 @@ struct CaseConfig {
   int experts;
   LayoutConfig layout;
   DTypeConfig dtype;
+  // Feed the GEMM scales in the GEMM-swizzled layout TE's quantizers produce on gfx1250.
+  bool swizzled = false;
+  bool accumulate = false;
+  // Per-expert M; empty means m_total split evenly.
+  std::vector<size_t> splits = {};
+  // CK cannot take this shape; the grouped GEMM must fall back and still be correct.
+  bool expect_fallback = false;
 };
 
 static std::string case_name(const testing::TestParamInfo<CaseConfig>& info) {
@@ -86,12 +98,58 @@ static std::string case_name(const testing::TestParamInfo<CaseConfig>& info) {
   std::ostringstream os;
   os << "M" << c.m_total << "_N" << c.n << "_K" << c.k
      << "_E" << c.experts << "_" << c.layout.name << "_" << c.dtype.name;
+  if (!c.splits.empty()) {
+    os << "_split";
+    for (size_t m : c.splits) os << "_" << m;
+  }
+  if (c.swizzled) os << "_swizzled";
+  if (c.accumulate) os << "_accumulate";
   return os.str();
 }
 
 static void set_env_defaults() {
   setenv("NVTE_USE_CUTLASS_GROUPED_GEMM", "1", 1);
-  setenv("NVTE_CUTLASS_GROUPED_GEMM_WARN_FALLBACK", "1", 0);
+  setenv("NVTE_USE_CK_GROUPED_GEMM", "1", 1);
+  setenv("NVTE_CUTLASS_GROUPED_GEMM_WARN_FALLBACK", "1", 1);
+}
+
+// Runs fn with stderr redirected to a temp file and returns what was written. stderr is restored
+// even if fn throws, and the captured text is echoed so it stays in the test log.
+static std::string capture_stderr(const std::function<void()>& fn) {
+  std::fflush(stderr);
+  std::cerr.flush();
+  const int saved_stderr_fd = dup(fileno(stderr));
+  std::FILE* captured_file = std::tmpfile();
+  NVTE_CHECK(captured_file != nullptr, "Failed to create temp file for stderr capture");
+  dup2(fileno(captured_file), fileno(stderr));
+
+  std::string exception_msg;
+  try {
+    fn();
+  } catch (const std::exception& e) {
+    exception_msg = e.what();
+  } catch (...) {
+    exception_msg = "unknown exception";
+  }
+
+  std::cerr.flush();
+  std::fflush(stderr);
+  dup2(saved_stderr_fd, fileno(stderr));
+  close(saved_stderr_fd);
+
+  std::string captured;
+  std::rewind(captured_file);
+  char rdbuf[4096];
+  size_t nread;
+  while ((nread = std::fread(rdbuf, 1, sizeof(rdbuf), captured_file)) > 0) {
+    captured.append(rdbuf, nread);
+  }
+  std::fclose(captured_file);
+  if (!captured.empty()) {
+    std::cerr << captured;
+  }
+  NVTE_CHECK(exception_msg.empty(), "Grouped GEMM threw: ", exception_msg, "\n", captured);
+  return captured;
 }
 
 static float to_float(const bf16_t& x) { return static_cast<float>(x); }
@@ -235,13 +293,14 @@ static void expect_reference_match_ck_style(const std::string& label,
       << " ref=" << stats.first_ref;
 }
 
-static void run_te_grouped_mxfp8(const std::vector<Tensor>& a_mx,
-                                 const std::vector<Tensor>& b_mx,
-                                 std::vector<Tensor>* outputs,
-                                 Tensor* workspace,
-                                 bool transa,
-                                 bool transb,
-                                 int math_sm_count) {
+// Returns the captured stderr so the caller can check whether the CK backend fell back.
+static std::string run_te_grouped_mxfp8(const std::vector<Tensor>& a_mx,
+                                        const std::vector<Tensor>& b_mx,
+                                        std::vector<Tensor>* outputs,
+                                        bool transa,
+                                        bool transb,
+                                        bool accumulate,
+                                        int math_sm_count) {
   const size_t groups = a_mx.size();
   std::vector<NVTETensor> A(groups), B(groups), D(groups), Bias(groups), PreGelu(groups);
   std::vector<Tensor> empty_bias(groups), empty_pregelu(groups);
@@ -254,24 +313,34 @@ static void run_te_grouped_mxfp8(const std::vector<Tensor>& a_mx,
     PreGelu[i] = empty_pregelu[i].data();
   }
 
-  std::vector<NVTETensor> Workspaces(1);
-  Workspaces[0] = workspace->data();
+  // The hipBLASLt fallback indexes workspace[i % num_streams].
+  const int num_streams = nvte_get_num_compute_streams();
+  std::vector<Tensor> workspaces;
+  std::vector<NVTETensor> Workspaces(num_streams);
+  workspaces.reserve(num_streams);
+  for (int s = 0; s < num_streams; ++s) {
+    workspaces.emplace_back("workspace" + std::to_string(s), std::vector<size_t>{67108864},
+                            DType::kByte);
+    Workspaces[s] = workspaces[s].data();
+  }
 
-  nvte_multi_tensor_gemm(A.data(),
-                         B.data(),
-                         D.data(),
-                         Bias.data(),
-                         PreGelu.data(),
-                         groups,
-                         transa,
-                         transb,
-                         false,  // grad
-                         Workspaces.data(),
-                         false,  // accumulate
-                         false,  // use_split_accumulator
-                         math_sm_count,
-                         0);
-  NVTE_CHECK_CUDA(cudaDeviceSynchronize());
+  return capture_stderr([&]() {
+    nvte_multi_tensor_gemm(A.data(),
+                           B.data(),
+                           D.data(),
+                           Bias.data(),
+                           PreGelu.data(),
+                           groups,
+                           transa,
+                           transb,
+                           false,  // grad
+                           Workspaces.data(),
+                           accumulate,
+                           false,  // use_split_accumulator
+                           math_sm_count,
+                           0);
+    NVTE_CHECK_CUDA(cudaDeviceSynchronize());
+  });
 }
 
 template <typename ATypeIn, typename BTypeIn, typename DTypeOut>
@@ -387,34 +456,45 @@ static ck_tile::HostTensor<ck_tile::bfloat16_t> run_ck_tile_reference_for_group(
     return host;
   };
 
+  // TE pads scale_inv (to a multiple of 4 per dim on gfx1250), so index with the padded width.
+  auto scale_shape = [](const Tensor& t, bool colwise) {
+    const NVTEShape s = colwise ? t.columnwise_scale_inv_shape() : t.rowwise_scale_inv_shape();
+    NVTE_CHECK(s.ndim == 2, "Expected 2D MXFP8 scale_inv");
+    return std::make_pair(s.data[0], s.data[1]);
+  };
+
   if (!left_use_colwise) {
-    const auto src = copy_device_scale_to_host(b_mx.rowwise_scale_inv_dptr(), m * kscale);
+    const auto [rows, ld] = scale_shape(b_mx, false);
+    const auto src = copy_device_scale_to_host(b_mx.rowwise_scale_inv_dptr(), rows * ld);
     for (size_t mi = 0; mi < m; ++mi) {
       for (size_t kc = 0; kc < kscale; ++kc) {
-        a_scale_ref(mi, kc) = src[mi * kscale + kc];
+        a_scale_ref(mi, kc) = src[mi * ld + kc];
       }
     }
   } else {
-    const auto src = copy_device_scale_to_host(b_mx.columnwise_scale_inv_dptr(), kscale * m);
+    const auto [rows, ld] = scale_shape(b_mx, true);
+    const auto src = copy_device_scale_to_host(b_mx.columnwise_scale_inv_dptr(), rows * ld);
     for (size_t mi = 0; mi < m; ++mi) {
       for (size_t kc = 0; kc < kscale; ++kc) {
-        a_scale_ref(mi, kc) = src[kc * m + mi];
+        a_scale_ref(mi, kc) = src[kc * ld + mi];
       }
     }
   }
 
   if (!right_use_colwise) {
-    const auto src = copy_device_scale_to_host(a_mx.rowwise_scale_inv_dptr(), n * kscale);
+    const auto [rows, ld] = scale_shape(a_mx, false);
+    const auto src = copy_device_scale_to_host(a_mx.rowwise_scale_inv_dptr(), rows * ld);
     for (size_t nj = 0; nj < n; ++nj) {
       for (size_t kc = 0; kc < kscale; ++kc) {
-        b_scale_ref(kc, nj) = src[nj * kscale + kc];
+        b_scale_ref(kc, nj) = src[nj * ld + kc];
       }
     }
   } else {
-    const auto src = copy_device_scale_to_host(a_mx.columnwise_scale_inv_dptr(), kscale * n);
+    const auto [rows, ld] = scale_shape(a_mx, true);
+    const auto src = copy_device_scale_to_host(a_mx.columnwise_scale_inv_dptr(), rows * ld);
     for (size_t kc = 0; kc < kscale; ++kc) {
       for (size_t nj = 0; nj < n; ++nj) {
-        b_scale_ref(kc, nj) = src[kc * n + nj];
+        b_scale_ref(kc, nj) = src[kc * ld + nj];
       }
     }
   }
@@ -443,8 +523,10 @@ static float max_abs_ck_ref(const ck_tile::HostTensor<ck_tile::bfloat16_t>& t) {
   return m;
 }
 
+// d_init is the output's contents before an accumulating GEMM, or nullptr.
 static ErrorStats compare_te_vs_hip(Tensor& te_out_rowmajor,
                                     Tensor& hip_ref_colmajor,
+                                    const bf16_t* d_init,
                                     size_t m,
                                     size_t n,
                                     float rtol,
@@ -454,7 +536,8 @@ static ErrorStats compare_te_vs_hip(Tensor& te_out_rowmajor,
   const bf16_t* hip = hip_ref_colmajor.rowwise_cpu_dptr<bf16_t>();
   for (size_t i = 0; i < m; ++i) {
     for (size_t j = 0; j < n; ++j) {
-      add_err(stats, to_float(te[i * n + j]), to_float(hip[j * m + i]), i, j, rtol, atol);
+      const float init = d_init ? to_float(d_init[i * n + j]) : 0.0f;
+      add_err(stats, to_float(te[i * n + j]), init + to_float(hip[j * m + i]), i, j, rtol, atol);
     }
   }
   return stats;
@@ -462,6 +545,7 @@ static ErrorStats compare_te_vs_hip(Tensor& te_out_rowmajor,
 
 static ErrorStats compare_te_vs_ck(Tensor& te_out_rowmajor,
                                    const ck_tile::HostTensor<ck_tile::bfloat16_t>& ck_ref,
+                                   const bf16_t* d_init,
                                    size_t m,
                                    size_t n,
                                    float rtol,
@@ -470,7 +554,8 @@ static ErrorStats compare_te_vs_ck(Tensor& te_out_rowmajor,
   const bf16_t* te = te_out_rowmajor.rowwise_cpu_dptr<bf16_t>();
   for (size_t i = 0; i < m; ++i) {
     for (size_t j = 0; j < n; ++j) {
-      add_err(stats, to_float(te[i * n + j]), to_float(ck_ref(i, j)), i, j, rtol, atol);
+      const float init = d_init ? to_float(d_init[i * n + j]) : 0.0f;
+      add_err(stats, to_float(te[i * n + j]), init + to_float(ck_ref(i, j)), i, j, rtol, atol);
     }
   }
   return stats;
@@ -496,8 +581,7 @@ template <typename ATypeIn, typename BTypeIn, typename CkAType, typename CkBType
 static void run_case_typed(const CaseConfig& cfg) {
   set_env_defaults();
 
-  ASSERT_EQ(cfg.k % 128, 0UL) << "K must be a multiple of 128 for MXFP8";
-  ASSERT_EQ(cfg.m_total % static_cast<size_t>(cfg.experts), 0UL);
+  ASSERT_EQ(cfg.k % 32, 0UL) << "K must be a multiple of the MXFP8 block size";
 
   cudaDeviceProp prop;
   NVTE_CHECK_CUDA(cudaGetDeviceProperties(&prop, 0));
@@ -508,20 +592,30 @@ static void run_case_typed(const CaseConfig& cfg) {
                  << prop.name << " major=" << prop.major << " minor=" << prop.minor;
   }
 
-  const auto m_splits = split_even(cfg.m_total, cfg.experts);
+  const auto m_splits = cfg.splits.empty() ? split_even(cfg.m_total, cfg.experts) : cfg.splits;
+  ASSERT_EQ(m_splits.size(), static_cast<size_t>(cfg.experts));
 
   std::vector<Tensor> a_src;
   std::vector<Tensor> b_src;
   std::vector<Tensor> a_mx;
   std::vector<Tensor> b_mx;
+  std::vector<Tensor> a_gemm_swizzled;
+  std::vector<Tensor> b_gemm_swizzled;
   std::vector<Tensor> output_te;
   std::vector<Tensor> output_hip_colmajor;
+  std::vector<std::vector<bf16_t>> output_init(cfg.experts);
   a_src.reserve(cfg.experts);
   b_src.reserve(cfg.experts);
   a_mx.reserve(cfg.experts);
   b_mx.reserve(cfg.experts);
+  a_gemm_swizzled.reserve(cfg.experts);
+  b_gemm_swizzled.reserve(cfg.experts);
   output_te.reserve(cfg.experts);
   output_hip_colmajor.reserve(cfg.experts);
+
+  // TN (the forward GEMM) reads rowwise data only, which also lets it take M and N that are not
+  // multiples of the 32-row MXFP8 columnwise block.
+  const bool need_colwise = !(cfg.layout.transa && !cfg.layout.transb);
 
   for (int g = 0; g < cfg.experts; ++g) {
     const size_t m = m_splits[g];
@@ -532,30 +626,71 @@ static void run_case_typed(const CaseConfig& cfg) {
     b_src.emplace_back("b_src" + std::to_string(g), b_shape, DType::kBFloat16);
 
     fillUniform(&a_src.back());
-    fillUniform(&b_src.back());
+    if (m > 0) {
+      fillUniform(&b_src.back());
+    }
 
-    // Allocate both rowwise and columnwise MX views so the backend can canonicalize NN/NT/TN.
+    // The references read the compact scales; the GEMM gets the swizzled copy when requested.
     a_mx.emplace_back("a_mx", a_shape, te_dtype(cfg.dtype.a),
-                      true, true, NVTEScalingMode::NVTE_MXFP8_1D_SCALING);
+                      true, need_colwise, NVTEScalingMode::NVTE_MXFP8_1D_SCALING);
     b_mx.emplace_back("b_mx", b_shape, te_dtype(cfg.dtype.b),
-                      true, true, NVTEScalingMode::NVTE_MXFP8_1D_SCALING);
-
+                      true, need_colwise, NVTEScalingMode::NVTE_MXFP8_1D_SCALING);
     nvte_quantize(a_src.back().data(), a_mx.back().data(), 0);
-    nvte_quantize(b_src.back().data(), b_mx.back().data(), 0);
+    if (m > 0) {
+      nvte_quantize(b_src.back().data(), b_mx.back().data(), 0);
+    }
+
+    if (cfg.swizzled) {
+      a_gemm_swizzled.emplace_back("a_mx_swizzled", a_shape, te_dtype(cfg.dtype.a),
+                                   true, need_colwise, NVTEScalingMode::NVTE_MXFP8_1D_SCALING);
+      b_gemm_swizzled.emplace_back("b_mx_swizzled", b_shape, te_dtype(cfg.dtype.b),
+                                   true, need_colwise, NVTEScalingMode::NVTE_MXFP8_1D_SCALING);
+      a_gemm_swizzled.back().set_with_gemm_swizzled_scales(true);
+      b_gemm_swizzled.back().set_with_gemm_swizzled_scales(true);
+      nvte_quantize(a_src.back().data(), a_gemm_swizzled.back().data(), 0);
+      if (m > 0) {
+        nvte_quantize(b_src.back().data(), b_gemm_swizzled.back().data(), 0);
+      }
+    }
 
     output_te.emplace_back("output_te", std::vector<size_t>{m, cfg.n}, DType::kBFloat16);
     output_hip_colmajor.emplace_back("output_hip_colmajor", std::vector<size_t>{cfg.n, m}, DType::kBFloat16);
+    if (cfg.accumulate && m > 0) {
+      // Scale D0 up to the product's magnitude so a GEMM that ignores accumulate cannot pass
+      // within tolerance.
+      fillUniform(&output_te.back());
+      bf16_t* init = output_te.back().rowwise_cpu_dptr<bf16_t>();
+      for (size_t e = 0; e < m * cfg.n; ++e) {
+        init[e] = static_cast<bf16_t>(64.0f * static_cast<float>(init[e]));
+      }
+      output_te.back().from_cpu();
+      output_init[g].assign(init, init + m * cfg.n);
+    }
   }
   NVTE_CHECK_CUDA(cudaDeviceSynchronize());
 
-  Tensor workspace("workspace", std::vector<size_t>{67108864}, DType::kByte);
-
-  run_te_grouped_mxfp8(a_mx, b_mx, &output_te, &workspace,
-                       cfg.layout.transa, cfg.layout.transb,
-                       prop.multiProcessorCount);
-  for (auto& out : output_te) out.to_cpu();
+  const std::string captured =
+      run_te_grouped_mxfp8(cfg.swizzled ? a_gemm_swizzled : a_mx,
+                           cfg.swizzled ? b_gemm_swizzled : b_mx, &output_te,
+                           cfg.layout.transa, cfg.layout.transb, cfg.accumulate,
+                           prop.multiProcessorCount);
+  const bool fell_back = captured.find("Fallback to cuBLAS grouped GEMM") != std::string::npos;
+  if (cfg.expect_fallback) {
+    ASSERT_TRUE(fell_back) << "Expected the CK MXFP8 grouped GEMM to fall back:\n" << captured;
+  } else {
+    ASSERT_FALSE(fell_back) << "CK MXFP8 grouped GEMM fell back:\n" << captured;
+  }
+  for (int g = 0; g < cfg.experts; ++g) {
+    if (m_splits[g] > 0) {
+      output_te[g].to_cpu();
+    }
+  }
 
   for (int g = 0; g < cfg.experts; ++g) {
+    if (m_splits[g] == 0) {
+      continue;
+    }
+    const bf16_t* d_init = cfg.accumulate ? output_init[g].data() : nullptr;
     run_hip_ref_for_group<BTypeIn, ATypeIn, bf16_t>(a_mx[g], b_mx[g], &output_hip_colmajor[g],
                                   m_splits[g], cfg.k, cfg.n,
                                   cfg.layout.transa, cfg.layout.transb);
@@ -570,11 +705,15 @@ static void run_case_typed(const CaseConfig& cfg) {
     const float atol = rtol_atol.at(ck_tile::number<1>{});
 
     expect_reference_match_ck_style("group " + std::to_string(g) + " TE_vs_HIP_REF",
-                                    compare_te_vs_hip(output_te[g], output_hip_colmajor[g],
+                                    compare_te_vs_hip(output_te[g], output_hip_colmajor[g], d_init,
                                                       m_splits[g], cfg.n, rtol, atol));
   }
 
   for (int g = 0; g < cfg.experts; ++g) {
+    if (m_splits[g] == 0) {
+      continue;
+    }
+    const bf16_t* d_init = cfg.accumulate ? output_init[g].data() : nullptr;
     auto ck_ref = run_ck_tile_reference_for_group<CkBType, CkAType>(a_mx[g], b_mx[g],
                                                   m_splits[g], cfg.k, cfg.n,
                                                   cfg.layout.transa, cfg.layout.transb);
@@ -586,8 +725,8 @@ static void run_case_typed(const CaseConfig& cfg) {
     const float atol = rtol_atol.at(ck_tile::number<1>{});
 
     expect_reference_match_ck_style("group " + std::to_string(g) + " TE_vs_CK_REF",
-                                    compare_te_vs_ck(output_te[g], ck_ref, m_splits[g], cfg.n,
-                                                     rtol, atol));
+                                    compare_te_vs_ck(output_te[g], ck_ref, d_init, m_splits[g],
+                                                     cfg.n, rtol, atol));
     expect_reference_match_ck_style("group " + std::to_string(g) + " CK_vs_HIP_REF",
                                     compare_ck_vs_hip(ck_ref, output_hip_colmajor[g],
                                                       m_splits[g], cfg.n, rtol, atol));
@@ -638,6 +777,27 @@ static std::vector<CaseConfig> make_cases() {
       CaseConfig{4096, 12288, 4096, 4, kNN, kFP8FP8},
       CaseConfig{4096, 12288, 4096, 4, kNT, kFP8FP8},
       CaseConfig{4096, 12288, 4096, 4, kTN, kFP8FP8},
+      // Scales in the GEMM-swizzled layout, as TE's quantizers produce them on gfx1250.
+      CaseConfig{1024, 1024, 1024, 2, kNN, kFP8FP8, true},
+      CaseConfig{1024, 1024, 1024, 2, kNT, kFP8FP8, true},
+      CaseConfig{1024, 1024, 1024, 2, kTN, kFP8FP8, true},
+      // Accumulate into the output (fused wgrad, NT): CK cannot accumulate, so this falls back. The
+      // fallback needs GEMM-swizzled scales for it on gfx1250, as TE's quantizers produce there.
+      CaseConfig{1024, 1024, 1024, 2, kNT, kFP8FP8, true, true, {}, true},
+      // MoE routing: an empty expert, and M and N that are not multiples of the 32-row warp tile.
+      CaseConfig{512, 1000, 1024, 4, kTN, kFP8FP8, false, false, {0, 72, 136, 304}},
+      CaseConfig{512, 1000, 1024, 4, kTN, kFP8FP8, true, false, {0, 72, 136, 304}},
+      // CK takes no K tail (K % 128 != 0); the grouped GEMM falls back.
+      CaseConfig{512, 1024, 160, 2, kTN, kFP8FP8, true, false, {}, true},
+      // The swizzled, accumulate, split and K-tail cases above at a size the emulated gfx1250 CI
+      // run (ci/rocjitsu.sh) can afford. It selects them by their M256_ and M128_ names.
+      CaseConfig{256, 256, 256, 2, kNN, kFP8FP8, true},
+      CaseConfig{256, 256, 256, 2, kNT, kFP8FP8, true},
+      CaseConfig{256, 256, 256, 2, kTN, kFP8FP8, true},
+      CaseConfig{256, 256, 256, 2, kNT, kFP8FP8, true, true, {}, true},
+      CaseConfig{256, 200, 256, 4, kTN, kFP8FP8, false, false, {0, 40, 72, 144}},
+      CaseConfig{256, 200, 256, 4, kTN, kFP8FP8, true, false, {0, 40, 72, 144}},
+      CaseConfig{128, 256, 160, 2, kTN, kFP8FP8, true, false, {}, true},
   };
 
   std::vector<CaseConfig> cases;

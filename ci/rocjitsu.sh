@@ -190,6 +190,13 @@ run_test_config() {
     # TDM norm smoke test, also of FP8 with the transpose; the norm group's shapes take other kernels
     cpp 1 norm_tdm "RocmTdm/Norm*" 1
     cpp 1 gemm "OperatorTest/GEMMTestSuite.*:OperatorTestFP8/FP8GEMMTestSuite.*"
+    cpp 1 gemm_bias "OperatorTest/HipblasltBiasGEMMTestSuite.*" 1
+    # CK grouped GEMM, the emulator-sized cases only: the K hot loop, and MXFP8 with GEMM-swizzled
+    # scales, uneven or empty expert splits, and the K-tail and accumulate fallbacks
+    CK_GROUPED="OperatorTest/GroupedGEMMTestSuite.*_128x512x128"
+    CK_GROUPED="$CK_GROUPED:OperatorTest/GroupedMXFP8TestSuite.*/M256_*"
+    CK_GROUPED="$CK_GROUPED:OperatorTest/GroupedMXFP8TestSuite.*/M128_*"
+    cpp 1 ck_grouped "$CK_GROUPED"
     py 1 nvfp4/test_nvfp4_quantize_exact.py -k "not 1024 and not 2048 and not 8192"
     py 1 nvfp4/test_nvfp4_group_quantize.py -k "not 8192 and not 16384"
     py 1 attention/test_attention.py -k rocjitsu_smoke_test

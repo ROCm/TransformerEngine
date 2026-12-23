@@ -51,7 +51,11 @@ namespace transformer_engine {
 
 namespace {
 
-template<typename T> 
+struct HipblasltNoAlgorithmError : std::runtime_error {
+  HipblasltNoAlgorithmError() : std::runtime_error("Unable to find any suitable algorithms") {}
+};
+
+template<typename T>
 struct CacheEntry {
   T value;
   hipEvent_t event;
@@ -2188,7 +2192,7 @@ void hipblaslt_gemm(const Tensor *inputA,
         NVTE_CHECK_HIPBLASLT(hipblasLtMatrixLayoutDestroy(Bdesc));
         NVTE_CHECK_HIPBLASLT(hipblasLtMatrixLayoutDestroy(Adesc));
         NVTE_CHECK_HIPBLASLT(hipblasLtMatmulDescDestroy(operationDesc));
-        throw std::runtime_error("Unable to find any suitable algorithms");
+        throw HipblasltNoAlgorithmError();
       }
       cached_algo.algo = algoArr[bestAlgo].algo;
       cached_algo.index = bestAlgo;
@@ -2495,6 +2499,110 @@ bool try_kittens_gemm(const Tensor *inputA, cublasOperation_t transa, const Tens
 }
 #endif
 
+// bias[j] = sum_k op(B)[k, j], one block per j.
+template <typename BType, typename BiasType>
+__global__ void __launch_bounds__(256)
+bias_grad_from_b_kernel(const BType *B, BiasType *bias, int n, int k, int ldb, bool transb) {
+  __shared__ float partial[256];
+  const int j = blockIdx.x;
+  float     acc = 0.0f;
+  for (int kk = threadIdx.x; kk < k; kk += blockDim.x) {
+    const size_t idx = transb ? static_cast<size_t>(kk) * ldb + j : static_cast<size_t>(j) * ldb + kk;
+    acc += static_cast<float>(B[idx]);
+  }
+  partial[threadIdx.x] = acc;
+  __syncthreads();
+  for (int s = blockDim.x / 2; s > 0; s >>= 1) {
+    if (threadIdx.x < s) {
+      partial[threadIdx.x] += partial[threadIdx.x + s];
+    }
+    __syncthreads();
+  }
+  if (threadIdx.x == 0) {
+    bias[j] = static_cast<BiasType>(partial[0]);
+  }
+}
+
+template <typename DType_, typename BiasType>
+__global__ void add_bias_kernel(DType_ *D, const BiasType *bias, int m, int n, int ldd) {
+  const size_t total = static_cast<size_t>(m) * n;
+  for (size_t idx = blockIdx.x * static_cast<size_t>(blockDim.x) + threadIdx.x; idx < total;
+       idx += static_cast<size_t>(gridDim.x) * blockDim.x) {
+    const int    i   = static_cast<int>(idx % m);
+    const size_t col = idx / m;
+    DType_      &d   = D[col * ldd + i];
+    d                = static_cast<DType_>(static_cast<float>(d) + static_cast<float>(bias[i]));
+  }
+}
+
+// hipBLASLt lacks kernels for some bias epilogues (e.g. fp32 BGRADB on gfx1250).
+void hipblaslt_gemm_with_bias_fallback(const Tensor *inputA, const Tensor *inputB, Tensor *outputD,
+                                       const Tensor *inputBias, Tensor *outputPreGelu, int m, int n,
+                                       int k, int lda, int ldb, int ldd, hipblasOperation_t transa,
+                                       hipblasOperation_t transb, bool grad, void *workspace,
+                                       size_t workspaceSize, float alpha, float beta,
+                                       bool use_split_accumulator, int math_sm_count,
+                                       hipStream_t stream, hipblasLtHandle_t handle) {
+  const bool can_split = inputBias->data.dptr != nullptr && outputPreGelu->data.dptr == nullptr &&
+                         is_tensor_scaling(inputA->scaling_mode) &&
+                         is_tensor_scaling(inputB->scaling_mode) &&
+                         !is_fp8_dtype(inputA->data.dtype) && !is_fp8_dtype(inputB->data.dtype) &&
+                         inputB->data.dptr != nullptr && m > 0 && n > 0 && k > 0;
+
+  static std::mutex            unsupported_mutex;
+  static std::set<std::string> unsupported;
+  std::string                  key;
+  bool                         known_unsupported = false;
+  if (can_split) {
+    std::ostringstream os;
+    os << m << ',' << n << ',' << k << ',' << lda << ',' << ldb << ',' << ldd << ',' << transa << ','
+       << transb << ',' << grad << ',' << (beta != 0.0f) << ','
+       << static_cast<int>(inputA->data.dtype) << ',' << static_cast<int>(inputB->data.dtype) << ','
+       << static_cast<int>(outputD->data.dtype) << ',' << static_cast<int>(inputBias->data.dtype);
+    key = os.str();
+    std::lock_guard<std::mutex> lock(unsupported_mutex);
+    known_unsupported = unsupported.count(key) != 0;
+  }
+
+  if (!known_unsupported) {
+    try {
+      hipblaslt_gemm(inputA, inputB, outputD, inputBias, outputPreGelu, m, n, k, lda, ldb, ldd,
+                     transa, transb, grad, workspace, workspaceSize, alpha, beta,
+                     use_split_accumulator, math_sm_count, stream, handle);
+      return;
+    } catch (const HipblasltNoAlgorithmError &) {
+      if (!can_split) {
+        throw;
+      }
+    }
+    std::lock_guard<std::mutex> lock(unsupported_mutex);
+    unsupported.insert(key);
+  }
+
+  const Tensor no_bias;
+  hipblaslt_gemm(inputA, inputB, outputD, &no_bias, outputPreGelu, m, n, k, lda, ldb, ldd, transa,
+                 transb, grad, workspace, workspaceSize, alpha, beta, use_split_accumulator,
+                 math_sm_count, stream, handle);
+
+  if (grad) {
+    TRANSFORMER_ENGINE_TYPE_SWITCH_NON_FP8ONLY(inputB->data.dtype, BType,
+      TRANSFORMER_ENGINE_TYPE_SWITCH_NON_FP8ONLY(inputBias->data.dtype, BiasType,
+        bias_grad_from_b_kernel<BType, BiasType><<<n, 256, 0, stream>>>(
+            reinterpret_cast<const BType *>(inputB->data.dptr),
+            reinterpret_cast<BiasType *>(inputBias->data.dptr), n, k, ldb,
+            transb == HIPBLAS_OP_T);););
+  } else {
+    const size_t total  = static_cast<size_t>(m) * n;
+    const int    blocks = static_cast<int>(std::min<size_t>((total + 255) / 256, 65536));
+    TRANSFORMER_ENGINE_TYPE_SWITCH_NON_FP8ONLY(outputD->data.dtype, DType_,
+      TRANSFORMER_ENGINE_TYPE_SWITCH_NON_FP8ONLY(inputBias->data.dtype, BiasType,
+        add_bias_kernel<DType_, BiasType><<<blocks, 256, 0, stream>>>(
+            reinterpret_cast<DType_ *>(outputD->data.dptr),
+            reinterpret_cast<const BiasType *>(inputBias->data.dptr), m, n, ldd);););
+  }
+  NVTE_CHECK_CUDA(hipGetLastError());
+}
+
 } // namespace
 
 
@@ -2713,9 +2821,10 @@ void cublas_gemm(const Tensor *inputA, const Tensor *inputB, Tensor *outputD,
                                                     use_split_accumulator, math_sm_count,
                                                     gemm_stream, handle, m, n, k);
     if (!handled) {
-      hipblaslt_gemm(inputA, inputB, outputD, inputBias, outputPreGelu, m, n, k, lda, ldb, ldd, transa,
-                     transb, grad, workspace, workspaceSize, alpha, beta, use_split_accumulator,
-                     math_sm_count, gemm_stream, handle);
+      hipblaslt_gemm_with_bias_fallback(inputA, inputB, outputD, inputBias, outputPreGelu, m, n, k,
+                                        lda, ldb, ldd, transa, transb, grad, workspace,
+                                        workspaceSize, alpha, beta, use_split_accumulator,
+                                        math_sm_count, gemm_stream, handle);
     }
 #ifdef USE_HIPKITTENS_GEMM
   }
