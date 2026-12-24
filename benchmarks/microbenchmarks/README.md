@@ -84,6 +84,8 @@ python benchmark_gemm.py -k "not flydsl"     # skip FlyDSL (long compile times)
 
 - `--kernel-profile`: also measure GPU kernel (device) time (see
   [Kernel profiling](#kernel-profiling)).
+- `--old-shapes`: run the dense and grouped GEMM benchmarks on the old shape set (see
+  [Shared configuration](#shared-configuration)).
 - `--no-gpu-interference-check` / `--abort-on-gpu-interference`: control the
   shared-GPU neighbor check, which warns (or aborts) when another process is
   using the benchmark GPU (requires the `amdsmi` package).
@@ -186,13 +188,20 @@ disables rotation entirely.
 
 Common benchmark settings live in `utils.py`.
 
-- `M_SIZE_LIST`: default token-count sweep for dense and elementwise kernels
+- `M_SIZE_LIST`: token-count sweep for elementwise kernels
+- `GEMM_M_SIZE_LIST`: token-count sweep for dense GEMM (1, 2 and 4 sequences of 8192 tokens)
 - `DTYPE_LIST`: shared dtype sweep for TE activation benchmarks
 - `MODEL_CONFIGS`: dense GEMM model shapes
 - `MODEL_HIDDEN_SIZES`: hidden sizes for elementwise kernels
 
-Grouped GEMM keeps its own smaller M sweep because its working set scales with
-expert count `B` in addition to `M`.
+Grouped GEMM derives its shapes in `benchmark_grouped_gemm.py` from `MOE_MODEL_CONFIGS`: each
+model runs with its experts split over 8 ranks (`MOE_EP_SIZE`), and `M` is the mean number of
+rows per expert for each token count in `MOE_TOKEN_LIST`, padded up to `MOE_ROW_ALIGN`.
+
+`--old-shapes` runs the dense and grouped GEMM benchmarks on the shapes they used before
+(`OLD_MODEL_CONFIGS` over `M_SIZE_LIST`, and the DSV2-Lite / DSV2 / DSV3 / Grok-V2 sweeps), with
+the same case ids, so results stay comparable with earlier runs. The old set will be removed
+after 2027-01-31.
 
 ## Adding a benchmark
 

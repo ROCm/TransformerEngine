@@ -203,6 +203,35 @@ def generate_grouped_gemm_group_lens(b, m, balance: bool):
         group_lens[-1] += error
         return group_lens
 
+# Tokens per rank (micro-batch x sequence length) of the MoE models, all at expert parallel 8.
+MOE_TOKEN_LIST = [4096, 8192, 16384]
+MOE_EP_SIZE = 8
+# TE pads each expert's rows to this multiple for the HipKittens grouped GEMM on gfx950.
+MOE_ROW_ALIGN = 256
+
+# (name, hidden, moe_intermediate, n_routed_experts, top_k); hidden is the width the routed
+# experts run at, which Muse Spark Open and Kimi K3 project the residual stream down to.
+MOE_MODEL_CONFIGS = [
+    ("GPT-OSS-20B",     2880, 2880,  32,  4),
+    ("Muse-Spark-Open", 4096, 4096, 256,  8),
+    ("DSV3",            7168, 2048, 256,  8),
+    ("Qwen3-235B",      4096, 1536, 128,  8),
+    ("Kimi-K3",         3584, 3072, 896, 16),
+    ("Qwen3.8-2.4T",    8192, 2048, 512, 10),
+    ("DSV4-Pro",        7168, 3072, 384,  6),
+    ("Qwen4-35B",       2048,  512, 256,  8),
+    ("Llama4-Maverick", 5120, 8192, 128,  1),
+    ("GLM-5.3",         6144, 2048, 256,  8),
+    ("MiniMax-M3",      6144, 3072, 128,  4),
+    ("Qwen3.5-397B",    4096, 1024, 512, 10),
+    ("Qwen3-30B",       2048,  768, 128,  8),
+    ("Kimi-K2",         7168, 2048, 384,  8),
+    ("GPT-OSS-120B",    2880, 2880, 128,  4),
+]
+
+# TODO: Remove the old shape set after 2027-01-31: these two sweeps, the four per-model
+# generators that use them, and the entries of the tables above that only they produce. Until
+# then --old-shapes runs it, so results stay comparable with earlier runs.
 # Grouped GEMM scales with expert count B, so we sweep smaller M values than
 # the dense GEMM benchmarks to keep the working set and runtime reasonable.
 GROUPED_GEMM_M_SIZE_LIST = [512, 1024, 2048, 4096]
@@ -215,6 +244,8 @@ def _generate_moe_test_cases(
     moe_intermediate_size: int,
     hidden_size: int,
     skip_shapes=None,
+    ep_sizes=EP_SIZE_LIST,
+    m_sizes=GROUPED_GEMM_M_SIZE_LIST,
 ):
     test_cases = []
     shapes_dict = {
@@ -225,13 +256,13 @@ def _generate_moe_test_cases(
         for s in skip_shapes:
             shapes_dict.pop(f"{name_prefix}-{s}", None)
 
-    for ep in EP_SIZE_LIST:
+    for ep in ep_sizes:
         if n_routed_experts % ep != 0:
             continue
         B = n_routed_experts // ep
         if B < 1:
             continue
-        for M in GROUPED_GEMM_M_SIZE_LIST:
+        for M in m_sizes:
             for name, (N, K) in shapes_dict.items():
                 for dtype in DTYPE_LIST:
                     for recipe in RECIPES:
@@ -246,6 +277,20 @@ def _generate_moe_test_cases(
                                 "recipe": recipe,
                             }
                         )
+    return test_cases
+
+
+def generate_moe_model_test_cases():
+    test_cases = []
+    for name, hidden, moe_intermediate, n_experts, top_k in MOE_MODEL_CONFIGS:
+        # Mean rows per local expert, padded up to MOE_ROW_ALIGN.
+        m_sizes = [
+            -(-tokens * top_k * MOE_EP_SIZE // (n_experts * MOE_ROW_ALIGN)) * MOE_ROW_ALIGN
+            for tokens in MOE_TOKEN_LIST
+        ]
+        test_cases += _generate_moe_test_cases(
+            name, n_experts, moe_intermediate, hidden, ep_sizes=[MOE_EP_SIZE], m_sizes=m_sizes
+        )
     return test_cases
 
 
@@ -328,14 +373,17 @@ def bench_grouped_gemm(Case, B, M, N, K, dtype, recipe, Direction):
     return records
 
 
-def generate_cases():
+def generate_cases(old_shapes=False):
     """MoE grouped-GEMM cases crossed with per-precision backend and direction."""
-    base = (
-        generate_deepseekv2_lite_test_cases()
-        + generate_deepseekv2_test_cases()
-        + generate_deepseekv3_test_cases()
-        + generate_grok_v2_test_cases()
-    )
+    if old_shapes:
+        base = (
+            generate_deepseekv2_lite_test_cases()
+            + generate_deepseekv2_test_cases()
+            + generate_deepseekv3_test_cases()
+            + generate_grok_v2_test_cases()
+        )
+    else:
+        base = generate_moe_model_test_cases()
     cases = []
     for b in base:
         for backend in _backends_for(b["recipe"]):
@@ -350,7 +398,7 @@ def _case_id(c):
 
 def pytest_generate_tests(metafunc):
     if "case" in metafunc.fixturenames:
-        cases = generate_cases()
+        cases = generate_cases(metafunc.config.getoption("--old-shapes"))
         metafunc.parametrize("case", cases, ids=[_case_id(c) for c in cases])
 
 
@@ -367,6 +415,10 @@ def test_grouped_gemm(request, microbench, case, monkeypatch):
     if backend in ("ck_tile", "hipkittens_grouped") and case["B"] <= 1:
         pytest.skip(f"{backend} grouped GEMM needs num_groups > 1")
     blockwise = case["recipe"].startswith("fp8_block")
+    # 112 groups of 6144 x 3584: the Triton blockwise kernel faults on the GPU, aborting the run.
+    if (backend == "triton" and blockwise and case["Case"] == "Kimi-K3-GateUP"
+            and get_device_compute_capability() == (9, 5)):
+        pytest.skip("known Triton blockwise grouped-GEMM GPU fault on gfx950")
     hk_mxfp8 = backend.startswith("hipkittens") and not blockwise
     # Dense HipKittens per expert silently falls back to hipBLASLt for unaligned GEMMs.
     if hk_mxfp8 and (case["N"] % 256 or case["K"] % 256):
