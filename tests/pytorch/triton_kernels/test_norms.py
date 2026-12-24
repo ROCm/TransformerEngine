@@ -713,3 +713,17 @@ class TestNorms:
 
             args[provider] = _args
         return args
+
+
+@pytest.mark.parametrize("rows, cols", [(8, 129), (513, 129), (513, 8193)])
+def test_layernorm_backward_reduction_paths(rows, cols):
+    """Cover separate, fused and blocked gradient reductions with partial tiles."""
+    torch.manual_seed(0)
+    x = torch.randn((rows, cols), dtype=torch.float32, device="cuda", requires_grad=True)
+    gamma = torch.randn((cols,), dtype=x.dtype, device=x.device, requires_grad=True)
+    beta = torch.zeros_like(gamma, requires_grad=True)
+    dz = torch.randn_like(x)
+    y, mean, rstd = torch.native_layer_norm(x, (cols,), gamma, beta, 1e-5)
+    expected = torch.autograd.grad(y, (x, gamma, beta), dz)
+    actual = te_layernorm_bwd_triton(dz, x.detach(), mean, rstd, gamma.detach(), 0, False)
+    torch.testing.assert_close(actual, expected, rtol=1e-4, atol=1e-4)

@@ -549,13 +549,16 @@ def te_layernorm_bwd_triton(
 
     dx = torch.empty_like(x)
     if not IGNORE_DW_DB_IN_FUSED:
-        _dgamma = torch.zeros((tile_num, N), dtype=torch.float32, device=gamma.device)
-        _dbeta = torch.zeros((tile_num, N), dtype=torch.float32, device=gamma.device)
+        # Only the blocked kernel loads partial sums before its first store.
+        allocate = torch.zeros if USE_BLOCKED else torch.empty
+        _dgamma = allocate((tile_num, N), dtype=torch.float32, device=gamma.device)
+        _dbeta = allocate((tile_num, N), dtype=torch.float32, device=gamma.device)
     else:
         _dgamma = None
         _dbeta = None
-    dgamma = torch.zeros((N,), dtype=gamma.dtype, device=gamma.device)
-    dbeta = torch.zeros((N,), dtype=gamma.dtype, device=gamma.device)
+    # Both reduction kernels overwrite every output column.
+    dgamma = torch.empty((N,), dtype=gamma.dtype, device=gamma.device)
+    dbeta = torch.empty((N,), dtype=gamma.dtype, device=gamma.device)
     grid_bwd = (tile_num,)
     _layernorm_bwd_dx_fused_triton[grid_bwd](
         dx,
