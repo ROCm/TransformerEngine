@@ -60,7 +60,7 @@ jobs:
       image-tag: ${{ steps.select-image.outputs.image-tag }}
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
         with:
           ref: ${{ inputs.test_config_from_source && github.ref_name || github.event.repository.default_branch || 'dev' }}
           sparse-checkout: ci/ci_config.json
@@ -119,7 +119,7 @@ jobs:
       ran_in_attempt: ${{ github.run_attempt }}
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
         with:
           # A PR is diffed against its base branch, which needs the history
           fetch-depth: ${{ github.event_name == 'pull_request' && '0' || '1' }}
@@ -183,7 +183,7 @@ jobs:
         arch_label: [mi30x, mi35x]
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
 
       - name: Initialize required submodules
         run: |
@@ -253,7 +253,7 @@ jobs:
           )"
 
       - name: Restore learned test weights
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@v6
         with:
           path: ${{ env.TE_CI_DATA_DIR }}/weights
           key: te-sgpu-weights-${{ matrix.arch_label }}-l${{ env.TEST_LEVEL }}-${{ github.run_id }}-${{ github.run_attempt }}
@@ -264,7 +264,7 @@ jobs:
       # "Re-run all jobs" run the whole queue.
       - name: Restore the previous attempt's failed items
         if: needs.scope.outputs.ran_in_attempt != github.run_attempt
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@v6
         with:
           path: ${{ env.TE_CI_DATA_DIR }}/rerun
           key: te-sgpu-rerun-${{ matrix.arch_label }}-l${{ env.TEST_LEVEL }}-${{ github.run_id }}-${{ github.run_attempt }}
@@ -309,7 +309,7 @@ jobs:
 
       - name: Save learned test weights
         if: always() && hashFiles(format('{0}/weights/*', env.TE_CI_DATA_DIR)) != ''
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@v6
         with:
           path: ${{ env.TE_CI_DATA_DIR }}/weights
           key: te-sgpu-weights-${{ matrix.arch_label }}-l${{ env.TEST_LEVEL }}-${{ github.run_id }}-${{ github.run_attempt }}
@@ -347,7 +347,7 @@ jobs:
       # attempt's list rather than an older one.
       - name: Save this attempt's failed items
         if: always() && hashFiles(format('{0}/rerun/**', env.TE_CI_DATA_DIR)) != ''
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@v6
         with:
           path: ${{ env.TE_CI_DATA_DIR }}/rerun
           key: te-sgpu-rerun-${{ matrix.arch_label }}-l${{ env.TEST_LEVEL }}-${{ github.run_id }}-${{ github.run_attempt }}
@@ -406,7 +406,7 @@ jobs:
         arch_label: [mi30x, mi35x]
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
 
       - name: Host Diagnostics
         run: |
@@ -452,7 +452,7 @@ jobs:
       # What failed on an earlier attempt of this run; see the sGPU job.
       - name: Restore the previous attempt's failed items
         if: needs.scope.outputs.ran_in_attempt != github.run_attempt
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@v6
         with:
           path: ${{ env.TE_CI_DATA_DIR }}/rerun
           key: te-mgpu-rerun-${{ matrix.arch_label }}-l${{ env.TEST_LEVEL }}-${{ github.run_id }}-${{ github.run_attempt }}
@@ -510,7 +510,7 @@ jobs:
 
       - name: Save this attempt's failed items
         if: always() && hashFiles(format('{0}/rerun/**', env.TE_CI_DATA_DIR)) != ''
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@v6
         with:
           path: ${{ env.TE_CI_DATA_DIR }}/rerun
           key: te-mgpu-rerun-${{ matrix.arch_label }}-l${{ env.TEST_LEVEL }}-${{ github.run_id }}-${{ github.run_attempt }}
@@ -569,7 +569,7 @@ jobs:
       CONTAINER: te-emu-${{ github.run_id }}-${{ github.run_attempt }}
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
 
       - name: Initialize required submodules
         run: |
