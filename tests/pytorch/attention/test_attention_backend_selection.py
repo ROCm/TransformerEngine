@@ -242,3 +242,35 @@ def _fa4_normalized_kwargs(kwargs):
 def test_fa4_window_sentinel_normalization(sent, expected):
     """Convert only TE's -1 sentinel for both FA4 window argument forms."""
     assert _fa4_normalized_kwargs(sent) == expected
+
+
+@pytest.mark.skipif(not IS_HIP_EXTENSION, reason="checks the ROCm fused-attention (CK) filters")
+@pytest.mark.parametrize("qkv_layout", ["sbh3d", "sbhd_sbhd_sbhd", "bs3hd", "bshd_bshd_bshd"])
+@pytest.mark.parametrize("cp_comm_type", ["p2p", "all_gather", "a2a"])
+def test_cp_per_step_backend_uses_separate_layout(monkeypatch, qkv_layout, cp_comm_type):
+    """CP runs each step on separate q/k/v, so a packed caller layout must not veto a backend.
+
+    Per-step causal configs have seqlen_q != seqlen_kv, which a packed layout cannot express;
+    checking them with the caller's packed layout used to reject every fused backend.
+    """
+    monkeypatch.setenv("NVTE_FLASH_ATTN", "0")
+    monkeypatch.setenv("NVTE_FUSED_ATTN", "1")
+    monkeypatch.setenv("NVTE_UNFUSED_ATTN", "0")
+    params = dpa_utils.AttentionParams(
+        device=torch.device("cuda:0"),
+        qkv_dtype=torch.bfloat16,
+        qkv_layout=qkv_layout,
+        batch_size=2,
+        num_heads=16,
+        num_gqa_groups=16,
+        max_seqlen_q=4096,
+        max_seqlen_kv=4096,
+        head_dim_qk=128,
+        head_dim_v=128,
+        attn_mask_type="causal",
+        context_parallel=True,
+        cp_comm_type=cp_comm_type,
+        cp_size=2,
+    )
+    _, _, use_fused, _, _, available = dpa_utils.get_attention_backend(params)
+    assert use_fused, f"no fused backend for CP {cp_comm_type} with caller layout {qkv_layout}"
