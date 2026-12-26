@@ -242,3 +242,39 @@ def _fa4_normalized_kwargs(kwargs):
 def test_fa4_window_sentinel_normalization(sent, expected):
     """Convert only TE's -1 sentinel for both FA4 window argument forms."""
     assert _fa4_normalized_kwargs(sent) == expected
+
+
+@pytest.mark.skipif(not IS_HIP_EXTENSION, reason="checks the ROCm fused-attention (CK) filters")
+@pytest.mark.parametrize(
+    "head_dims,dropout,expect_fused",
+    [
+        # CK has no dropout kernel for 128 < head_dim_qk <= 192 with head_dim_v <= 128 (MLA).
+        pytest.param((192, 128), 0.1, False, id="192-128-dropout"),
+        pytest.param((136, 128), 0.1, False, id="136-128-dropout"),
+        pytest.param((192, 96), 0.1, False, id="192-96-dropout"),
+        pytest.param((192, 128), 0.0, True, id="192-128-no-dropout"),
+        pytest.param((192, 160), 0.1, True, id="192-160-dropout"),
+        pytest.param((256, 128), 0.1, True, id="256-128-dropout"),
+        pytest.param((128, 128), 0.1, True, id="128-128-dropout"),
+    ],
+)
+def test_ck_dropout_head_dim_gap(monkeypatch, head_dims, dropout, expect_fused):
+    """Selecting CK for a shape it has no kernel for crashes at launch instead of falling back."""
+    monkeypatch.setenv("NVTE_FLASH_ATTN", "0")
+    monkeypatch.setenv("NVTE_FUSED_ATTN", "1")
+    monkeypatch.setenv("NVTE_UNFUSED_ATTN", "1")
+    params = dpa_utils.AttentionParams(
+        device=torch.device("cuda:0"),
+        qkv_dtype=torch.bfloat16,
+        qkv_layout="sbhd_sbhd_sbhd",
+        batch_size=2,
+        max_seqlen_q=256,
+        max_seqlen_kv=256,
+        head_dim_qk=head_dims[0],
+        head_dim_v=head_dims[1],
+        attn_mask_type="causal",
+        attention_dropout=dropout,
+    )
+    _, _, use_fused, _, use_unfused, _ = dpa_utils.get_attention_backend(params)
+    assert bool(use_fused) is expect_fused
+    assert use_fused or use_unfused, "the unfused fallback must still be selected"
