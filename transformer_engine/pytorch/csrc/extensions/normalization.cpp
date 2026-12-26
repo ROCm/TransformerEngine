@@ -13,12 +13,6 @@
 #endif
 #include "pybind.h"
 
-#include <torch/version.h>
-#if USE_ROCM && TORCH_VERSION_MINOR < 11
-using TECUDAGuard = at::hip::HIPGuardMasqueradingAsCUDA;
-#else
-using TECUDAGuard = at::cuda::CUDAGuard;
-#endif
 
 namespace transformer_engine::pytorch {
 

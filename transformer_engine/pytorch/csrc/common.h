@@ -65,6 +65,15 @@
 // to borrow te_fp8_fnuz()
 #include "common/amd_detail/hip_float8.h"
 #endif // USE_ROCM
+
+// at::cuda::CUDAGuard does not exist in ROCm torch < 2.11; use TECUDAGuard everywhere.
+#include <torch/version.h>
+#if USE_ROCM && (TORCH_VERSION_MAJOR < 2 || (TORCH_VERSION_MAJOR == 2 && TORCH_VERSION_MINOR < 11))
+using TECUDAGuard = at::hip::HIPGuardMasqueradingAsCUDA;
+#else
+using TECUDAGuard = at::cuda::CUDAGuard;
+#endif
+
 namespace transformer_engine::pytorch {
 
 // in python we have: dist_group_type = torch.distributed.ProcessGroup
