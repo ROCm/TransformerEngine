@@ -75,7 +75,7 @@ GROUPED_BACKENDS = {
 }
 
 _BACKENDS_BY_PRECISION = {
-    "bf16": ["hipblaslt", "ck_tile", "triton"],
+    "bf16": ["hipblaslt", "ck_tile", "hipkittens_grouped", "triton"],
     "fp8": ["hipblaslt", "ck_tile"],
     "fp8_block_e8m0": ["hipkittens_per_expert", "triton"],
     "fp8_block_fp32": ["hipkittens_per_expert", "triton"],
@@ -167,9 +167,10 @@ def _backends_for(recipe):
 
 def _grouped_fallback_count(fn):
     """Run *fn* once with grouped-GEMM fallback warnings on; return how many of its
-    grouped GEMMs fell back to the per-expert path. Counts the dispatcher's per-call
-    NVTE_WARN (HipKittens' own messages are latched once per process in C++); it is C++
-    stderr, so capture at the fd level rather than via ``warnings``."""
+    grouped GEMMs fell back. Counts the dispatcher's per-call NVTE_WARN (fallback to the
+    per-expert path) and the HipKittens BF16 decline messages (a declined BF16 call is
+    handed to CK first); it is C++ stderr, so capture at the fd level rather than via
+    ``warnings``."""
     prev = os.environ.get("NVTE_CUTLASS_GROUPED_GEMM_WARN_FALLBACK")
     os.environ["NVTE_CUTLASS_GROUPED_GEMM_WARN_FALLBACK"] = "1"
     saved = os.dup(2)
@@ -184,7 +185,8 @@ def _grouped_fallback_count(fn):
                 os.dup2(saved, 2)
             tmp.seek(0)
             out = tmp.read().decode(errors="ignore")
-        return out.count("Fallback to cuBLAS grouped GEMM")
+        return (out.count("Fallback to cuBLAS grouped GEMM")
+                + out.count("[HK-grouped_f16] falling back:"))
     finally:
         os.close(saved)
         if prev is None:
@@ -313,7 +315,7 @@ def bench_grouped_gemm(Case, B, M, N, K, dtype, recipe, Direction):
         fell_back = (fwd_fallbacks > 0 if Direction == "fwd"
                      else _grouped_fallback_count(lambda: bwd_func(fwd_func())) > fwd_fallbacks)
         if fell_back:
-            pytest.skip(f"{grouped} grouped GEMM fell back to per-expert GEMMs for this config")
+            pytest.skip(f"{grouped} grouped GEMM fell back for this config")
 
     fwd_total_flops = 2 * sum_M * N * K
     # The per-expert path overlaps the experts on several streams, which a per-kernel sum
@@ -367,12 +369,11 @@ def test_grouped_gemm(request, microbench, case, monkeypatch):
     if backend in ("ck_tile", "hipkittens_grouped") and case["B"] <= 1:
         pytest.skip(f"{backend} grouped GEMM needs num_groups > 1")
     blockwise = case["recipe"].startswith("fp8_block")
-    hk_mxfp8 = backend.startswith("hipkittens") and not blockwise
+    hk = backend.startswith("hipkittens") and not blockwise
     # Dense HipKittens per expert silently falls back to hipBLASLt for unaligned GEMMs.
-    if hk_mxfp8 and (case["N"] % 256 or case["K"] % 256):
+    if hk and (case["N"] % 256 or case["K"] % 256):
         pytest.skip("HipKittens GEMM needs 256-aligned expert dims")
-    # HK-vs-CK grouped MXFP8 is latched per process (rocm_gemm.cu); arch gates keep them apart.
-    if hk_mxfp8 and get_device_compute_capability() != (9, 5):
+    if hk and get_device_compute_capability() != (9, 5):
         pytest.skip("HipKittens GEMM is gfx950-only")
     if backend == "triton" and get_device_compute_capability() == (12, 5):
         pytest.skip("Triton grouped GEMM hangs or crashes on many configs on gfx1250")
