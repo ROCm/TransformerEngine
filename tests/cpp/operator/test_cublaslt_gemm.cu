@@ -48,6 +48,13 @@ std::vector<std::tuple<size_t, size_t, size_t>> test_case_sizes_mxfp8 = {
   {4096, 8224, 2048},
 };
 
+// Edge shapes: M/N not 256-aligned, K % 128 != 0, and K <= 96 (second K block masked too).
+std::vector<std::tuple<size_t, size_t, size_t>> test_case_sizes_mxfp8_edge = {
+  {16, 32, 16},
+  {48, 64, 80},
+  {272, 96, 528},
+};
+
 // MXFP4 (m, k, n): M/N multiples of 32 (block size), K a multiple of 256 (see rocm_gemm.cu
 // gate).
 std::vector<std::tuple<size_t, size_t, size_t>> test_case_sizes_mxfp4 = {
@@ -335,6 +342,7 @@ struct TestParams {
   NVTEScalingMode scaling_mode;
   bool force_hipblaslt;
   bool mxfp4_swizzled = false;  // MXFP4 only: emit pre-swizzled scales + GEMM mode 1001
+  bool accumulate = false;
 };
 
 
@@ -634,7 +642,8 @@ std::optional<std::string> checkMxFP8Support(const TestParams& params, const cud
   }
 
 #ifdef __HIP_PLATFORM_AMD__
-  const size_t required_k_multiple = (prop.major == 12 && prop.minor == 5) ? 32 : 128;
+  const bool is_gfx1250 = prop.major == 12 && prop.minor == 5;
+  const size_t required_k_multiple = is_gfx1250 || !params.force_hipblaslt ? 32 : 128;
 #else
   const size_t required_k_multiple = 128;
 #endif
@@ -654,9 +663,6 @@ std::optional<std::string> checkMxFP8Support(const TestParams& params, const cud
   }
   if (!(prop.major == 9 && (prop.minor == 4 || prop.minor == 5))) {
     return "HipKittens requires gfx942 or gfx950";
-  }
-  if (params.m % 256 || params.n % 256 || params.k < 256) {
-    return "HipKittens requires M and N 256-aligned, K >= 256";
   }
   return std::nullopt;
 #else
@@ -829,7 +835,7 @@ void performTest(const TestParams& params) {
     setRandomScale(&D);
   }
   bool grad = false;
-  bool accumulate = false;
+  const bool accumulate = params.accumulate;
 
   size_t workspace_size = 33'554'432;
 #ifdef __HIP_PLATFORM_AMD__
@@ -860,6 +866,14 @@ void performTest(const TestParams& params) {
   if (use_mxfp8 && prop.major == 12 && prop.minor == 5) {
     swizzle_mxfp8_scales(A, !a_colwise);
     swizzle_mxfp8_scales(B, !b_colwise);
+  }
+
+  // accumulate adds to whatever D holds, so D is filled and its prior value kept for the reference
+  std::vector<D_Type> d_prior;
+  if (accumulate) {
+    fillUniform(&D);
+    const D_Type* d_cpu = D.rowwise_cpu_dptr<D_Type>();
+    d_prior.assign(d_cpu, d_cpu + params.n * params.m);
   }
 
   //perform the gemm in GPU
@@ -897,6 +911,16 @@ void performTest(const TestParams& params) {
 
   auto [atol, rtol] = getTestTolerances(dtype, has_fp8, use_mxfp8);
   RefD.to_cpu();
+  if (accumulate) {
+    if constexpr (std::is_same_v<D_Type, fp32>) {
+      fp32* ref_cpu = RefD.rowwise_cpu_dptr<fp32>();
+      for (size_t i = 0; i < d_prior.size(); ++i) {
+        ref_cpu[i] += d_prior[i];
+      }
+    } else {
+      FAIL() << "accumulate is tested with fp32 output only";
+    }
+  }
   compareResults("D", D, RefD.rowwise_cpu_dptr<D_Type>(), true, atol, rtol);
 
   if(params.use_gelu){
@@ -1279,6 +1303,42 @@ INSTANTIATE_TEST_SUITE_P(OperatorTestMXFP8, DqGEMMTestSuite,
                            return MKN(std::get<0>(info.param)) + "x" +
                                   TN(std::get<3>(info.param)) + "x" +
                                   (std::get<5>(info.param) ? "HB" : "HK");
+                         });
+
+// Bias and GELU epilogues on edge tiles; HipKittens only, hipBLASLt needs K % 128 on gfx950.
+INSTANTIATE_TEST_SUITE_P(OperatorTestMXFP8Edge, FP8GEMMTestSuite,
+                         ::testing::Combine(::testing::ValuesIn(test_case_sizes_mxfp8_edge),
+                                            ::testing::Values(false, true),   //use bias
+                                            ::testing::Values(false, true),   //use_gelu
+                                            ::testing::ValuesIn(kLayouts),    //transa,transb
+                                            ::testing::Values(true),          //use mxfp8
+                                            ::testing::Values(false)),        //force hipblaslt
+                         GEMMTestName);
+
+class Mxfp8EdgeAccumulateTestSuite
+    : public ::testing::TestWithParam<std::tuple<std::tuple<size_t, size_t, size_t>, Layout>> {};
+
+TEST_P(Mxfp8EdgeAccumulateTestSuite, Testfp8xfp8xfp32) {
+  setenv("NVTE_ROCM_USE_HIPBLASLT", "0", 1);
+  const auto& shape = std::get<0>(GetParam());
+  const TestParams params = {.m = std::get<0>(shape),
+                             .k = std::get<1>(shape),
+                             .n = std::get<2>(shape),
+                             .use_bias = false,
+                             .use_gelu = false,
+                             .transa = std::get<1>(GetParam()).first,
+                             .transb = std::get<1>(GetParam()).second,
+                             .scaling_mode = NVTEScalingMode::NVTE_MXFP8_1D_SCALING,
+                             .force_hipblaslt = false,
+                             .accumulate = true};
+  performTest<fp8, fp8, bf16, bf16, fp32>(params);
+}
+
+INSTANTIATE_TEST_SUITE_P(OperatorTestMXFP8Edge, Mxfp8EdgeAccumulateTestSuite,
+                         ::testing::Combine(::testing::ValuesIn(test_case_sizes_mxfp8_edge),
+                                            ::testing::ValuesIn(kLayouts)),
+                         [](const testing::TestParamInfo<Mxfp8EdgeAccumulateTestSuite::ParamType>& info) {
+                           return MKN(std::get<0>(info.param)) + "x" + TN(std::get<1>(info.param));
                          });
 
 // ============================================================================
