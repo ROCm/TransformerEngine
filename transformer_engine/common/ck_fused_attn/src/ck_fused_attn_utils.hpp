@@ -96,5 +96,11 @@ ck_tile::index_t get_nhead_stride_bias(
 );
 std::ostream* get_ck_log_stream();
 
+// AITER resolves the arch from hipGetDevice(), so every dispatch must run with the current
+// device equal to the stream's device. Throws std::runtime_error if they differ.
+// A null stream, or a stream whose device cannot be queried, is treated as the current device.
+// Call before any arch_dispatch() use that is tied to a stream.
+void check_stream_device(hipStream_t stream);
+
 }//namespace ck_fused_attn
 #endif // CK_FUSED_ATTN_UTILS_H
