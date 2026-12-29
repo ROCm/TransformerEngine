@@ -808,7 +808,9 @@ def test_sanity_logical_activation_shapes(kind, shape, noncontiguous, monkeypatc
     reference_x = x.detach().reshape(-1, x.shape[-1]).clone().requires_grad_()
 
     seen_gemm_layouts = []
-    general_gemm_ = module_impl.general_gemm
+    # Linear and LayerNormLinear run their GEMMs through the autotuning wrapper.
+    gemm_name = "autotuned_gemm" if hasattr(module_impl, "autotuned_gemm") else "general_gemm"
+    general_gemm_ = getattr(module_impl, gemm_name)
     check_logical_shapes = True
 
     def checked_gemm(a, b, *args, **kwargs):
@@ -821,7 +823,7 @@ def test_sanity_logical_activation_shapes(kind, shape, noncontiguous, monkeypatc
             seen_gemm_layouts.append(kwargs.get("layout", "TN"))
         return out
 
-    monkeypatch.setattr(module_impl, "general_gemm", checked_gemm)
+    monkeypatch.setattr(module_impl, gemm_name, checked_gemm)
 
     seen_norm_stages = []
     if kind != "linear":

@@ -103,9 +103,7 @@ from ..tensor.storage.float8_blockwise_tensor_storage import Float8BlockwiseQTen
 from ..tensor.storage.mxfp8_tensor_storage import MXFP8TensorStorage
 from ..export import is_in_onnx_export_mode, assert_warmed_up
 
-from ..cpp_extensions import (
-    general_gemm,
-)
+from ..gemm_autotune import autotuned_gemm
 
 if IS_HIP_EXTENSION:
     from ..triton_kernels.norms_common import te_layernorm_bwd_triton, te_rmsnorm_bwd_triton
@@ -609,7 +607,7 @@ def _layernorm_linear_forward_impl(
     if IS_HIP_EXTENSION and fp8 and not keep_fp8_weight_transpose_cache and hasattr(weightmat, '_transpose'):
         assert weightmat._transpose is None or weightmat._transpose.numel() == 0, "Expected _transpose to be None or an empty tensor when transpose cache is disabled."
     nvtx_range_push(f"{nvtx_label}.gemm")
-    gemm_out, *_, reduce_scatter_out = general_gemm(
+    gemm_out, *_, reduce_scatter_out = autotuned_gemm(
         weightmat,
         ln_out_total,
         quantization_params=output_quantizer,
@@ -1178,7 +1176,7 @@ def _layernorm_linear_backward_impl(
             weight_for_dgrad = saved_weight
             if isinstance(weight_for_dgrad, QuantizedTensorStorage):
                 weight_for_dgrad = weight_for_dgrad.dequantize(dtype=args.activation_dtype)
-        gemm_out, *_, reduce_scatter_out = general_gemm(
+        gemm_out, *_, reduce_scatter_out = autotuned_gemm(
             weight_for_dgrad,
             grad_output,
             layout="NN",
@@ -1378,7 +1376,7 @@ def _layernorm_linear_backward_impl(
 
                 """
                 nvtx_range_push(f"{nvtx_label}.wgrad_gemm")
-                dw, db, *_ = general_gemm(x, dy, **wgrad_gemm_kwargs)
+                dw, db, *_ = autotuned_gemm(x, dy, **wgrad_gemm_kwargs)
                 nvtx_range_pop(f"{nvtx_label}.wgrad_gemm")
                 return dw, db
 
