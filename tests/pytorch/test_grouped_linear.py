@@ -170,6 +170,19 @@ def get_nvfp4_inp_supported_dtypes(recipe: recipe.Recipe, dtype: torch.dtype) ->
     return supported_input_dtypes
 
 
+def grouped_gemm_backend_from_env() -> bool:
+    """Whether the environment selects a grouped GEMM backend, which is not bit-exact with the
+    per-GEMM reference."""
+    return any(
+        os.getenv(name, "0") == "1"
+        for name in (
+            "NVTE_USE_CUTLASS_GROUPED_GEMM",
+            "NVTE_USE_CK_GROUPED_GEMM",
+            "NVTE_USE_HIPKITTENS_GROUPED_GEMM",
+        )
+    )
+
+
 def dtype_tols(dtype: torch.dtype) -> Dict[str, float]:
     if dtype == torch.float32:
         return dict(rtol=1.3e-6, atol=1e-5)
@@ -355,11 +368,16 @@ def test_grouped_linear_accuracy(
             )
 
     if IS_HIP_EXTENSION and fp8 and recipe.mxfp8() and bias:
-        # Dense HipKittens handles MXFP8 bias only for 256-aligned token counts; else hipBLASLt.
         hipkittens_takes_all = (
-            get_device_compute_capability() == (9, 5)
+            os.environ.get("NVTE_ROCM_USE_HIPBLASLT", "0") != "1"
             and os.environ.get("NVTE_ROCM_USE_HIPBLASLT_MXFP8", "0") != "1"
-            and get_align_size_for_quantization(recipe) * bs % 256 == 0
+            and (
+                get_device_compute_capability() == (12, 5)
+                or (
+                    get_device_compute_capability() == (9, 5)
+                    and get_align_size_for_quantization(recipe) * bs % 256 == 0
+                )
+            )
         )
         if not hipkittens_takes_all:
             pytest.skip("hipBLASLt MXFP8 GEMM does not support bias.")
@@ -433,7 +451,7 @@ def test_grouped_linear_accuracy(
     )
 
     atol, rtol = 0, 0
-    if use_cutlass:
+    if use_cutlass or grouped_gemm_backend_from_env():
         atol, rtol = 1e-3, 1e-3
         if IS_HIP_EXTENSION:
             atol, rtol = 1e-3, 8e-3
@@ -632,12 +650,6 @@ def test_grouped_linear_accuracy_rocm_backends(
     ):
         pytest.skip("CK MXFP8 grouped GEMM only supported on gfx1250.")
 
-    if recipe is not None and recipe.float8_block_scaling():
-        # The HipKittens/CK grouped GEMM backends do not support FP8 block scaling
-        # (they abort at runtime). The blockwise path is covered by the default and
-        # Triton backends in test_grouped_linear_accuracy instead.
-        pytest.skip("HipKittens/CK grouped GEMM backends do not support FP8 block scaling.")
-
     monkeypatch.setenv("NVTE_USE_CUTLASS_GROUPED_GEMM", "1")
     monkeypatch.delenv("NVTE_USE_HIPKITTENS_GROUPED_GEMM", raising=False)
     monkeypatch.delenv("NVTE_USE_CK_GROUPED_GEMM", raising=False)
@@ -653,7 +665,9 @@ def test_grouped_linear_accuracy_rocm_backends(
         and recipe is None
         and dtype in (torch.bfloat16, torch.float16)
     )
-    if expect_ck_no_fallback:
+    # FP8 block scaling is not supported by these backends and must run one GEMM per group.
+    expect_blockwise_fallback = recipe is not None and recipe.float8_block_scaling()
+    if expect_ck_no_fallback or expect_blockwise_fallback:
         monkeypatch.setenv("NVTE_CUTLASS_GROUPED_GEMM_WARN_FALLBACK", "1")
 
     test_grouped_linear_accuracy(
@@ -680,6 +694,9 @@ def test_grouped_linear_accuracy_rocm_backends(
             f"should handle (dtype={dtype}, fuse_wgrad={fuse_wgrad_accumulation}, "
             f"delay_wgrad={delay_wgrad_compute}):\n{captured.err}"
         )
+    if expect_blockwise_fallback:
+        captured = capfd.readouterr()
+        assert "Fallback to cuBLAS grouped GEMM" in captured.err, captured.err
 
 
 @pytest.mark.skipif(not IS_HIP_EXTENSION, reason="ROCm-only grouped GEMM backend")

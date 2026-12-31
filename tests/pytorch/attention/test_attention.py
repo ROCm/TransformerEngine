@@ -38,11 +38,14 @@ from transformer_engine.pytorch.attention.dot_product_attention import (
     _attention_backends,
 )
 from transformer_engine.pytorch.attention.dot_product_attention.utils import (
+    AttentionParams,
     FlashAttentionUtils,
     FusedAttentionParams,
     _get_supported_versions,
     check_set_window_size,
+    get_attention_backend,
     get_fused_attn_spec,
+    get_thd_padding_mask,
 )
 from transformer_engine.pytorch.attention import RotaryPositionEmbedding
 import transformer_engine.pytorch.cpp_extensions as ext
@@ -178,8 +181,10 @@ def mi450_is_training(config: ModelConfig, is_training: bool, **probe_kwargs) ->
         ("2.8.3", True),
         ("2.8.3+local_version", True),
         ("2.8.3.post1", True),
-        ("2.8.4", False),
-        ("2.8.4+local_version", False),
+        ("2.8.4", True),
+        ("2.8.4+local_version", True),
+        ("2.8.5", False),
+        ("2.8.5+local_version", False),
         ("2.9.0", False),
     ),
 )
@@ -199,7 +204,7 @@ def test_flash_attention_supported_version_message():
         _get_supported_versions(
             FlashAttentionUtils.version_required, FlashAttentionUtils.max_version
         )
-        == ">= 2.1.1, < 2.8.4"
+        == ">= 2.1.1, < 2.8.5"
     )
 
 
@@ -277,6 +282,147 @@ def test_fused_attn_backend_message():
     )
     assert backend == tex.NVTE_Fused_Attn_Backend.NVTE_No_Backend
     assert message != ""
+
+
+@pytest.mark.parametrize(
+    "cu_seqlens,cu_seqlens_padded,expected",
+    [
+        ([0, 3, 8], [0, 4, 12], [False] * 3 + [True] + [False] * 5 + [True] * 3),
+        ([0, 3, 8], [0, 4, 12], [False] * 3 + [True] + [False] * 5 + [True] * 7),
+        ([0, 3, 8], [0, 3, 8], [False] * 8 + [True] * 4),
+        ([0, 0, 3, 3, 5], [0, 0, 4, 4, 8], [False] * 3 + [True] + [False] * 2 + [True] * 4),
+    ],
+)
+def test_thd_padding_mask_capacity(cu_seqlens, cu_seqlens_padded, expected):
+    """Cover sequence gaps, reserved buffer tails, and zero-length sequences."""
+    actual = get_thd_padding_mask(
+        len(expected),
+        torch.tensor(cu_seqlens, dtype=torch.int32, device="cuda"),
+        torch.tensor(cu_seqlens_padded, dtype=torch.int32, device="cuda"),
+    )
+    torch.testing.assert_close(actual, torch.tensor(expected, dtype=torch.bool, device="cuda"))
+
+
+@pytest.mark.parametrize("fa_version", [3, 4])
+def test_dpa_flash_thd_padding_capacity_cuda_graph(fa_version, monkeypatch):
+    """Check padded outputs and gradients, including buffer tails, without CP.
+
+    This regression exercises eager execution and raw CUDA Graph capture. CP graph
+    capture uses TE's make_graphed_callables and is outside this test's scope.
+    """
+    for key, value in {
+        "NVTE_FLASH_ATTN": "1",
+        "NVTE_FUSED_ATTN": "0",
+        "NVTE_UNFUSED_ATTN": "0",
+        "NVTE_FLASH_ATTN_V2": "0",
+        "NVTE_FLASH_ATTN_V3": str(int(fa_version == 3)),
+        "NVTE_FLASH_ATTN_V4": str(int(fa_version == 4)),
+    }.items():
+        monkeypatch.setenv(key, value)
+    use_flash_attention, flash_attention_backend, *_ = get_attention_backend(
+        AttentionParams(
+            qkv_dtype=torch.bfloat16,
+            qkv_layout="thd_thd_thd",
+            batch_size=2,
+            num_heads=4,
+            num_gqa_groups=4,
+            max_seqlen_q=128,
+            max_seqlen_kv=128,
+            num_tokens_q=128,
+            num_tokens_kv=192,
+            head_dim_qk=64,
+            head_dim_v=64,
+            attn_mask_type="padding",
+            window_size=(-1, -1),
+            core_attention_bias_requires_grad=False,
+            pad_between_seqs=True,
+            attention_dropout=0.0,
+            context_parallel=False,
+            deterministic=_deterministic,
+            is_training=True,
+            cuda_graph=True,
+            softmax_scale=0.125,
+        )
+    )
+    if not use_flash_attention:
+        pytest.skip(f"FlashAttention {fa_version} does not support this CUDA Graph configuration.")
+    assert flash_attention_backend.major == fa_version
+    # Restore the complete backend cache along with the environment at test teardown.
+    for key, value in _attention_backends.items():
+        monkeypatch.setitem(_attention_backends, key, value)
+    _attention_backends["backend_selection_requires_update"] = True
+    reset_rng_states()
+    cu_q, cu_kv, padded_q, padded_kv = [
+        torch.tensor(offsets, dtype=torch.int32, device="cuda")
+        for offsets in ([0, 61, 96], [0, 45, 118], [0, 64, 112], [0, 64, 160])
+    ]
+    # Expected valid token positions are independent of get_thd_padding_mask.
+    q_rows = torch.tensor(list(range(61)) + list(range(64, 99)), device="cuda")
+    kv_rows = torch.tensor(list(range(45)) + list(range(64, 137)), device="cuda")
+    qkv = [
+        torch.randn(tokens, 4, 64, dtype=torch.bfloat16, device="cuda", requires_grad=True)
+        for tokens in (128, 192, 192)
+    ]
+    grad_output = torch.randn(128, 256, dtype=torch.bfloat16, device="cuda")
+    block = DotProductAttention(
+        4,
+        64,
+        qkv_format="thd",
+        attn_mask_type="padding",
+        attention_type="cross",
+        attention_dropout=0.0,
+    ).cuda()
+
+    def run(inputs, grad, padded):
+        """Run the selected FlashAttention backend and differentiate Q/K/V."""
+        output = block(
+            *inputs,
+            cu_seqlens_q=cu_q,
+            cu_seqlens_kv=cu_kv,
+            cu_seqlens_q_padded=padded_q if padded else None,
+            cu_seqlens_kv_padded=padded_kv if padded else None,
+            max_seqlen_q=128,
+            max_seqlen_kv=128,
+            pad_between_seqs=padded,
+        )
+        assert _attention_backends["use_flash_attention"]
+        assert _attention_backends["flash_attention_backend"].major == fa_version
+        assert not _attention_backends["use_fused_attention"]
+        assert not _attention_backends["use_unfused_attention"]
+        return (output, *torch.autograd.grad(output, inputs, grad))
+
+    def check(actual):
+        """Compare valid token positions with compact attention and require exact-zero padding."""
+        compact_qkv = [
+            tensor.detach()[rows].requires_grad_()
+            for tensor, rows in zip(qkv, (q_rows, kv_rows, kv_rows))
+        ]
+        expected = run(compact_qkv, grad_output[q_rows], False)
+        for tensor, reference, rows in zip(actual, expected, (q_rows, q_rows, kv_rows, kv_rows)):
+            assert tensor.shape[0] == (128 if rows is q_rows else 192)
+            torch.testing.assert_close(tensor[rows], reference, atol=1.5e-2, rtol=1.5e-2)
+            padding = torch.ones(tensor.shape[0], dtype=torch.bool, device="cuda")
+            padding[rows] = False
+            assert torch.count_nonzero(tensor[padding]).item() == 0
+
+    check(run(qkv, grad_output, True))
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        for _ in range(3):
+            run(qkv, grad_output, True)
+    torch.cuda.current_stream().wait_stream(stream)
+    torch.cuda.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph, stream=stream):
+        captured = run(qkv, grad_output, True)
+    for _ in range(2):
+        # Replays must consume fresh inputs and upstream gradients at the same addresses.
+        with torch.no_grad():
+            for tensor in (*qkv, grad_output):
+                tensor.normal_()
+        graph.replay()
+        check(captured)
 
 
 # Define F16 data types to test
@@ -373,7 +519,39 @@ def test_dot_product_mem_calc(monkeypatch):
     torch.cuda.synchronize()
 
 
-@pytest.mark.skipif(get_cudnn_version() < (8, 9, 1), reason="cuDNN 8.9.1+ is required.")
+@pytest.mark.skipif(not IS_HIP_EXTENSION, reason="ROCm TE specific pytests.")
+@pytest.mark.skipif(device_compute_capability != (12, 5),
+                    reason="For gfx1250 emulated by rocjitsu.")
+def test_dpa_ck_rocjitsu_smoke_test(monkeypatch):
+    """One small CK fwd+bwd with the V3 assembly kernels off, so CK JIT compiles its kernels."""
+    dtype = torch.bfloat16
+    config = ModelConfig(1, 128, 2, 64, attn_mask_type="causal")
+    qkv_layout = "bshd_bshd_bshd"
+    _, _, fused_attn_backends = get_available_attention_backends(
+        config, qkv_dtype=dtype, qkv_layout=qkv_layout
+    )
+    if FusedAttnBackend["CK"] not in fused_attn_backends:
+        pytest.skip("This test requires the CK fused attention backend.")
+
+    for key, value in {
+        "NVTE_FUSED_ATTN_CK": "1",
+        "NVTE_FUSED_ATTN_AOTRITON": "0",
+        "NVTE_CK_USES_FWD_V3": "0",
+        "NVTE_CK_USES_BWD_V3": "0",
+    }.items():
+        monkeypatch.setenv(key, value)
+    fused_fwd, _, fused_bwd = run_dot_product_attention(
+        dtype, config, "FusedAttention", False, qkv_layout, False, True
+    )
+    unfused_fwd, _, unfused_bwd = run_dot_product_attention(
+        dtype, config, "UnfusedDotProductAttention", False, qkv_layout, False, True
+    )
+    tols = dict(atol=1.5e-2, rtol=1.5e-2)
+    torch.testing.assert_close(fused_fwd, unfused_fwd, **tols)
+    for fused, unfused in zip(fused_bwd, unfused_bwd):
+        torch.testing.assert_close(fused, unfused, **tols)
+
+
 @pytest.mark.parametrize("dtype", param_types)
 @pytest.mark.parametrize("model_configs", [model_configs_base])
 @pytest.mark.parametrize("model", model_configs_base.keys())
@@ -679,7 +857,6 @@ _CACHE_PHASE = re.compile(r"\[CACHE-TEST\] phase=(?P<name>\w+)")
 
 
 @pytest.mark.skipif(IS_HIP_EXTENSION, reason="cuDNN graph cache is not used on ROCm.")
-@pytest.mark.skipif(get_cudnn_version() < (8, 9, 1), reason="cuDNN 8.9.1+ is required.")
 def test_fused_attn_graph_cache():
     """Test FusedAttention graph cache with level 2 diagnostics. It runs a subprocess
     to avoid contamination from other tests as the counters are process-wide.
@@ -762,7 +939,6 @@ def test_fused_attn_graph_cache():
         )
 
 
-@pytest.mark.skipif(get_cudnn_version() < (8, 9, 1), reason="cuDNN 8.9.1+ is required.")
 @pytest.mark.parametrize("dtype", param_types)
 @pytest.mark.parametrize("model_configs", [model_configs_base])
 @pytest.mark.parametrize("model", ["base_1_1", "base_2_1"])
@@ -783,19 +959,302 @@ model_configs_max_logit = {
         8, 128, 16, 512, max_seqlen_kv=2048, attn_mask_type="causal", window_size=(20, 0)
     ),
     "max_logit_6": ModelConfig(8, 1, 16, 1024, max_seqlen_kv=2048),
+    "max_logit_7": ModelConfig(2, 1024, 16, 128, max_seqlen_kv=2048, attn_mask_type="padding"),
+    "max_logit_8": ModelConfig(2, 1024, 16, 128, attn_mask_type="padding_causal"),
+    "max_logit_9": ModelConfig(2, 16, 16, 128, max_seqlen_kv=2048),
+    "max_logit_10": ModelConfig(2, 1024, 16, 64, attn_mask_type="causal"),
+    "max_logit_11": ModelConfig(
+        2, 512, 16, 256, max_seqlen_kv=1024, attn_mask_type="causal_bottom_right"
+    ),
+    "max_logit_12": ModelConfig(2, 1024, 16, 192, head_dim_v=128, attn_mask_type="causal"),
 }
+if IS_HIP_EXTENSION:
+    # CK also returns the max logit with a softmax offset, which is not a logit
+    model_configs_max_logit.update(
+        {
+            "max_logit_13": ModelConfig(2, 1024, 16, 64, softmax_type="learnable"),
+            "max_logit_14": ModelConfig(
+                2, 1024, 16, 64, attn_mask_type="causal", softmax_type="off-by-one"
+            ),
+        }
+    )
 
 
-@pytest.mark.skipif(get_cudnn_version() < (8, 9, 1), reason="cuDNN 8.9.1+ is required.")
 @pytest.mark.parametrize("dtype", param_types)
 @pytest.mark.parametrize("model_configs", [model_configs_max_logit])
 @pytest.mark.parametrize("model", model_configs_max_logit.keys())
-@pytest.mark.parametrize("qkv_layout", ["sbhd_sbhd_sbhd", "thd_thd_thd"])
+@pytest.mark.parametrize("qkv_layout", ["bshd_bshd_bshd", "sbhd_sbhd_sbhd", "thd_thd_thd"])
 def test_dpa_max_logit(dtype, model_configs, model, qkv_layout):
     """Test DotProductAttention module with checkpointing"""
     config = model_configs[model]
     config.return_max_logit = True
     test_dot_product_attention(dtype, model_configs, model, False, qkv_layout, False, False)
+
+
+def _run_dpa_max_logit_exact(
+    monkeypatch,
+    qkv_format,
+    attn_mask_type,
+    head_dim,
+    seqlen_q,
+    num_gqa_groups,
+    seqlen_kv=2048,
+    dtype=torch.bfloat16,
+    softmax_type="vanilla",
+    window_size=None,
+    head_dim_v=None,
+    softmax_scale=None,
+):
+    """Check the fused max_logit against the exact max over the unmasked scores.
+
+    The scores of valid tokens are negative with a unit-scale spread. The max of most rows then
+    keeps growing after the first KV tile by less than the rescale threshold of online-softmax
+    kernels, so a kernel that reports its running max misses the head max by up to about 1 (0.3
+    median). Padding and the gaps between thd sequences hold values of the opposite sign, so any
+    of them that leaks into the max, like a fully masked row left at 0 or a sink folded in (0 for
+    off-by-one, 10 for learnable), makes it non-negative. The comparison tests use logits too small
+    to tell these apart.
+    """
+    if qkv_format == "thd" and "padding" not in attn_mask_type:
+        pytest.skip("thd requires a padding mask.")
+    batch, num_heads = 2, 8
+    config = ModelConfig(
+        batch,
+        seqlen_q,
+        num_heads,
+        head_dim,
+        num_gqa_groups=num_gqa_groups,
+        head_dim_v=head_dim_v,
+        max_seqlen_kv=seqlen_kv,
+        attn_mask_type=attn_mask_type,
+        softmax_type=softmax_type,
+        window_size=window_size if window_size is not None else (-1, -1),
+        return_max_logit=True,
+    )
+    qkv_layout = "_".join([qkv_format] * 3)
+    available_backends, _, _ = get_available_attention_backends(
+        config, qkv_dtype=dtype, qkv_layout=qkv_layout, pad_between_seqs=qkv_format == "thd"
+    )
+    if not available_backends[1]:
+        pytest.skip("No fused attention backend supports this configuration.")
+
+    reset_rng_states()
+    monkeypatch.setenv("NVTE_FLASH_ATTN", "0")
+    monkeypatch.setenv("NVTE_FUSED_ATTN", "1")
+    monkeypatch.setenv("NVTE_UNFUSED_ATTN", "0")
+    monkeypatch.setenv("NVTE_FUSED_ATTN_CK", "1")
+    _attention_backends["backend_selection_requires_update"] = True
+
+    # Actual lengths. Padded rows and the gaps between thd sequences hold data that must not count.
+    padding = "padding" in attn_mask_type
+    seqlens_q = [seqlen_q, seqlen_q // 2 + 3] if padding else [seqlen_q] * batch
+    seqlens_kv = [seqlen_kv - 5, seqlen_kv // 3] if padding else [seqlen_kv] * batch
+    gap = 7 if qkv_format == "thd" else 0
+
+    def make(seqlens, max_seqlen, heads, sign):
+        # valid tokens get the sign, the rest the opposite one
+        if qkv_format == "thd":
+            x = torch.randn([sum(seqlens) + gap * batch, heads, head_dim], device="cuda").abs()
+            x = -sign * x
+            start = 0
+            for s in seqlens:
+                x[start : start + s] *= -1
+                start += s + gap
+        elif qkv_format == "bshd":
+            x = -sign * torch.randn([batch, max_seqlen, heads, head_dim], device="cuda").abs()
+            for b, s in enumerate(seqlens):
+                x[b, :s] *= -1
+        else:
+            x = -sign * torch.randn([max_seqlen, batch, heads, head_dim], device="cuda").abs()
+            for b, s in enumerate(seqlens):
+                x[:s, b] *= -1
+        return x.to(dtype)
+
+    def cu_seqlens(lengths):
+        lengths = torch.tensor(lengths, dtype=torch.int32, device="cuda")
+        cumsum = lengths.cumsum(0, dtype=torch.int32)
+        return torch.nn.functional.pad(cumsum, (1, 0))
+
+    # valid q >= 0 and valid k <= 0, so every valid score is negative
+    scale = head_dim**-0.5 if softmax_scale is None else softmax_scale
+    q = make(seqlens_q, seqlen_q, num_heads, 1)
+    k = make(seqlens_kv, seqlen_kv, num_gqa_groups, -1)
+    v = torch.randn(*k.shape[:-1], config.head_dim_v, dtype=k.dtype, device=k.device)
+    kwargs = {}
+    if padding:
+        kwargs = dict(cu_seqlens_q=cu_seqlens(seqlens_q), cu_seqlens_kv=cu_seqlens(seqlens_kv))
+    if qkv_format == "thd":
+        kwargs.update(
+            cu_seqlens_q_padded=cu_seqlens([s + gap for s in seqlens_q]),
+            cu_seqlens_kv_padded=cu_seqlens([s + gap for s in seqlens_kv]),
+            max_seqlen_q=seqlen_q,
+            max_seqlen_kv=seqlen_kv,
+        )
+    block = DotProductAttention(
+        num_heads,
+        config.kv_channels,
+        num_gqa_groups=num_gqa_groups,
+        attention_dropout=0.0,
+        qkv_format=qkv_format,
+        attn_mask_type=attn_mask_type,
+        window_size=window_size,
+        softmax_scale=scale,
+        softmax_type=softmax_type,
+        return_max_logit=True,
+    )
+    if softmax_type == "learnable":
+        block.softmax_offset.data.fill_(10.0)
+    with torch.no_grad():
+        _, max_logit = block(q, k, v, **kwargs)
+
+    reference = torch.full((num_heads,), float("-inf"), device="cuda")
+    q_start, kv_start = 0, 0
+    for b in range(batch):
+        sq, skv = seqlens_q[b], seqlens_kv[b]
+        if qkv_format == "thd":
+            qb, kb = q[q_start : q_start + sq], k[kv_start : kv_start + skv]
+            q_start, kv_start = q_start + sq + gap, kv_start + skv + gap
+        elif qkv_format == "bshd":
+            qb, kb = q[b, :sq], k[b, :skv]
+        else:
+            qb, kb = q[:sq, b], k[:skv, b]
+        kb = kb.repeat_interleave(num_heads // num_gqa_groups, dim=1)
+        scores = torch.einsum("ihd,jhd->hij", qb.float(), kb.float()) * scale
+        i = torch.arange(sq, device="cuda")[:, None]
+        j = torch.arange(skv, device="cuda")[None, :]
+        shift = skv - sq if "bottom_right" in attn_mask_type else 0
+        allowed = torch.ones(sq, skv, dtype=torch.bool, device="cuda")
+        if "causal" in attn_mask_type:
+            allowed &= j <= i + shift
+        if window_size is not None and window_size[0] >= 0:
+            allowed &= j >= i + shift - window_size[0]
+        scores = scores.masked_fill(~allowed, float("-inf"))
+        reference = torch.maximum(reference, scores.amax(dim=(1, 2)))
+    torch.testing.assert_close(max_logit.float(), reference, atol=0.05, rtol=1e-2)
+
+
+@pytest.mark.skipif(not IS_HIP_EXTENSION, reason="ROCm CK max_logit.")
+@pytest.mark.parametrize("qkv_format", ["bshd", "sbhd", "thd"])
+@pytest.mark.parametrize(
+    "attn_mask_type", ["no_mask", "causal", "causal_bottom_right", "padding", "padding_causal"]
+)
+@pytest.mark.parametrize("head_dim", [64, 128, 256])
+@pytest.mark.parametrize("seqlen_q", [16, 1024])
+@pytest.mark.parametrize("num_gqa_groups", [8, 2])
+def test_dpa_max_logit_exact(
+    qkv_format, attn_mask_type, head_dim, seqlen_q, num_gqa_groups, monkeypatch
+):
+    """Test that the fused max_logit is the exact max over the unmasked scores"""
+    _run_dpa_max_logit_exact(
+        monkeypatch, qkv_format, attn_mask_type, head_dim, seqlen_q, num_gqa_groups
+    )
+
+
+@pytest.mark.skipif(not IS_HIP_EXTENSION, reason="ROCm CK max_logit.")
+@pytest.mark.parametrize(
+    "qkv_format, attn_mask_type, head_dim, seqlen_q, num_gqa_groups, kwargs",
+    [
+        ("bshd", "causal", 128, 1024, 8, dict(dtype=torch.float16)),
+        ("sbhd", "no_mask", 64, 1024, 2, dict(dtype=torch.float16)),
+        ("thd", "padding_causal", 128, 1024, 2, dict(dtype=torch.float16)),
+        ("bshd", "padding", 256, 16, 8, dict(dtype=torch.float16)),
+        ("bshd", "causal", 64, 1024, 8, dict(softmax_type="off-by-one")),
+        ("sbhd", "no_mask", 128, 1024, 8, dict(softmax_type="off-by-one")),
+        ("thd", "padding_causal", 64, 1024, 2, dict(softmax_type="off-by-one")),
+        ("bshd", "causal", 64, 1024, 8, dict(softmax_type="learnable")),
+        ("sbhd", "padding", 128, 16, 8, dict(softmax_type="learnable")),
+        ("thd", "padding_causal", 64, 1024, 2, dict(softmax_type="learnable")),
+        ("bshd", "causal", 128, 1024, 8, dict(window_size=(128, 0))),
+        ("sbhd", "causal_bottom_right", 64, 1024, 2, dict(window_size=(100, 0))),
+        ("thd", "padding_causal", 128, 1024, 8, dict(window_size=(256, 0))),
+        ("bshd", "causal_bottom_right", 128, 3072, 8, {}),
+        ("sbhd", "causal_bottom_right", 64, 3072, 2, {}),
+        ("thd", "padding_causal_bottom_right", 128, 3072, 8, {}),
+        ("bshd", "causal", 192, 1024, 8, dict(head_dim_v=128)),
+        ("thd", "padding_causal", 192, 1024, 8, dict(head_dim_v=128)),
+        ("sbhd", "no_mask", 192, 1024, 8, dict(head_dim_v=128, softmax_scale=1.8 * 192**-0.5)),
+    ],
+    ids=[
+        "fp16-bshd",
+        "fp16-sbhd",
+        "fp16-thd",
+        "fp16-bshd-decode",
+        "off_by_one-bshd",
+        "off_by_one-sbhd",
+        "off_by_one-thd",
+        "learnable-bshd",
+        "learnable-sbhd-decode",
+        "learnable-thd",
+        "swa-bshd",
+        "swa-sbhd-bottom_right",
+        "swa-thd",
+        "fully_masked_rows-bshd",
+        "fully_masked_rows-sbhd",
+        "fully_masked_rows-thd",
+        "mla-bshd",
+        "mla-thd",
+        "mla-sbhd-no_mask-softmax_scale",
+    ],
+)
+def test_dpa_max_logit_exact_variants(
+    qkv_format, attn_mask_type, head_dim, seqlen_q, num_gqa_groups, kwargs, monkeypatch
+):
+    """Test the exact max_logit with fp16, sinks, sliding windows, fully masked rows and MLA"""
+    _run_dpa_max_logit_exact(
+        monkeypatch, qkv_format, attn_mask_type, head_dim, seqlen_q, num_gqa_groups, **kwargs
+    )
+
+
+@pytest.mark.skipif(not IS_HIP_EXTENSION, reason="ROCm backend selection.")
+@pytest.mark.parametrize(
+    "smallseq, config_kwargs, qkv_layout",
+    [
+        (False, {}, "bshd_bshd_bshd"),
+        (False, {"attn_mask_type": "padding_causal", "num_gqa_groups": 4}, "thd_thd_thd"),
+        (False, {"attn_mask_type": "causal", "softmax_type": "learnable"}, "sbhd_sbhd_sbhd"),
+        (True, {}, "bshd_bshd_bshd"),
+        (True, {"attn_mask_type": "padding"}, "thd_thd_thd"),
+    ],
+    ids=["bshd", "thd_gqa", "sbhd_sink", "smallseq-bshd", "smallseq-thd"],
+)
+def test_dpa_max_logit_ck_selected(smallseq, config_kwargs, qkv_layout, monkeypatch):
+    """CK returns max_logit for plain configs, also with the small-seq kernels enabled, so the
+    max_logit tests cannot pass by skipping"""
+    if get_device_compute_capability() not in ((9, 4), (9, 5)):
+        pytest.skip("CK returns the max logit on gfx942 and gfx950.")
+    if smallseq:
+        monkeypatch.setenv("NVTE_FUSED_ATTN_CK_SMALLSEQ", "1")
+    seqlen = 16 if smallseq else 1024
+    config = ModelConfig(2, seqlen, 16, 128, return_max_logit=True, **config_kwargs)
+    _, _, fused_attn_backends = get_available_attention_backends(
+        config, qkv_dtype=torch.bfloat16, qkv_layout=qkv_layout
+    )
+    assert FusedAttnBackend["CK"] in fused_attn_backends
+
+
+@pytest.mark.skipif(not IS_HIP_EXTENSION, reason="ROCm backend selection.")
+@pytest.mark.parametrize(
+    "unsupported",
+    [
+        {"attn_bias_type": "post_scale_bias"},
+        {"attn_bias_type": "alibi", "attn_mask_type": "causal"},
+        {"dropout_p": 0.1},
+    ],
+    ids=["post_scale_bias", "alibi", "dropout"],
+)
+def test_dpa_max_logit_ck_fallback(unsupported):
+    """CK returns max_logit only without bias or dropout"""
+    config = ModelConfig(2, 1024, 16, 128, **unsupported)
+    _, _, fused_attn_backends = get_available_attention_backends(
+        config, qkv_dtype=torch.bfloat16, qkv_layout="bshd_bshd_bshd"
+    )
+    if FusedAttnBackend["CK"] not in fused_attn_backends:
+        pytest.skip("CK does not support this configuration.")
+    config.return_max_logit = True
+    available_backends, _, fused_attn_backends = get_available_attention_backends(
+        config, qkv_dtype=torch.bfloat16, qkv_layout="bshd_bshd_bshd"
+    )
+    assert not fused_attn_backends and available_backends[2]
 
 
 model_configs_num_splits = {
@@ -805,7 +1264,6 @@ model_configs_num_splits = {
 }
 
 
-@pytest.mark.skipif(get_cudnn_version() < (8, 9, 1), reason="cuDNN 8.9.1+ is required.")
 @pytest.mark.parametrize("dtype", param_types)
 @pytest.mark.parametrize("model_configs", [model_configs_num_splits])
 @pytest.mark.parametrize("model", model_configs_num_splits.keys())
@@ -1096,7 +1554,6 @@ model_configs_softmax = {
 }
 
 
-@pytest.mark.skipif(get_cudnn_version() < (8, 9, 1), reason="cuDNN 8.9.1+ is required.")
 @pytest.mark.parametrize("dtype", [torch.bfloat16])
 @pytest.mark.parametrize("model_configs", [model_configs_softmax])
 @pytest.mark.parametrize("model", model_configs_softmax.keys())
@@ -1153,7 +1610,6 @@ def test_dpa_softcap(dtype, model_configs, model):
     )
 
 
-@pytest.mark.skipif(get_cudnn_version() < (8, 9, 1), reason="cuDNN 8.9.1+ is required.")
 @pytest.mark.parametrize("dtype", param_types_lean)
 @pytest.mark.parametrize("model_configs", [model_configs_softcap])
 @pytest.mark.parametrize("model", ["softcap_1_0"])
@@ -1518,7 +1974,6 @@ model_configs_mla = {
 }
 
 
-@pytest.mark.skipif(get_cudnn_version() < (8, 9, 1), reason="cuDNN 8.9.1+ is required.")
 @pytest.mark.parametrize("dtype", param_types)
 @pytest.mark.parametrize("model_configs", [model_configs_mla])
 @pytest.mark.parametrize("model", model_configs_mla.keys())
@@ -1573,7 +2028,6 @@ model_configs_mask = {
 }
 
 
-@pytest.mark.skipif(get_cudnn_version() < (8, 9, 1), reason="cuDNN 8.9.1+ is required.")
 @pytest.mark.parametrize("dtype", param_types_lean)
 @pytest.mark.parametrize("model_configs", [model_configs_mask])
 @pytest.mark.parametrize("model", model_configs_mask.keys())
@@ -1679,7 +2133,6 @@ model_configs_bias = {
 }
 
 
-@pytest.mark.skipif(get_cudnn_version() < (8, 9, 1), reason="cuDNN 8.9.1+ is required.")
 @pytest.mark.parametrize("dtype", param_types_lean)
 @pytest.mark.parametrize("model_configs", [model_configs_bias])
 @pytest.mark.parametrize("model", model_configs_bias.keys())
@@ -1718,7 +2171,6 @@ model_configs_bias_shapes = {
 }
 
 
-@pytest.mark.skipif(get_cudnn_version() < (8, 9, 1), reason="cuDNN 8.9.1+ is required.")
 @pytest.mark.parametrize("dtype", param_types_lean)
 @pytest.mark.parametrize("model_configs", [model_configs_bias_shapes])
 @pytest.mark.parametrize("model", model_configs_bias_shapes.keys())
@@ -1865,7 +2317,6 @@ model_configs_layout = {
 }
 
 
-@pytest.mark.skipif(get_cudnn_version() < (8, 9, 5), reason="cuDNN 8.9.5+ is required.")
 @pytest.mark.parametrize("dtype", param_types_lean)
 @pytest.mark.parametrize("model_configs", [model_configs_layout])
 @pytest.mark.parametrize("model", model_configs_layout.keys())
@@ -1878,7 +2329,6 @@ def test_dpa_qkv_layout(dtype, model_configs, model, qkv_layout):
 qkv_layouts_packed = [l for l in qkv_layouts if any(c.isdigit() for c in l)]
 
 
-@pytest.mark.skipif(get_cudnn_version() < (8, 9, 5), reason="cuDNN 8.9.5+ is required.")
 @pytest.mark.parametrize("dtype", param_types_lean)
 @pytest.mark.parametrize("model_configs", [model_configs_layout])
 @pytest.mark.parametrize("model", ["layout_1_1", "layout_1_2"])
@@ -1951,8 +2401,6 @@ model_configs_layout_thd = {
 }
 
 
-# ROCm fused attn does not use cudnn, return high numbers to avoid tests filtering out
-@pytest.mark.skipif(get_cudnn_version() < (9, 0, 0), reason="cuDNN 9.0.0+ is required.")
 @pytest.mark.skipif(
     (not IS_HIP_EXTENSION) and
     get_device_compute_capability() < (9, 0), reason="THD is only supported on Hopper+."
@@ -1969,8 +2417,6 @@ def test_dpa_qkv_layout_thd(
     config = model_configs[model]
     if config.num_heads != config.num_gqa_groups and "3" in qkv_layout:
         pytest.skip("qkv_layout not applicable for MQA/GQA")
-    if (pad_between_seqs==False and get_cudnn_version() < (9, 3, 0)):
-        pytest.skip("cuDNN 9.3.0+ is required to run pad_between_seqs = False");
     test_dot_product_attention(
         dtype,
         model_configs,
@@ -2018,7 +2464,6 @@ def test_dpa_qkv_layout_thd_mqa_gqa(dtype, model_configs, model, qkv_layout, pad
 qkv_layouts_thd_packed = [l for l in qkv_layouts_thd if any(c.isdigit() for c in l)]
 
 
-@pytest.mark.skipif(get_cudnn_version() < (9, 0, 0), reason="cuDNN 9.0.0+ is required.")
 @pytest.mark.skipif(
     get_device_compute_capability() < (9, 0), reason="THD is only supported on Hopper+."
 )
@@ -2490,6 +2935,22 @@ def run_dot_product_attention(
 
     if backend in ["UnfusedDotProductAttention"]:
         return out, max_logit, (q_grad, k_grad, v_grad, d_softmax_offset)
+    if backend == "FlashAttention" and qkv_format == "thd" and pad_between_seqs:
+        tensors_and_boundaries = [("out", out, cu_seqlens_q, cu_seqlens_q_after_pad)]
+        if is_training:
+            tensors_and_boundaries.extend(
+                [
+                    ("dq", q_grad, cu_seqlens_q, cu_seqlens_q_after_pad),
+                    ("dk", k_grad, cu_seqlens_kv, cu_seqlens_kv_after_pad),
+                    ("dv", v_grad, cu_seqlens_kv, cu_seqlens_kv_after_pad),
+                ]
+            )
+        for tensor_name, tensor, cu_seqlens, cu_seqlens_padded in tensors_and_boundaries:
+            padding_mask = get_thd_padding_mask(tensor.shape[0], cu_seqlens, cu_seqlens_padded)
+            assert (
+                torch.count_nonzero(tensor[padding_mask]).item() == 0
+            ), f"{backend} left nonzero values in {tensor_name} padding"
+
     if backend in ["FusedAttention", "FlashAttention"]:
         if qkv_format == "thd" and pad_between_seqs:
             out_orig = torch.Tensor([]).to(device="cuda", dtype=dtype)
@@ -2550,7 +3011,6 @@ model_configs_te_layer = {
 }
 
 
-@pytest.mark.skipif(get_cudnn_version() < (8, 9, 1), reason="cuDNN 8.9.1+ is required.")
 @pytest.mark.parametrize("dtype", param_types)
 @pytest.mark.parametrize("model_configs", [model_configs_te_layer])
 @pytest.mark.parametrize("model", model_configs_te_layer.keys())
@@ -2769,7 +3229,6 @@ def test_transformer_layer(
                 torch.testing.assert_close(fused_attn_bwd[i], fused_attn_bwd_2[i], **tols)
 
 
-@pytest.mark.skipif(get_cudnn_version() < (8, 9, 1), reason="cuDNN 8.9.1+ is required.")
 @pytest.mark.parametrize("dtype", param_types_lean)
 @pytest.mark.parametrize("model_configs", [model_configs_te_layer])
 @pytest.mark.parametrize("model", ["te_1_2", "te_2_0"])
@@ -2784,7 +3243,6 @@ def test_te_layer_misc(dtype, model_configs, model, qkv_format):
     )
 
 
-@pytest.mark.skipif(get_cudnn_version() < (8, 9, 1), reason="cuDNN 8.9.1+ is required.")
 @pytest.mark.parametrize("dtype", param_types_lean)
 @pytest.mark.parametrize("model_configs", [model_configs_te_layer])
 @pytest.mark.parametrize("model", ["te_2_0", "te_2_1", "te_2_2"])
@@ -3015,7 +3473,6 @@ model_configs_fp8_extra_state = {
 
 
 @pytest.mark.skipif(not fp8_attn_available, reason=reason_for_no_fp8_attn)
-@pytest.mark.skipif(get_cudnn_version() < (9, 3, 0), reason="cuDNN 9.3.0+ is required.")
 @pytest.mark.parametrize("model", ["large"])
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
 def test_dpa_fp8_extra_state(model, dtype):
@@ -3291,7 +3748,6 @@ def _mha_fp8_vs_f16_seqlens(config, qkv_format):
     return seqlens_q, seqlens_kv
 
 
-@pytest.mark.skipif(get_cudnn_version() < (9, 2, 1), reason="cuDNN 9.2.1+ is required.")
 @pytest.mark.skipif(not fp8_attn_available, reason=reason_for_no_fp8_attn)
 @pytest.mark.parametrize("dtype", param_types_fp8_vs_f16)
 @pytest.mark.parametrize("model", model_configs_fp8_vs_f16.keys())
@@ -3546,7 +4002,6 @@ def _run_mha_fp8_vs_f16(
     return out, param_names, tuple(None for x in params)
 
 
-@pytest.mark.skipif(get_cudnn_version() < (9, 2, 1), reason="cuDNN 9.2.1+ is required.")
 @pytest.mark.skipif(not fp8_attn_available, reason=reason_for_no_fp8_attn)
 @pytest.mark.parametrize("dtype", param_types_fp8_vs_f16)
 @pytest.mark.parametrize("model", model_configs_fp8_vs_f16.keys())
@@ -3884,10 +4339,6 @@ model_configs_fp8 = {
 param_types_fp8 = [torch.float16, torch.bfloat16]
 
 
-@pytest.mark.skipif(
-    get_cudnn_version() < (9, 2, 1),
-    reason="cuDNN 9.2.1+ is required for FP8 fused attention.",
-)
 @pytest.mark.skipif(not fp8_attn_available, reason=reason_for_no_fp8_attn)
 @pytest.mark.parametrize("dtype", param_types_fp8)
 @pytest.mark.parametrize("model", model_configs_fp8)
@@ -4374,7 +4825,7 @@ _DETERMINISTIC_LAYOUT_MASK_COMBOS = [
 def test_deterministic_bwd_ck(
     dtype, qkv_layout, attn_mask_type, b, seq_len, h_q, h_kv, d
 ):
-    """Test deterministic backward (CK backend): bitwise reproducibility.
+    """Test deterministic backward (CK backend): bitwise reproducibility and numerics.
 
     Determinism mode must be enabled externally via NVTE_ALLOW_NONDETERMINISTIC_ALGO=0.
     """
@@ -4387,7 +4838,7 @@ def test_deterministic_bwd_ck(
         attn_mask_type=attn_mask_type,
     )
 
-    _, _, fused_attn_backends = get_available_attention_backends(
+    available_backends, _, fused_attn_backends = get_available_attention_backends(
         config,
         qkv_dtype=dtype,
         qkv_layout=qkv_layout,
@@ -4396,6 +4847,7 @@ def test_deterministic_bwd_ck(
     )
     if FusedAttnBackend["CK"] not in fused_attn_backends:
         pytest.skip("This test requires the CK fused attention backend.")
+    unfused_attn_supported = available_backends[2]
 
     kwargs = dict(
         dtype=dtype,
@@ -4414,3 +4866,294 @@ def test_deterministic_bwd_ck(
     torch.testing.assert_close(out1, out2, atol=0, rtol=0, msg="output not bitwise reproducible")
     for name, x, y in zip(("dQ", "dK", "dV"), grads1[:3], grads2[:3]):
         torch.testing.assert_close(x, y, atol=0, rtol=0, msg=f"{name} not bitwise reproducible")
+
+    # Numerics against the unfused (PyTorch) implementation: a deterministic kernel that is
+    # consistently wrong is still bitwise reproducible. The gradients in this setup are small
+    # (max |dQ| ~1e-4), so the tolerance scales with each reference tensor's magnitude instead
+    # of a fixed atol that would exceed the values themselves.
+    if unfused_attn_supported:
+        ref_out, _, ref_grads = run_dot_product_attention(
+            **{**kwargs, "backend": "UnfusedDotProductAttention"}
+        )
+        tol = 3e-2 if dtype == torch.bfloat16 else 5e-3
+        for name, x, y in zip(
+            ("output", "dQ", "dK", "dV"), (out1, *grads1[:3]), (ref_out, *ref_grads[:3])
+        ):
+            torch.testing.assert_close(
+                x,
+                y,
+                atol=tol * y.abs().max().item(),
+                rtol=tol,
+                msg=lambda m, name=name: f"{name} does not match the unfused reference\n{m}",
+            )
+
+
+# ---------------------- CK Small-Seq Tests ----------------------
+
+
+def _ck_smallseq_count(log):
+    """How many forward or backward passes ran the CK small-seq kernels, from the
+    NVTE_LOG_CK_CONFIG output"""
+    return log.count("ck small-seq, BSHD") + log.count("flow: ck-smallseq")
+
+
+def _ck_smallseq_ran(log):
+    """Whether the NVTE_LOG_CK_CONFIG output shows that the CK small-seq kernels ran"""
+    return _ck_smallseq_count(log) > 0
+
+
+def _ck_smallseq_setup(monkeypatch):
+    """Skips without the CK backend, then selects it and turns on its log"""
+    config = ModelConfig(2, 16, 16, 128, attn_mask_type="padding")
+    _, _, fused_attn_backends = get_available_attention_backends(
+        config, qkv_dtype=torch.bfloat16, qkv_layout="thd_thd_thd"
+    )
+    if FusedAttnBackend["CK"] not in fused_attn_backends:
+        pytest.skip("This test requires the CK fused attention backend.")
+    monkeypatch.setenv("NVTE_FUSED_ATTN", "1")
+    monkeypatch.setenv("NVTE_FUSED_ATTN_CK", "1")
+    monkeypatch.setenv("NVTE_FUSED_ATTN_AOTRITON", "0")
+    monkeypatch.setenv("NVTE_LOG_CK_CONFIG", "1")
+
+
+def _ck_smallseq_fwd_bwd(smallseq, monkeypatch, capfd, max_seqlen, q, k, v, d_o, **kwargs):
+    """THD forward and backward on the CK backend, with the small-seq kernels enabled or disabled.
+    Returns the output, the LSE and the Q, K and V grads."""
+    monkeypatch.setenv("NVTE_FUSED_ATTN_CK_SMALLSEQ", "1" if smallseq else "0")
+    capfd.readouterr()
+    kwargs.update(attn_scale=q.shape[-1] ** -0.5, qkv_layout="thd_thd_thd", o_format="thd")
+    lengths = (max_seqlen, max_seqlen, kwargs.pop("cu_seqlens_q"), kwargs.pop("cu_seqlens_kv"))
+    backend = FusedAttnBackend["CK"]
+    out, aux = fused_attn_fwd(True, *lengths, q, k, v, q.dtype, backend, **kwargs)[:2]
+    kwargs.update(do_format="thd", dqkv_layout="thd_thd_thd")
+    grads = fused_attn_bwd(*lengths, q, k, v, out, d_o, q.dtype, aux, backend, **kwargs)[:3]
+    # one log line for the forward and one for the backward
+    runs = _ck_smallseq_count(capfd.readouterr().out)
+    assert runs == (2 if smallseq else 0), "the small-seq kernels did not run as expected"
+    return (out, aux[0].squeeze(-1), *grads)
+
+
+def _ck_smallseq_configs():
+    """Layout, mask and window combinations, each with whether the CK small-seq kernels run it.
+    They take Q, K and V as separate tensors and apply no causal mask or sliding window; BSHD
+    takes no mask and THD a padding mask."""
+    layouts = ("bshd_bshd_bshd", "bs3hd", "bshd_bs2hd", "thd_thd_thd", "t3hd", "thd_t2hd")
+    for qkv_layout in layouts:
+        qkv_format = qkv_layout.replace("3", "").replace("2", "").split("_")[0]
+        if qkv_format == "thd":
+            masks, supported_mask = ("padding", "padding_causal"), "padding"
+        else:
+            masks, supported_mask = ("no_mask", "padding", "causal", "padding_causal"), "no_mask"
+        for attn_mask_type in masks:
+            for swa in (False, True):
+                smallseq = (
+                    qkv_layout == "_".join([qkv_format] * 3)
+                    and attn_mask_type == supported_mask
+                    and not swa
+                )
+                yield qkv_layout, attn_mask_type, swa, smallseq
+
+
+@pytest.mark.skipif(
+    not IS_HIP_EXTENSION or device_compute_capability not in ((9, 4), (9, 5)),
+    reason="The CK small-seq kernels run on gfx942 and gfx950 only.",
+)
+@pytest.mark.parametrize("qkv_layout, attn_mask_type, swa, smallseq", list(_ck_smallseq_configs()))
+def test_dpa_ck_smallseq(qkv_layout, attn_mask_type, swa, smallseq, request, monkeypatch, capfd):
+    """Fused attention with the CK small-seq kernels enabled. Configs they do not support, like
+    padded BSHD, causal masks, packed layouts or sliding windows, run the regular CK kernels."""
+    if attn_mask_type == "padding" and swa and qkv_layout.startswith("bs"):
+        request.node.add_marker(
+            pytest.mark.xfail(
+                strict=True,
+                reason=(
+                    "The unfused backend disagrees with flash and fused attention on padded BSHD "
+                    "with a sliding window at short lengths."
+                ),
+            )
+        )
+    model_configs = {"smallseq": ModelConfig(2, 16, 16, 128, attn_mask_type=attn_mask_type)}
+    _, _, fused_attn_backends = get_available_attention_backends(
+        model_configs["smallseq"], qkv_dtype=torch.bfloat16, qkv_layout=qkv_layout
+    )
+    if FusedAttnBackend["CK"] not in fused_attn_backends:
+        pytest.skip("This test requires the CK fused attention backend.")
+    monkeypatch.setenv("NVTE_FUSED_ATTN_CK_SMALLSEQ", "1")
+    monkeypatch.setenv("NVTE_LOG_CK_CONFIG", "1")
+    test_dot_product_attention(
+        torch.bfloat16, model_configs, "smallseq", False, qkv_layout, swa, False
+    )
+    ran_smallseq = _ck_smallseq_ran(capfd.readouterr().out)
+    assert ran_smallseq == smallseq, "the small-seq kernels did not run as expected"
+
+
+@pytest.mark.skipif(
+    not IS_HIP_EXTENSION or device_compute_capability not in ((9, 4), (9, 5)),
+    reason="The CK small-seq kernels run on gfx942 and gfx950 only.",
+)
+@pytest.mark.parametrize(
+    "qkv_format, short_cu_seqlens", [("bshd", False), ("bshd", True), ("thd", False)]
+)
+def test_ck_smallseq_lse(qkv_format, short_cu_seqlens, monkeypatch, capfd):
+    """The CK small-seq kernels save the softmax LSE in the same layout as the regular CK kernels,
+    so either forward can be followed by either backward. A forward that returns max_logit runs
+    the regular kernels with the small-seq ones enabled. BSHD without a mask ignores cu_seqlens,
+    as the regular kernels do."""
+    _ck_smallseq_setup(monkeypatch)
+    batch, seqlen, num_heads, head_dim = 2, 16, 16, 128
+    dtype, scale = torch.bfloat16, head_dim**-0.5
+
+    # THD sequences of 12 and 9 tokens in segments of 14, with 4 unused rows at the end
+    seqlens = [seqlen] * batch if qkv_format == "bshd" else [12, 9]
+    segment = seqlen if qkv_format == "bshd" else 14
+    lengths = torch.tensor(seqlens, dtype=torch.int32, device="cuda")
+    cu_seqlens = make_cu_seqlens(lengths)
+    cu_seqlens_padded = make_cu_seqlens(torch.full_like(lengths, segment))
+    if short_cu_seqlens:
+        # without a mask every row counts, whatever cu_seqlens say
+        cu_seqlens = make_cu_seqlens(torch.tensor([5, seqlen], dtype=torch.int32, device="cuda"))
+
+    def tokens(x, i):
+        if qkv_format == "bshd":
+            return x[i, : seqlens[i]]
+        return x[i * segment : i * segment + seqlens[i]]
+
+    reset_rng_states()
+    shape = (batch, seqlen) if qkv_format == "bshd" else (batch * segment + 4,)
+    shape += (num_heads, head_dim)
+    # A different scale per head spreads the LSE, so a mixed-up layout gives wrong results.
+    gain = torch.linspace(0.25, 3.0, num_heads, device="cuda").view(num_heads, 1)
+    q = (torch.randn(shape, device="cuda") * gain).to(dtype)
+    k, v, d_o = (torch.randn(shape, device="cuda").to(dtype) for _ in range(3))
+
+    qf, kf, vf = (x.float().requires_grad_() for x in (q, k, v))
+    ref_out, ref_lse = [], []
+    ref_max = torch.full((num_heads,), float("-inf"), device="cuda")
+    for i in range(batch):
+        scores = torch.einsum("shd,thd->hst", tokens(qf, i), tokens(kf, i)) * scale
+        ref_lse.append(torch.logsumexp(scores, -1).detach())
+        ref_max = torch.maximum(ref_max, scores.detach().amax(dim=(1, 2)))
+        ref_out.append(torch.einsum("hst,thd->shd", torch.softmax(scores, -1), tokens(vf, i)))
+    torch.autograd.backward(ref_out, [tokens(d_o, i).float() for i in range(batch)])
+    ref_grads = [qf.grad, kf.grad, vf.grad]
+
+    layout = "_".join([qkv_format] * 3)
+    kwargs = dict(
+        attn_scale=scale,
+        qkv_layout=layout,
+        o_format=qkv_format,
+        attn_mask_type="no_mask" if qkv_format == "bshd" else "padding",
+    )
+    if qkv_format == "thd":
+        kwargs.update(cu_seqlens_q_padded=cu_seqlens_padded, cu_seqlens_kv_padded=cu_seqlens_padded)
+
+    def run(smallseq, fn, *args, **extra):
+        monkeypatch.setenv("NVTE_FUSED_ATTN_CK_SMALLSEQ", "1" if smallseq else "0")
+        capfd.readouterr()
+        result = fn(*args, **kwargs, **extra)
+        ran_smallseq = _ck_smallseq_ran(capfd.readouterr().out)
+        expected = smallseq and not extra.get("return_max_logit", False)
+        assert ran_smallseq == expected, "the small-seq kernels did not run as expected"
+        return result
+
+    backend = FusedAttnBackend["CK"]
+    fwd_args = (True, seqlen, seqlen, cu_seqlens, cu_seqlens, q, k, v, dtype, backend)
+    for fwd_smallseq, return_max_logit in ((False, False), (True, False), (True, True)):
+        out, aux, *max_logit = run(
+            fwd_smallseq, fused_attn_fwd, *fwd_args, return_max_logit=return_max_logit
+        )
+        # [b, h, s] for BSHD, [tokens, h] for THD
+        lse = aux[0].squeeze(-1)
+        for i in range(batch):
+            torch.testing.assert_close(
+                tokens(out, i).float(), ref_out[i].detach(), atol=2e-2, rtol=2e-2
+            )
+            lse_i = lse[i, :, : seqlens[i]] if qkv_format == "bshd" else tokens(lse, i).T
+            torch.testing.assert_close(lse_i, ref_lse[i], atol=1e-3, rtol=1e-3)
+        if return_max_logit:
+            torch.testing.assert_close(max_logit[0].float(), ref_max, atol=5e-2, rtol=1e-2)
+        bwd_args = (seqlen, seqlen, cu_seqlens, cu_seqlens, q, k, v, out, d_o, dtype, aux, backend)
+        for bwd_smallseq in (False, True):
+            grads = run(
+                bwd_smallseq, fused_attn_bwd, *bwd_args, do_format=qkv_format, dqkv_layout=layout
+            )[:3]
+            for grad, ref_grad in zip(grads, ref_grads):
+                for i in range(batch):
+                    torch.testing.assert_close(
+                        tokens(grad, i).float(), tokens(ref_grad, i), atol=5e-2, rtol=5e-2
+                    )
+
+
+@pytest.mark.skipif(
+    not IS_HIP_EXTENSION or device_compute_capability not in ((9, 4), (9, 5)),
+    reason="The CK small-seq kernels run on gfx942 and gfx950 only.",
+)
+def test_ck_smallseq_empty_kv(monkeypatch, capfd):
+    """THD where the last sequence has queries but no keys: those queries get a zero output and
+    gradient and an LSE of -inf, and the other rows match the regular CK kernels"""
+    _ck_smallseq_setup(monkeypatch)
+
+    def cu(lengths):
+        return make_cu_seqlens(torch.tensor(lengths, dtype=torch.int32, device="cuda"))
+
+    # queries of 12 and 9 tokens in segments of 14; keys of 10 tokens in a segment of 14, then none
+    kwargs = dict(
+        attn_mask_type="padding",
+        cu_seqlens_q=cu([12, 9]),
+        cu_seqlens_q_padded=cu([14, 14]),
+        cu_seqlens_kv=cu([10, 0]),
+        cu_seqlens_kv_padded=cu([14, 0]),
+    )
+    reset_rng_states()
+    q, d_o = (torch.randn(28, 16, 128, device="cuda").bfloat16() for _ in range(2))
+    # a row of NaN right after K and V shows up in the results if a kernel reads past them
+    kv = torch.full((2, 15, 16, 128), float("nan"), dtype=torch.bfloat16, device="cuda")
+    kv[:, :14] = torch.randn(2, 14, 16, 128, device="cuda")
+    k, v = kv[:, :14].unbind()
+
+    expected = _ck_smallseq_fwd_bwd(
+        False, monkeypatch, capfd, 16, q, k.clone(), v.clone(), d_o, **kwargs
+    )
+    actual = _ck_smallseq_fwd_bwd(True, monkeypatch, capfd, 16, q, k, v, d_o, **kwargs)
+    rows_q, rows_kv = torch.arange(12), torch.arange(10)
+    rows = (rows_q, rows_q, rows_q, rows_kv, rows_kv)
+    for name, x, y, r in zip(("O", "LSE", "dQ", "dK", "dV"), actual, expected, rows):
+        torch.testing.assert_close(
+            x[r], y[r], atol=2e-2, rtol=2e-2, msg=lambda m: f"{name} differs: {m}"
+        )
+    # the queries without keys get a zero output and gradient and an LSE of -inf
+    out, lse, dq = (x[14:23] for x in actual[:3])
+    assert not out.any(), "the queries without keys have a nonzero output"
+    assert not dq.any(), "the queries without keys have a nonzero dQ"
+    assert torch.isneginf(lse).all(), "the queries without keys have a finite LSE"
+
+
+@pytest.mark.skipif(
+    not IS_HIP_EXTENSION or device_compute_capability not in ((9, 4), (9, 5)),
+    reason="The CK small-seq kernels run on gfx942 and gfx950 only.",
+)
+def test_ck_smallseq_large(monkeypatch, capfd):
+    """The CK small-seq kernels with more than 2^31 elements per tensor: the last sequences match
+    the same sequences run on their own"""
+    _ck_smallseq_setup(monkeypatch)
+    torch.cuda.empty_cache()
+    if torch.cuda.mem_get_info()[0] < 48 * 1024**3:
+        pytest.skip("This test needs 48 GiB of free device memory.")
+    seqlen, num_heads, head_dim = 16, 32, 256
+    batch = 2**31 // (seqlen * num_heads * head_dim) + 2
+
+    def run(num_seqs, q, k, v, d_o):
+        cu_seqlens = torch.arange(num_seqs + 1, dtype=torch.int32, device="cuda") * seqlen
+        names = ("cu_seqlens_q", "cu_seqlens_kv", "cu_seqlens_q_padded", "cu_seqlens_kv_padded")
+        kwargs = dict.fromkeys(names, cu_seqlens)
+        kwargs.update(attn_mask_type="padding")
+        return _ck_smallseq_fwd_bwd(True, monkeypatch, capfd, seqlen, q, k, v, d_o, **kwargs)
+
+    reset_rng_states()
+    shape = (batch * seqlen, num_heads, head_dim)
+    q, k, v, d_o = (torch.randn(shape, dtype=torch.bfloat16, device="cuda") for _ in range(4))
+    actual = run(batch, q, k, v, d_o)
+    tail = slice((batch - 2) * seqlen, None)
+    expected = run(2, *(x[tail] for x in (q, k, v, d_o)))
+    for name, x, y in zip(("O", "LSE", "dQ", "dK", "dV"), actual, expected):
+        torch.testing.assert_close(x[tail], y, atol=0, rtol=0, msg=lambda m: f"{name} differs: {m}")

@@ -4,8 +4,8 @@
 
 """FlyDSL tensor-wise FP8 4-wave GEMM kernel for Transformer Engine.
 
-The kernel specializes on K at compile time because the K128 loop is fully
-hand-unrolled. M/N are runtime launch dimensions. The public entry point and private optimized core consume independently typed
+K, M and N are runtime launch dimensions; binaries are compiled per K-tile
+parity, not per K. The public entry point and private optimized core consume independently typed
 FP8 E4M3 or E5M2 A/B tensors shaped [M, K] and [N, K], one FP32 inverse scale
 per operand, and write float16, bfloat16, or float32 C shaped [M, N]. Operand
 normalization is performed by the Transformer Engine wrapper.
@@ -26,7 +26,12 @@ from flydsl.expr.typing import T
 from flydsl.expr.typing import Vector as Vec
 
 from .exceptions import FlyDSLUnsupportedError
-from .gemm_common_utils import require_block_tiling, require_launch_size
+from .gemm_common_utils import (
+    LoopLaneRoots,
+    require_block_tiling,
+    require_launch_size,
+    scf_for_i32,
+)
 
 # Transformer Engine-local FlyDSL utilities.
 from .fp8_gemm_utils import (
@@ -53,6 +58,9 @@ BLOCK_K = _BLOCK_K
 NUM_THREADS = 256
 WARP_SIZE = 64
 NUM_WAVES = NUM_THREADS // WARP_SIZE
+
+# K128 tiles per runtime K-loop iteration (one per LDS page).
+K_LOOP_BODY = 2
 
 SUBTILE_M = 64
 SUBTILE_N = 64
@@ -89,17 +97,18 @@ assert LOAD_PASSES_B % 2 == 0
 
 
 def _compile_kernel(
-    K: int,
+    K_REM: int,
     a_fp8_dtype: torch.dtype,
     b_fp8_dtype: torch.dtype,
     output_dtype: torch.dtype,
     use_xcd_remap: bool = True,
     epilogue: str = "DEFAULT",
 ):
-    """Build the specialized kernel for compile-time K, A/B FP8 types, and output dtype.
+    """Build the specialized kernel for a K-tile parity, A/B FP8 types, and output dtype.
 
-    ``K`` must contain at least four K128 tiles. Runtime M/N are expected to
-    be exact multiples of ``BLOCK_M``/``BLOCK_N``; the kernel has no edge masks.
+    ``K_REM`` is the K128 tile count mod ``K_LOOP_BODY``; runtime K must contain
+    at least four K128 tiles. Runtime M/N are expected to be exact multiples of
+    ``BLOCK_M``/``BLOCK_N``; the kernel has no edge masks.
 
     ``epilogue`` selects the fused post-GEMM stages, resolved at compile time
     so the store loop stays branch-free:
@@ -172,11 +181,7 @@ def _compile_kernel(
     LOAD_PASSES_A_SUBTILE = LOAD_PASSES_A // 2
     LOAD_PASSES_B_SUBTILE = LOAD_PASSES_B // 2
 
-    assert K % BLOCK_K == 0, f"K must be a multiple of {BLOCK_K}, got {K}"
-    NUM_K_TILES = K // BLOCK_K
-    assert (
-        NUM_K_TILES >= 4
-    ), f"K={K} gives {NUM_K_TILES} K128 tiles; the two-page pipeline needs at least 4"
+    assert K_REM in range(K_LOOP_BODY), f"K_REM must be in [0, {K_LOOP_BODY}), got {K_REM}"
 
     LDS_ELEMS_HALF = (BLOCK_M // 2) * BLOCK_K
     LOAD_PASSES_HALF = LDS_ELEMS_HALF // (NUM_THREADS * VEC_BYTES)
@@ -206,6 +211,7 @@ def _compile_kernel(
         Aux: fx.Tensor,
         c_m: fx.Int32,
         c_n: fx.Int32,
+        c_k: fx.Int32,
     ):
         lds = fx.SharedAllocator().allocate(SharedStorage).peek()
         lds_a0 = (lds.a0_0, lds.a0_1)
@@ -260,8 +266,8 @@ def _compile_kernel(
         # The utility mapping is identical to the previous manual staging:
         # each step contributes one contiguous 16-byte vector per thread, while
         # the global K coordinate is XOR-unswizzled for the physical LDS slot.
-        gl_off_a = compute_global_swizzle(lane, wave_id, K, LOAD_PASSES_HALF, preshuffled=False)
-        gl_off_b = compute_global_swizzle(lane, wave_id, K, LOAD_PASSES_HALF, preshuffled=False)
+        gl_off_a = compute_global_swizzle(lane, wave_id, c_k, LOAD_PASSES_HALF, preshuffled=False)
+        gl_off_b = compute_global_swizzle(lane, wave_id, c_k, LOAD_PASSES_HALF, preshuffled=False)
         a_g2s = G2SLoader(a_div, gl_off_a, LOAD_PASSES_HALF, a_f8_ir_t, wave_id)
         b_g2s = G2SLoader(b_div, gl_off_b, LOAD_PASSES_HALF, b_f8_ir_t, wave_id)
         s2r = S2RLoader(fx.Int32(0), 1)
@@ -409,11 +415,11 @@ def _compile_kernel(
         def stage_a_subtile_pass(k_base, subtile, pass_in_subtile, lds_a):
             # One pass writes 256 threads * 16 B = 4 KiB. Four passes fill one
             # 128x128 half-page (16 KiB). Each half has its own LDS base.
-            global_base = (bx_m_idx + fx.Index(subtile * (BLOCK_M // 2))) * fx.Index(K) + k_base
+            global_base = (bx_m_idx + fx.Index(subtile * (BLOCK_M // 2))) * fx.Index(c_k) + k_base
             a_g2s.load_one(lds_a[subtile], fx.Int32(global_base), pass_in_subtile)
 
         def stage_b_subtile_pass(k_base, subtile, pass_in_subtile, lds_b):
-            global_base = (by_n_idx + fx.Index(subtile * (BLOCK_N // 2))) * fx.Index(K) + k_base
+            global_base = (by_n_idx + fx.Index(subtile * (BLOCK_N // 2))) * fx.Index(c_k) + k_base
             b_g2s.load_one(lds_b[subtile], fx.Int32(global_base), pass_in_subtile)
 
         def stage_a_subtile(k_base, subtile, lds_a):
@@ -904,37 +910,60 @@ def _compile_kernel(
 
         b0_regs = load_b_subtile_regs(lds_b0, 0)
 
-        # Main HK loop: exactly one logical K128 per iteration.
-        # Even k consumes and refills LDS0; odd k does the same for LDS1.
-        for k128 in range_constexpr(NUM_K_TILES - 2):
-            if (k128 % 2) == 0:
-                a0_regs, b0_regs = hk_one_k_with_refill(
-                    k128,
-                    lds_a0,
-                    lds_b0,
-                    lds_a1,
-                    lds_b1,
-                    lds_a0,
-                    lds_b0,
-                    a0_regs,
-                    b0_regs,
-                )
-            else:
-                a0_regs, b0_regs = hk_one_k_with_refill(
-                    k128,
-                    lds_a1,
-                    lds_b1,
-                    lds_a0,
-                    lds_b0,
-                    lds_a1,
-                    lds_b1,
-                    a0_regs,
-                    b0_regs,
-                )
+        # Main HK loop: one K128 per step, alternating LDS pages; odd refill counts peel one step.
+        def refill_step(k128, page, a0_regs, b0_regs):
+            cur_a, cur_b, nxt_a, nxt_b = (
+                (lds_a0, lds_b0, lds_a1, lds_b1) if page == 0 else (lds_a1, lds_b1, lds_a0, lds_b0)
+            )
+            return hk_one_k_with_refill(
+                k128, cur_a, cur_b, nxt_a, nxt_b, cur_a, cur_b, a0_regs, b0_regs
+            )
+
+        if const_expr(K_REM == 1):
+            a0_regs, b0_regs = refill_step(0, 0, a0_regs, b0_regs)
+
+        # Only lane_div_16 is carried; hoisted LDS addresses fit, and recomputing them costs ~2%.
+        lane_roots = LoopLaneRoots(
+            (
+                lane_mod_16,
+                lane_div_16,
+                reg_subtile_m_idx0,
+                reg_subtile_n_idx0,
+                reg_lds_k_col0,
+                reg_lds_k_col1,
+            ),
+            bounds=(16, WARP_SIZE // 16, NUM_WAVES // 2, 2, 128, 128),
+            carried=(False, True, False, False, False, False),
+        )
+
+        n_body = (c_k // BLOCK_K - 2) // K_LOOP_BODY
+        init = list(a0_regs) + list(b0_regs) + lane_roots.init()
+        for kb, state in scf_for_i32(0, n_body, init=init):
+            (
+                lane_mod_16,
+                lane_div_16,
+                reg_subtile_m_idx0,
+                reg_subtile_n_idx0,
+                reg_lds_k_col0,
+                reg_lds_k_col1,
+            ), carried = lane_roots.enter(state[8:])
+            k0 = fx.Int32(kb) * K_LOOP_BODY + K_REM
+            a0_regs, b0_regs = refill_step(k0, K_REM, tuple(state[:4]), tuple(state[4:8]))
+            a0_regs, b0_regs = refill_step(k0 + 1, 1 - K_REM, a0_regs, b0_regs)
+            results = yield list(a0_regs) + list(b0_regs) + carried
+        a0_regs, b0_regs = tuple(results[:4]), tuple(results[4:8])
+        (
+            lane_mod_16,
+            lane_div_16,
+            reg_subtile_m_idx0,
+            reg_subtile_n_idx0,
+            reg_lds_k_col0,
+            reg_lds_k_col1,
+        ) = lane_roots.exit(results[8:])
 
         # Common two-page tail. The penultimate tile uses Q2/Q3 carry-prefetch
         # to prepare A-top/B-left for the final tile, but performs no K+2 refill.
-        if (NUM_K_TILES % 2) == 0:
+        if const_expr(K_REM == 0):
             a0_regs, b0_regs = hk_one_k_tail_with_next(
                 lds_a0,
                 lds_b0,
@@ -966,6 +995,7 @@ def _compile_kernel(
         Aux: fx.Tensor,
         c_m: fx.Int32,
         c_n: fx.Int32,
+        c_k: fx.Int32,
         stream: fx.Stream = fx.Stream(None),
     ):
         # The integration only dispatches aligned shapes; no partial-tile masking exists.
@@ -980,15 +1010,21 @@ def _compile_kernel(
             Aux,
             c_m,
             c_n,
+            c_k,
             value_attrs={"rocdl.waves_per_eu": 1, "rocdl.flat_work_group_size": "256,256"},
         ).launch(grid=(grid_x, 1, 1), block=(NUM_THREADS, 1, 1), stream=stream)
 
     return launch_gemm
 
 
+def k_loop_constexprs(K):
+    """(K_REM,): K128 tiles mod K_LOOP_BODY; kernels compile per remainder, not per K."""
+    return ((K // _BLOCK_K) % K_LOOP_BODY,)
+
+
 @functools.lru_cache(maxsize=None)
 def _cached_launch(
-    K: int,
+    K_REM: int,
     a_fp8_dtype: torch.dtype,
     b_fp8_dtype: torch.dtype,
     output_dtype: torch.dtype,
@@ -996,7 +1032,7 @@ def _cached_launch(
     epilogue: str = "DEFAULT",
 ):
     return _compile_kernel(
-        K,
+        K_REM,
         a_fp8_dtype,
         b_fp8_dtype,
         output_dtype,
@@ -1184,7 +1220,7 @@ def doGemm(
         Aux_arg = torch.zeros(1, dtype=C.dtype, device=A.device)
 
     launch = _cached_launch(
-        int(K_runtime),
+        *k_loop_constexprs(int(K_runtime)),
         A.dtype,
         B.dtype,
         C.dtype,
@@ -1201,5 +1237,6 @@ def doGemm(
         Aux_arg,
         M_runtime,
         N_runtime,
+        K_runtime,
         stream=stream,
     )

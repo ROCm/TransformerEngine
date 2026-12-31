@@ -37,3 +37,7 @@
 	path = 3rdparty/te-mi450-attn-kernels
 	url = https://github.com/AMD-BRAIN-Internal/te-mi450-attn-kernels.git
 	update = none
+[submodule "3rdparty/hipkittens_kosmos"]
+	path = 3rdparty/hipkittens_kosmos
+	url = https://github.com/HazyResearch/HipKittens.git
+	branch = alexmagro_earlyclobber

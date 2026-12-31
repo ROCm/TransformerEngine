@@ -8,6 +8,9 @@
 
 #include "../extensions.h"
 #include "common/util/system.h"
+#ifdef USE_ROCM
+#include "common/util/cuda_runtime.h"
+#endif
 #include "pybind.h"
 
 #include <torch/version.h>
@@ -120,14 +123,20 @@ std::vector<py::object> layernorm_fwd(py::handle input, py::handle weight, Maybe
       // cuDNN MXFP8 kernel requires full 128x128 tiles
       impl = Impl::FULLY_FUSED;
     }
+#ifdef USE_ROCM
+    // The gfx1250 kernel quantizes 1D blocks as it normalizes
+    auto mxfp8_quantizer_cpp = dynamic_cast<MXFP8Quantizer *>(quantizer_cpp.get());
+    NVTE_CHECK(mxfp8_quantizer_cpp != nullptr, "Could not cast to MXFP8 quantizer");
+    if (out.is_none() && !mxfp8_quantizer_cpp->with_2d_quantization &&
+        nvte_norm_fwd_mxfp8_fused_supported(input_nvte.data(), weight_nvte.data())) {
+      impl = Impl::FULLY_FUSED;
+    }
+#endif
   } else if (detail::IsFloat8CurrentScalingQuantizers(quantizer.ptr()) &&
              !transformer_engine::getenv<bool>("NVTE_NORM_FWD_USE_CUDNN")) {
     auto fp8_quantizer_cpp = dynamic_cast<Float8CurrentScalingQuantizer *>(quantizer_cpp.get());
     NVTE_CHECK(fp8_quantizer_cpp != nullptr, "Could not cast to FP8 current scaling quantizer");
     impl = Impl::FUSED_NORM_AMAX_FP8;
-#ifdef USE_ROCM
-  }
-#else
   } else if (detail::IsNVFP4Quantizers(quantizer.ptr())) {
     auto nvfp4_quantizer_cpp = dynamic_cast<NVFP4Quantizer *>(quantizer_cpp.get());
     NVTE_CHECK(nvfp4_quantizer_cpp != nullptr, "Could not cast to NVFP4 quantizer");
@@ -135,20 +144,29 @@ std::vector<py::object> layernorm_fwd(py::handle input, py::handle weight, Maybe
         (nvfp4_quantizer_cpp->with_rht && nvfp4_quantizer_cpp->with_post_rht_amax)) {
       // Amax is handled within NVFP4 quantizer
       impl = Impl::UNFUSED;
+    } else if (nvfp4_quantizer_cpp->disable_second_level_scale) {
+      // No need for amax
+      impl = Impl::UNFUSED;
     } else if (!transformer_engine::getenv<bool>("NVTE_NORM_FWD_USE_CUDNN")) {
       // TE kernel supports amax output
       impl = Impl::FUSED_NORM_AMAX_NVFP4;
     }
   }
-  #endif
 
   // Output tensor
   TensorWrapper out_nvte;
   if (out.is_none()) {
     if (impl == Impl::FULLY_FUSED) {
+#ifdef USE_ROCM
+      // Only the gfx1250 MXFP8 kernel writes GEMM swizzled scales
+      if (!IsMXFP8Quantizers(quantizer.ptr()) || transformer_engine::cuda::sm_arch() != 125) {
+        quantizer_cpp->optimize_for_gemm = false;
+      }
+#else
       // FP8 has no special logic to optimize for GEMM, MXFP8 cuDNN
       // kernel does not support GEMM swizzled scales
       quantizer_cpp->optimize_for_gemm = false;
+#endif
     }
     std::tie(out_nvte, out) = quantizer_cpp->create_tensor(shape, out_dtype);
   } else {
@@ -172,14 +190,12 @@ std::vector<py::object> layernorm_fwd(py::handle input, py::handle weight, Maybe
           fp8_quantizer_cpp->create_unquantized_tensor_with_amax(shape, out_dtype);
       kernel_out_nvte = &unquantized_out_nvte;
     } break;
-#ifndef USE_ROCM
     case Impl::FUSED_NORM_AMAX_NVFP4: {
       auto nvfp4_quantizer_cpp = static_cast<NVFP4Quantizer *>(quantizer_cpp.get());
       std::tie(unquantized_out_nvte, unquantized_out) =
           nvfp4_quantizer_cpp->create_unquantized_tensor_with_amax(out_nvte, out_dtype);
       kernel_out_nvte = &unquantized_out_nvte;
     } break;
-#endif
     default: {
     }
   }
@@ -217,12 +233,10 @@ std::vector<py::object> layernorm_fwd(py::handle input, py::handle weight, Maybe
       auto fp8_quantizer_cpp = static_cast<Float8CurrentScalingQuantizer *>(quantizer_cpp.get());
       fp8_quantizer_cpp->quantize_with_amax(unquantized_out_nvte, out_nvte, amax_buf);
     } break;
-#ifndef USE_ROCM
     case Impl::FUSED_NORM_AMAX_NVFP4: {
       auto nvfp4_quantizer_cpp = static_cast<NVFP4Quantizer *>(quantizer_cpp.get());
       nvfp4_quantizer_cpp->quantize_with_amax(unquantized_out_nvte, out_nvte);
     } break;
-#endif
     default: {
     }
   }
@@ -351,6 +365,8 @@ std::vector<py::object> rmsnorm_fwd(const py::handle &input, const py::handle &w
     UNFUSED,
     // Compute norm directly
     FULLY_FUSED,
+    // Compute norm directly, with quantization scales in compact format
+    FUSED_NORM_QUANT_UNSWIZZLED,
     // Compute norm and amax in high precision, then quantize to FP8
     FUSED_NORM_AMAX_FP8,
     // Compute norm and amax in high precision, then quantize to NVFP4
@@ -360,19 +376,39 @@ std::vector<py::object> rmsnorm_fwd(const py::handle &input, const py::handle &w
   if (quantizer.is_none() || IsFloat8Quantizers(quantizer.ptr())) {
     impl = Impl::FULLY_FUSED;
   } else if (IsMXFP8Quantizers(quantizer.ptr())) {
-    if (transformer_engine::getenv<bool>("NVTE_NORM_FWD_USE_CUDNN") && outer_size % 128 == 0 &&
+    auto mxfp8_quantizer_cpp = dynamic_cast<MXFP8Quantizer *>(quantizer_cpp.get());
+    NVTE_CHECK(mxfp8_quantizer_cpp != nullptr, "Could not cast to MXFP8 quantizer");
+    // The fused MXFP8 kernels quantize 1D blocks and require full 128x128 tiles
+    if (!mxfp8_quantizer_cpp->with_2d_quantization && outer_size % 128 == 0 &&
         inner_size % 128 == 0) {
-      // cuDNN MXFP8 kernel requires full 128x128 tiles
+#ifdef USE_ROCM
+      // ROCm's fused RMSNorm + MXFP8 kernel writes compact scales, the layout the gfx950 GEMM
+      // reads. A caller-provided output keeps the unfused path, whatever its scale layout.
+      // gfx1250 does not use that kernel; it fuses below or quantizes into pre-swizzled scales.
+      if (out.is_none() && transformer_engine::cuda::sm_arch() != 125) {
+        impl = Impl::FUSED_NORM_QUANT_UNSWIZZLED;
+      }
+#else
+      if (transformer_engine::getenv<bool>("NVTE_NORM_FWD_USE_CUDNN")) {
+        impl = Impl::FUSED_NORM_QUANT_UNSWIZZLED;
+      } else {
+        // Transformer Engine's fused RMSNorm + MXFP8 kernel
+        impl = Impl::FULLY_FUSED;
+      }
+#endif
+    }
+#ifdef USE_ROCM
+    // The gfx1250 kernel quantizes 1D blocks as it normalizes
+    if (out.is_none() && !mxfp8_quantizer_cpp->with_2d_quantization &&
+        nvte_norm_fwd_mxfp8_fused_supported(input_nvte.data(), weight_nvte.data())) {
       impl = Impl::FULLY_FUSED;
     }
+#endif
   } else if (detail::IsFloat8CurrentScalingQuantizers(quantizer.ptr()) &&
              !transformer_engine::getenv<bool>("NVTE_NORM_FWD_USE_CUDNN")) {
     auto fp8_quantizer_cpp = dynamic_cast<Float8CurrentScalingQuantizer *>(quantizer_cpp.get());
     NVTE_CHECK(fp8_quantizer_cpp != nullptr, "Could not cast to FP8 current scaling quantizer");
     impl = Impl::FUSED_NORM_AMAX_FP8;
-#ifdef USE_ROCM
-  }
-#else
   } else if (detail::IsNVFP4Quantizers(quantizer.ptr())) {
     auto nvfp4_quantizer_cpp = dynamic_cast<NVFP4Quantizer *>(quantizer_cpp.get());
     NVTE_CHECK(nvfp4_quantizer_cpp != nullptr, "Could not cast to NVFP4 quantizer");
@@ -380,19 +416,19 @@ std::vector<py::object> rmsnorm_fwd(const py::handle &input, const py::handle &w
         (nvfp4_quantizer_cpp->with_rht && nvfp4_quantizer_cpp->with_post_rht_amax)) {
       // Amax is handled within NVFP4 quantizer
       impl = Impl::UNFUSED;
+    } else if (nvfp4_quantizer_cpp->disable_second_level_scale) {
+      // No need for amax
+      impl = Impl::UNFUSED;
     } else if (!transformer_engine::getenv<bool>("NVTE_NORM_FWD_USE_CUDNN")) {
       // TE kernel supports amax output
       impl = Impl::FUSED_NORM_AMAX_NVFP4;
     }
   }
-#endif
 
   // Output tensor
   TensorWrapper out_nvte;
   if (out.is_none()) {
-    if (impl == Impl::FULLY_FUSED) {
-      // FP8 has no special logic to optimize for GEMM, MXFP8 cuDNN
-      // kernel does not support GEMM swizzled scales
+    if (impl == Impl::FUSED_NORM_QUANT_UNSWIZZLED) {
       quantizer_cpp->optimize_for_gemm = false;
     }
     std::tie(out_nvte, out) = quantizer_cpp->create_tensor(shape, out_dtype);
@@ -417,14 +453,12 @@ std::vector<py::object> rmsnorm_fwd(const py::handle &input, const py::handle &w
           fp8_quantizer_cpp->create_unquantized_tensor_with_amax(shape, out_dtype);
       kernel_out_nvte = &unquantized_out_nvte;
     } break;
-#ifndef USE_ROCM
     case Impl::FUSED_NORM_AMAX_NVFP4: {
       auto nvfp4_quantizer_cpp = static_cast<NVFP4Quantizer *>(quantizer_cpp.get());
       std::tie(unquantized_out_nvte, unquantized_out) =
           nvfp4_quantizer_cpp->create_unquantized_tensor_with_amax(out_nvte, out_dtype);
       kernel_out_nvte = &unquantized_out_nvte;
     } break;
-#endif
     default: {
     }
   }
@@ -460,12 +494,10 @@ std::vector<py::object> rmsnorm_fwd(const py::handle &input, const py::handle &w
       auto fp8_quantizer_cpp = static_cast<Float8CurrentScalingQuantizer *>(quantizer_cpp.get());
       fp8_quantizer_cpp->quantize_with_amax(unquantized_out_nvte, out_nvte, amax_buf);
     } break;
-#ifndef USE_ROCM
     case Impl::FUSED_NORM_AMAX_NVFP4: {
       auto nvfp4_quantizer_cpp = static_cast<NVFP4Quantizer *>(quantizer_cpp.get());
       nvfp4_quantizer_cpp->quantize_with_amax(unquantized_out_nvte, out_nvte);
     } break;
-#endif
     default: {
     }
   }

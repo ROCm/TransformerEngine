@@ -233,6 +233,45 @@ TEST(AmaxConsistencyTest, AtomicVsWorkspace) {
   compareResults("amax_consistency", amax_atomic, amax_ws, /*atol=*/0.0f, /*rtol=*/0.0f);
 }
 
+// With the noop flag set, amax must stay as it was, whatever the workspace held before.
+TEST(AmaxConsistencyTest, WorkspaceNoopKeepsAmax) {
+  using namespace transformer_engine;
+  using namespace test;
+
+  std::vector<size_t> shape{256, 1024};
+  const size_t N = product(shape);
+
+  Tensor input("input", shape, DType::kFloat32);
+  Tensor out_ws("out_ws", shape, DType::kFloat8E4M3, true, false);
+  fillUniform(&input);
+
+  const float amax_before = 3.0f;
+  NVTE_CHECK_CUDA(cudaMemcpy(out_ws.amax_dptr(), &amax_before, sizeof(float),
+                             cudaMemcpyHostToDevice));
+
+  // Stale workspace values, larger than any input value.
+  std::vector<size_t> ws_shape{N};
+  Tensor workspace("workspace", ws_shape, DType::kFloat32);
+  std::vector<float> stale(N, 1.0e30f);
+  NVTE_CHECK_CUDA(cudaMemcpy(workspace.rowwise_dptr(), stale.data(), N * sizeof(float),
+                             cudaMemcpyHostToDevice));
+
+  Tensor noop("noop", std::vector<size_t>{1}, DType::kFloat32);
+  const float noop_set = 1.0f;
+  NVTE_CHECK_CUDA(cudaMemcpy(noop.rowwise_dptr(), &noop_set, sizeof(float),
+                             cudaMemcpyHostToDevice));
+  QuantizationConfigWrapper quant_config;
+  quant_config.set_noop_tensor(noop.data());
+
+  nvte_compute_amax_with_workspace(input.data(), out_ws.data(), workspace.data(), quant_config, 0);
+
+  cudaDeviceSynchronize();
+  auto err = cudaGetLastError();
+  ASSERT_EQ(err, cudaSuccess) << cudaGetErrorString(err);
+
+  EXPECT_EQ(out_ws.amax(), amax_before);
+}
+
 #endif
 
 
