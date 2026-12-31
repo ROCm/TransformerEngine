@@ -209,6 +209,7 @@ const std::unordered_map<NVTE_QKV_Layout, std::string> mNVTEQKVLayoutStr = {
   {NVTE_QKV_Layout::NVTE_BSHD_SBHD_SBHD, "BSHD_SBHD_SBHD"},
   {NVTE_QKV_Layout::NVTE_THD_BSHD_BSHD, "THD_BSHD_BSHD"},
   {NVTE_QKV_Layout::NVTE_THD_SBHD_SBHD, "THD_SBHD_SBHD"},
+  {NVTE_QKV_Layout::NVTE_BHSD_BHSD_BHSD, "BHSD_BHSD_BHSD"},
 };
 
 // for printing bias_type in log_fused_attn_config
@@ -287,9 +288,6 @@ NVTE_Fused_Attn_Backend select_fused_attn_backend(
     int64_t window_size_right, bool bottom_right_diagonal, bool return_max_logit, bool deterministic) {
   using namespace transformer_engine;
 
-  // TODO: Add return_max_logit support
-  if (return_max_logit) return NVTE_Fused_Attn_Backend::NVTE_No_Backend;
-
   // by default, fused attn is enabled
   const bool nvte_fused_attn = getenv<bool>("NVTE_FUSED_ATTN", true);
 
@@ -305,7 +303,7 @@ NVTE_Fused_Attn_Backend select_fused_attn_backend(
   std::tie(window_size_left, window_size_right) = check_set_window_size(attn_mask_type, std::make_pair(window_size_left, window_size_right));
 
   // when opted in, mi450 takes precedence; then check ck, then aotriton
-  if(nvte_fused_attn_mi450 && fused_attn_rocm::is_mi450_backend_supported(
+  if(!return_max_logit && nvte_fused_attn_mi450 && fused_attn_rocm::is_mi450_backend_supported(
         is_training,
         deterministic,
         q_dtype,
@@ -336,9 +334,10 @@ NVTE_Fused_Attn_Backend select_fused_attn_backend(
         head_dim_qk,
         head_dim_v,
         window_size_left,
-        window_size_right)){
+        window_size_right,
+        return_max_logit)){
     return NVTE_Fused_Attn_Backend::NVTE_CK;
-  }else if(nvte_fused_attn_aotriton && fused_attn_rocm::is_aotriton_backend_supported(
+  }else if(!return_max_logit && nvte_fused_attn_aotriton && fused_attn_rocm::is_aotriton_backend_supported(
               q_dtype,
               kv_dtype,
               qkv_layout,
@@ -439,9 +438,9 @@ void nvte_fused_attn_fwd(const NVTETensor Q, const NVTETensor K, const NVTETenso
   if (fused_attention_backend == NVTE_Fused_Attn_Backend::NVTE_CK) {
     fused_attn_ck_fwd(
       b, h_q, h_kv, max_seqlen_q, max_seqlen_kv, d_qk, d_v,
-      is_training, attn_scale, dropout, 
+      is_training, return_max_logit, attn_scale, dropout,
       qkv_layout, bias_type, attn_mask_type, softmax_type,
-      window_size_left, window_size_right,
+      window_size_left, window_size_right, bottom_right_diagonal,
       input_Q, input_K, input_V, input_Bias, input_SoftmaxOffset,
       output_O, Aux_CTX_Tensors,
       input_cu_seqlens_q,
@@ -452,6 +451,7 @@ void nvte_fused_attn_fwd(const NVTETensor Q, const NVTETensor K, const NVTETenso
       wkspace,
       stream);
   } else if(fused_attention_backend == NVTE_Fused_Attn_Backend::NVTE_AOTriton){
+    NVTE_CHECK(!return_max_logit, "AOTriton fused attention does not return the max logit.");
     fused_attn_aotriton_fwd(
       b, h_q, h_kv, max_seqlen_q, max_seqlen_kv, d_qk,
       is_training, attn_scale, dropout, 
@@ -570,7 +570,7 @@ void nvte_fused_attn_bwd(const NVTETensor Q, const NVTETensor K, const NVTETenso
       attn_scale, dropout, 
       qkv_layout, bias_type, attn_mask_type,
       softmax_type,
-      window_size_left, window_size_right,
+      window_size_left, window_size_right, bottom_right_diagonal,
       deterministic,
       input_Q, input_K, input_V, input_O, input_dO, input_Bias, 
       input_SoftmaxOffset,

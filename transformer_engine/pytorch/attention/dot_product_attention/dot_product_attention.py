@@ -881,8 +881,6 @@ class DotProductAttention(TransformerEngineBaseModule):
         return_max_logit: Optional[bool] = False,
         name: Optional[str] = None,
     ) -> None:
-        if IS_HIP_EXTENSION:
-            assert not return_max_logit, "ROCm does not support return_max_logit yet."
         super().__init__(name=name)
 
         # Cache the native recipe labels inferred from custom DPA quantizers.
@@ -2805,6 +2803,9 @@ class DotProductAttention(TransformerEngineBaseModule):
                 "cp_size_a2a": cp_size_a2a,
                 "deterministic": self.deterministic,
                 "is_training": self.training,
+                "device": query_layer.device,
+                "requires_backward": torch.is_grad_enabled()
+                and any(t.requires_grad for t in (query_layer, key_layer, value_layer)),
                 "fp8": self.fp8,
                 "fp8_meta": self.fp8_meta,
                 "inference_params": inference_params,

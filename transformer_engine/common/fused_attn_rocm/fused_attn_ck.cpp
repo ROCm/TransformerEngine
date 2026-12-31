@@ -4,6 +4,7 @@
  * License for AMD contributions = MIT. See LICENSE for more information
  ************************************************************************/
 
+#include <atomic>
 #include <iostream>
 #include <string>
 #include <numeric> // Required for std::accumulate
@@ -33,12 +34,39 @@ bool is_ck_backend_supported(
   size_t head_dim_qk,
   size_t head_dim_v,
   int64_t window_size_left,
-  int64_t window_size_right) {
+  int64_t window_size_right,
+  bool return_max_logit) {
 
 #ifdef USE_FUSED_ATTN_CK
 
   // debug info setting
   const bool nvte_log_ck_config = getenv<bool>("NVTE_LOG_CK_CONFIG");
+
+  // Only ck returns the max logit, from its fp16/bf16 tile kernels without bias or dropout on the
+  // archs whose pipelines write it.
+  if(return_max_logit){
+    const char* unsupported = nullptr;
+    if(cuda::sm_arch() != 94 && cuda::sm_arch() != 95){
+      unsupported = "on this arch";
+    }else if(bias_type != NVTE_Bias_Type::NVTE_NO_BIAS){
+      unsupported = "with bias";
+    }else if(dropout != 0.0f){
+      unsupported = "with dropout";
+    }else if(q_dtype == NVTEDType::kNVTEFloat8E4M3){
+      unsupported = "with FP8 inputs";
+    }
+    if(unsupported){
+      if(nvte_log_ck_config){
+        std::cout<<"return_max_logit: ck does not return the max logit "<<unsupported<<std::endl;
+      }
+      static std::atomic<bool> warned{false};
+      if(!warned.exchange(true)){
+        NVTE_WARN("return_max_logit: ck does not return the max logit ", unsupported,
+                  ", so fused attention is not used for this configuration.");
+      }
+      return false;
+    }
+  }
 
   // single filters
   
@@ -173,14 +201,24 @@ bool is_ck_backend_supported(
 }
 
 bool is_small_seq_supported_static(DType dtype,
+                                   NVTE_QKV_Layout qkv_layout,
                                    NVTE_Bias_Type bias_type,
                                    NVTE_Mask_Type mask_type,
                                    float dropout,
+                                   size_t max_seqlen_q,
+                                   size_t max_seqlen_kv,
                                    size_t head_dim_qk,
                                    size_t head_dim_v,
                                    size_t num_attn_heads,
                                    size_t num_gqa_groups,
-                                   NVTE_Softmax_Type softmax_type) {
+                                   NVTE_Softmax_Type softmax_type,
+                                   int64_t window_size_left,
+                                   int64_t window_size_right,
+                                   bool return_max_logit) {
+  if(getenv<std::string>("NVTE_FUSED_ATTN_CK_SMALLSEQ") != "1") return false;
+  if(cuda::sm_arch() != 94 && cuda::sm_arch() != 95) return false;
+  // the small-seq kernels do not write the max logit
+  if(return_max_logit) return false;
   if(dropout != 0.0f) return false;
   if(bias_type != NVTE_Bias_Type::NVTE_NO_BIAS) return false;
   if(softmax_type != NVTE_VANILLA_SOFTMAX) return false;
@@ -190,8 +228,16 @@ bool is_small_seq_supported_static(DType dtype,
   if(num_gqa_groups == 0 || num_attn_heads % num_gqa_groups != 0) return false;
   if(num_attn_heads != num_gqa_groups) return false;
   if(num_attn_heads != 16 && num_attn_heads != 32) return false;
-  if(!is_padding_mask(mask_type) && mask_type != NVTE_Mask_Type::NVTE_NO_MASK) return false;
-  return true;
+  // the small-seq kernels take Q, K and V as separate tensors without strides
+  if(nvte_get_qkv_layout_group(qkv_layout) != NVTE_QKV_Layout_Group::NVTE_HD_HD_HD) return false;
+  // they apply no causal mask or sliding window
+  if(mask_type != NVTE_Mask_Type::NVTE_NO_MASK && mask_type != NVTE_Mask_Type::NVTE_PADDING_MASK) return false;
+  if(window_size_left != -1 || window_size_right != -1) return false;
+  const NVTE_QKV_Format qkv_format = nvte_get_qkv_format(qkv_layout);
+  if(qkv_format == NVTE_QKV_Format::NVTE_THD) return true;
+  // the BSHD ones take no sequence lengths
+  return qkv_format == NVTE_QKV_Format::NVTE_BSHD && !is_padding_mask(mask_type) &&
+         max_seqlen_q == max_seqlen_kv && max_seqlen_q >= 2 && max_seqlen_q <= kSmallSeqMaxSeqlen;
 }
 
 bool is_small_seq_supported_runtime(size_t runtime_max_seqlen_q,
@@ -227,15 +273,18 @@ ck_fused_attn::BiasType nvte_to_ck_bias_type(NVTE_Bias_Type t_bias_type){
 //    causal_bottom_right, padding_causal_bottom_right | (-1,  0) or (>=0, 0)
 
 // set the ck mask type based on nvte mask type and window size table above
-ck_fused_attn::MaskType set_ck_mask(NVTE_Mask_Type nvte_mask_type, int64_t nvte_window_size_left, int64_t nvte_window_size_right){
+ck_fused_attn::MaskType set_ck_mask(NVTE_Mask_Type nvte_mask_type, int64_t nvte_window_size_left, int64_t nvte_window_size_right,
+                                    bool bottom_right_diagonal){
   if (nvte_mask_type==NVTE_Mask_Type::NVTE_NO_MASK || nvte_mask_type==NVTE_Mask_Type::NVTE_PADDING_MASK){
     // window size in NVTE_NO_Mask can be (-1, -1) and (>=0, >=0)
     if(nvte_window_size_left==-1 && nvte_window_size_right==-1){
       // (-1, -1)
       return ck_fused_attn::MaskType::no_mask;
     }else{
-      // (>=0, >=0)
-      return ck_fused_attn::MaskType::mask_bottom_right;
+      // (>=0, >=0): the sliding window is aligned to the top-left or bottom-right corner of each
+      // q/kv segment pair, as requested; the two differ whenever seqlen_q != seqlen_kv.
+      return bottom_right_diagonal ? ck_fused_attn::MaskType::mask_bottom_right
+                                   : ck_fused_attn::MaskType::mask_top_left;
     }
   }else if (nvte_mask_type == NVTE_Mask_Type::NVTE_CAUSAL_MASK || nvte_mask_type == NVTE_Mask_Type::NVTE_PADDING_CAUSAL_MASK){
     // nvte causal mask can map to (-1, 0) or (>=0, 0)
@@ -433,15 +482,15 @@ void pad_remap(
 }
 
 // Cuda kernel to copy softmax lse between padded and unpadded layouts.
-// Also performs a format conversion between CK[h, total_tokens_q] and
-// NVTE[total_tokens_q, h] formats. 
 // padded layout (selected by is_ragged):
 //   is_ragged=false: [b, h, s_q]
 //   is_ragged=true : [max_tokens_q with padding, h]
-// unpadded layout: [h, max_tokens_q]
+// unpadded layout (selected by token_major):
+//   token_major=false: [h, max_tokens_q], as the CK kernels write it
+//   token_major=true : [max_tokens_q, h], as the small-seq kernels write it
 // One wavefront in charge of one token index (h*sizeof(float) bytes)
 // One workitem (thread) in one wavefront is charge of one element in THREADS_PER_WAVE_FRONT(64) segment trunk of h
-template<bool is_ragged, PadDirection dir>
+template<bool is_ragged, PadDirection dir, bool token_major>
 __global__ void pad_remap_lse_kernel(
   uint64_t b, uint64_t h, uint64_t s_q,
   uint64_t max_tokens_q,
@@ -452,11 +501,19 @@ __global__ void pad_remap_lse_kernel(
   int wavefront_idx = (blockIdx.x * blockDim.x + threadIdx.x) / THREADS_PER_WAVEFRONT;
   int workitem_idx = threadIdx.x % THREADS_PER_WAVEFRONT;
   int num_wavefronts = (blockDim.x * gridDim.x) / THREADS_PER_WAVEFRONT;
-  int num_total_tokens = cu_seqlen_q_ptr[b];
+  // the BSHD small-seq kernels take no sequence lengths and write all b*s_q rows
+  constexpr bool dense = token_major && !is_ragged;
+  int num_total_tokens = dense ? b*s_q : cu_seqlen_q_ptr[b];
 
   for(int token_id = wavefront_idx; token_id < num_total_tokens; token_id += num_wavefronts){
-    int b_idx = binary_search(token_id, cu_seqlen_q_ptr, b+1);
-    int s_idx = token_id - cu_seqlen_q_ptr[b_idx];
+    int b_idx, s_idx;
+    if constexpr(dense){
+      b_idx = token_id / s_q;
+      s_idx = token_id % s_q;
+    }else{
+      b_idx = binary_search(token_id, cu_seqlen_q_ptr, b+1);
+      s_idx = token_id - cu_seqlen_q_ptr[b_idx];
+    }
 
     for(int h_idx = workitem_idx; h_idx < h; h_idx += THREADS_PER_WAVEFRONT){
       uint64_t padded_idx;
@@ -465,7 +522,12 @@ __global__ void pad_remap_lse_kernel(
       }else{
         padded_idx = b_idx*h*s_q + h_idx*s_q + s_idx;
       }
-      uint64_t unpadded_idx = h_idx * max_tokens_q + token_id;
+      uint64_t unpadded_idx;
+      if constexpr(token_major){
+        unpadded_idx = token_id*h + h_idx;
+      }else{
+        unpadded_idx = h_idx * max_tokens_q + token_id;
+      }
       if constexpr(dir == PadDirection::Add){
         padded_lse_ptr[padded_idx] = unpadded_lse_ptr[unpadded_idx];
       }else{
@@ -476,7 +538,7 @@ __global__ void pad_remap_lse_kernel(
 }
 
 // kernel launcher for softmax_lse padded<->unpadded copy
-template<PadDirection dir>
+template<PadDirection dir, bool token_major = false>
 void pad_remap_lse(
   uint64_t b, uint64_t h, uint64_t s_q,
   uint64_t max_tokens_q,
@@ -490,14 +552,14 @@ void pad_remap_lse(
   dim3 block(THREADS_PER_BLOCK);
   dim3 grid(ceil(1.0 * max_tokens_q * cuda::warp_size()/THREADS_PER_BLOCK));
   if(is_ragged){
-    pad_remap_lse_kernel<true, dir><<<grid, block, 0, stream>>>(
+    pad_remap_lse_kernel<true, dir, token_major><<<grid, block, 0, stream>>>(
       b, h, s_q, max_tokens_q,
       static_cast<float*>(padded_lse_ptr),
       static_cast<const int32_t*>(cu_seqlen_q_ptr),
       static_cast<const int32_t*>(cu_seqlen_q_padded_ptr),
       static_cast<float*>(unpadded_lse_ptr));
   }else{
-    pad_remap_lse_kernel<false, dir><<<grid, block, 0, stream>>>(
+    pad_remap_lse_kernel<false, dir, token_major><<<grid, block, 0, stream>>>(
       b, h, s_q, max_tokens_q,
       static_cast<float*>(padded_lse_ptr),
       static_cast<const int32_t*>(cu_seqlen_q_ptr),
@@ -506,18 +568,23 @@ void pad_remap_lse(
   }
 }
 
+// fill n floats with -inf (bit pattern 0xFF800000)
+void fill_neg_inf(void* ptr, size_t n, cudaStream_t stream){
+  NVTE_CHECK_CUDA(hipMemsetD32Async(reinterpret_cast<hipDeviceptr_t>(ptr), 0xFF800000u, n, stream));
+}
+
 // actual fwd implementation, calling ck api directly
 void fused_attn_ck_fwd_impl(
   uint64_t b, uint64_t h, uint64_t hg, uint64_t s_q, uint64_t s_kv, uint64_t d_qk, uint64_t d_v, uint64_t bias_b, uint64_t bias_h,
   size_t max_tokens_q, size_t max_tokens_kv,
-  bool is_training, float scaling_factor, float dropout_probability,
+  bool is_training, bool return_max_logit, float scaling_factor, float dropout_probability,
   NVTE_QKV_Layout layout,
   NVTE_Bias_Type bias_type, NVTE_Mask_Type mask_type,
   NVTE_Softmax_Type softmax_type,
-  int64_t window_size_left, int64_t window_size_right,
+  int64_t window_size_left, int64_t window_size_right, bool bottom_right_diagonal,
   void *devPtrQ, void *devPtrK, void *devPtrV, void* devPtrBias,
   void *devPtrSoftmaxOffset,
-  void *devPtrSoftmaxAux, void *devPtrO,
+  void *devPtrSoftmaxAux, void *devPtrMax, void *devPtrO,
   void* devPtrDropoutSeed, void* devPtrDropoutOffset,
   void* devPtrCuSeqlensQ, void* devPtrCuSeqlensKV,
   void* devPtrSeqOffsetsQ, void* devPtrSeqOffsetsKV,
@@ -530,8 +597,9 @@ void fused_attn_ck_fwd_impl(
   const bool has_sink = softmax_type != NVTE_VANILLA_SOFTMAX;
   const bool nvte_log_ck_config = getenv<bool>("NVTE_LOG_CK_CONFIG");
 
-  // ASM v3 does not support sink; force CK tile path
-  bool nvte_ck_uses_fwd_v3 = !has_sink && getenv<int>("NVTE_CK_USES_FWD_V3", 1) &&
+  // ASM v3 supports neither sink nor the max logit; force CK tile path.
+  // This also turns off the native split-KV path, which is only used together with v3.
+  bool nvte_ck_uses_fwd_v3 = !has_sink && !return_max_logit && getenv<int>("NVTE_CK_USES_FWD_V3", 1) &&
                              (cuda::sm_arch() != 125 || !cuda::sm_arch_name().starts_with("gfx1250-strict"));
   int nvte_ck_how_v3_bf16_cvt = getenv<int>("NVTE_CK_HOW_V3_BF16_CVT", 1);
   bool nvte_ck_zero_out_pad = getenv<int>("NVTE_CK_ZERO_OUT_PAD", 1);
@@ -543,9 +611,10 @@ void fused_attn_ck_fwd_impl(
   bool is_padding = is_padding_mask(mask_type);
   bool bshd_to_thd = is_BSHD && is_padding;
 
-  const bool ck_small_seq_env_enabled =
-      getenv<std::string>("NVTE_FUSED_ATTN_CK_SMALLSEQ") == "1";
-  bool ck_small_seq_enabled = false;
+  const bool ck_small_seq_enabled =
+      is_small_seq_supported_static(dtype, layout, bias_type, mask_type, dropout_probability, s_q,
+                                    s_kv, d_qk, d_v, h, hg, softmax_type, window_size_left,
+                                    window_size_right, return_max_logit);
   void* ck_smallseq_workspace_prefix = nullptr;
 
   // extract the qkv and o storage bytes to allocate buffer for padding removing
@@ -566,20 +635,9 @@ void fused_attn_ck_fwd_impl(
                "AITER FP8 ASM fused attention requires one FP32 scale_inv for each of Q, K, and V.");
   }
 
-  if(ck_small_seq_env_enabled) {
-    if(cuda::sm_arch() == 94 || cuda::sm_arch() == 95) {
-      if(is_small_seq_supported_static(dtype, bias_type, mask_type, dropout_probability, d_qk, d_v,
-                                     h, hg, softmax_type)) {
-        if(is_ragged) {
-          ck_small_seq_enabled = true;
-          ck_smallseq_workspace_prefix =
-              planner.allocate(ck_fused_attn::small_seq_thd_extra_workspace_bytes());
-        } else {
-          ck_small_seq_enabled =
-              is_BSHD && s_q == s_kv && s_q >= 2 && s_q <= kSmallSeqMaxSeqlen;
-        }
-      }
-    }
+  if(ck_small_seq_enabled && is_ragged) {
+    ck_smallseq_workspace_prefix =
+        planner.allocate(ck_fused_attn::small_seq_thd_extra_workspace_bytes());
   }
 
   void* devPtrAlibiSlope = nullptr;
@@ -591,6 +649,11 @@ void fused_attn_ck_fwd_impl(
   void* devPtrSoftmaxLSEWithoutPadding = nullptr;
   if((is_SBHD && is_padding) || bshd_to_thd || is_ragged || ck_small_seq_enabled){
     devPtrSoftmaxLSEWithoutPadding = planner.allocate(h*max_tokens_q*sizeof(float));
+  }
+  // the max logit has the lse layout, so the group mode paths need the same scratch and remap
+  void* devPtrMaxWithoutPadding = nullptr;
+  if(return_max_logit && ((is_SBHD && is_padding) || bshd_to_thd || is_ragged)){
+    devPtrMaxWithoutPadding = planner.allocate(h*max_tokens_q*sizeof(float));
   }
 
   void* devPtrQWithoutPadding = nullptr;
@@ -640,7 +703,7 @@ void fused_attn_ck_fwd_impl(
   ck_args.dropout_probability = dropout_probability;
   ck_args.philox_seed_ptr = devPtrDropoutSeed;
   ck_args.philox_offset_ptr = devPtrDropoutOffset;
-  ck_args.attn_mask_type = set_ck_mask(mask_type, window_size_left, window_size_right);
+  ck_args.attn_mask_type = set_ck_mask(mask_type, window_size_left, window_size_right, bottom_right_diagonal);
   ck_args.window_size_left = window_size_left;
   ck_args.window_size_right = window_size_right;
   ck_args.uses_fwd_v3 = nvte_ck_uses_fwd_v3;
@@ -678,6 +741,7 @@ void fused_attn_ck_fwd_impl(
 
   NVTE_CHECK(!has_sink || devPtrSoftmaxOffset != nullptr,
            "softmax_offset is required for non-vanilla softmax");
+  NVTE_CHECK(!return_max_logit || devPtrMax != nullptr, "Max is required when return_max_logit is set");
 
   std::array<uint64_t, 4> q_stride;
   std::array<uint64_t, 4> k_stride;
@@ -719,6 +783,17 @@ void fused_attn_ck_fwd_impl(
     // correction, produce NaNs when they read that garbage.
     NVTE_CHECK_CUDA(cudaMemsetAsync(devPtrSoftmaxLSEWithoutPadding, 0xF0, h*max_tokens_q*sizeof(float), stream));
   }
+  if(return_max_logit){
+    // Rows that ck does not write (padding) must not contribute to the max: use -inf. In batch
+    // mode ck writes every row and the BSHD->THD remap copies every row back, but the SBHD+padding
+    // remap copies only the valid tokens and THD leaves the rows past the last sequence.
+    if((is_SBHD && is_padding) || is_ragged){
+      fill_neg_inf(devPtrMax, is_ragged ? max_tokens_q*h : b*h*s_q, stream);
+    }
+    if(devPtrMaxWithoutPadding){
+      fill_neg_inf(devPtrMaxWithoutPadding, h*max_tokens_q, stream);
+    }
+  }
 
   if (nvte_log_ck_config) {
     std::cout<<std::endl<<"attn_fwd(ck): ";
@@ -756,7 +831,8 @@ void fused_attn_ck_fwd_impl(
     std::cout<<"nvte_ck_uses_fwd_v3: "<<nvte_ck_uses_fwd_v3<<", ";
     std::cout<<"num_splits: "<<ck_args.num_splits<<", ";
     std::cout<<"has_sink: "<<has_sink<<", ";
-    std::cout<<"sink_ptr: "<<(has_sink ? devPtrSoftmaxOffset : nullptr)<<std::endl;
+    std::cout<<"sink_ptr: "<<(has_sink ? devPtrSoftmaxOffset : nullptr)<<", ";
+    std::cout<<"return_max_logit: "<<return_max_logit<<std::endl;
   }
 
   // ---------------------------------------------------------------------------
@@ -764,10 +840,10 @@ void fused_attn_ck_fwd_impl(
   // ck_small_seq_enabled (env, gfx942/950, and is_small_seq_supported_static).
   //
   // BSHD (is_BSHD): uniform s_q in [2, 17], ck_attn_smallseq_fwd_bshd on Q/K/V/O;
-  //   LSE [h,tokens] -> pad_remap_lse -> devPtrSoftmaxAux [b,h,s].
+  //   LSE [tokens,h] -> pad_remap_lse -> devPtrSoftmaxAux [b,h,s].
   //
   // THD (is_ragged): probe runtime max seqlen via cu_seqlens; if <= 17,
-  //   ck_attn_smallseq_fwd_thd with cu_seqlens; LSE remap to THD layout on O.
+  //   ck_attn_smallseq_fwd_thd with cu_seqlens; LSE [tokens,h] -> pad_remap_lse -> devPtrSoftmaxAux [tokens,h].
   //
   // ---------------------------------------------------------------------------
   if(ck_small_seq_enabled) {
@@ -779,9 +855,9 @@ void fused_attn_ck_fwd_impl(
       ck_fused_attn::ck_attn_smallseq_fwd_bshd(
           b, h, s_q, s_kv, d_qk, scaling_factor, devPtrQ, devPtrK, devPtrV, devPtrO,
           devPtrSoftmaxLSEWithoutPadding, nvte_to_ck_dtype(dtype), stream);
-      pad_remap_lse<PadDirection::Add>(b, h, s_q, max_tokens_q, false, devPtrSoftmaxAux,
-                                       devPtrCuSeqlensQ, devPtrSeqOffsetsQ,
-                                       devPtrSoftmaxLSEWithoutPadding, stream);
+      pad_remap_lse<PadDirection::Add, true>(b, h, s_q, max_tokens_q, false, devPtrSoftmaxAux,
+                                             devPtrCuSeqlensQ, devPtrSeqOffsetsQ,
+                                             devPtrSoftmaxLSEWithoutPadding, stream);
       return;
     } else {
       void* max_seqlen_workspace_q = ck_smallseq_workspace_prefix;
@@ -804,9 +880,9 @@ void fused_attn_ck_fwd_impl(
             b, h, d_qk, max_tokens_q, max_tokens_kv, scaling_factor, devPtrQ, devPtrK, devPtrV,
             devPtrO, devPtrSoftmaxLSEWithoutPadding, devPtrCuSeqlensQ, devPtrCuSeqlenPaddedQ,
             devPtrCuSeqlensKV, devPtrCuSeqlenPaddedKV, nvte_to_ck_dtype(dtype), stream);
-        pad_remap_lse<PadDirection::Add>(b, h, s_q, max_tokens_q, true, devPtrSoftmaxAux,
-                                           devPtrCuSeqlenPaddedQ, devPtrCuSeqlenPaddedQ,
-                                           devPtrSoftmaxLSEWithoutPadding, stream);
+        pad_remap_lse<PadDirection::Add, true>(b, h, s_q, max_tokens_q, true, devPtrSoftmaxAux,
+                                               devPtrCuSeqlenPaddedQ, devPtrCuSeqlenPaddedQ,
+                                               devPtrSoftmaxLSEWithoutPadding, stream);
         return;
       }
     }
@@ -831,10 +907,15 @@ void fused_attn_ck_fwd_impl(
     ck_args.o_ptr = devPtrOWithoutPadding;
     ck_args.stride_h_o = o_stride[1]; ck_args.stride_s_o = o_stride[0];
     ck_args.lse_ptr = devPtrSoftmaxLSEWithoutPadding;
+    ck_args.max_ptr = devPtrMaxWithoutPadding;
     NVTE_CHECK_CUDA(ck_fused_attn::ck_attn_fwd(ck_args, stream));
     // add padding for o and softmax_lse
     pad_remap<PadDirection::Add>(dtype, b, h, s_q, d_v, max_tokens_q, false, o_stride[0], o_stride[1], o_stride[2], devPtrO, devPtrCuSeqlensQ, devPtrCuSeqlenPaddedQ, devPtrOWithoutPadding, stream);
     pad_remap_lse<PadDirection::Add>(b, h, s_q, max_tokens_q, false, devPtrSoftmaxAux, devPtrCuSeqlensQ, devPtrCuSeqlenPaddedQ, devPtrSoftmaxLSEWithoutPadding, stream);
+    if(return_max_logit){
+      pad_remap_lse<PadDirection::Add>(b, h, s_q, max_tokens_q, false, devPtrMax, devPtrCuSeqlensQ,
+                                       devPtrCuSeqlenPaddedQ, devPtrMaxWithoutPadding, stream);
+    }
   }else if(bshd_to_thd || is_ragged){
     ck_args.max_tokens_q = max_tokens_q;
     ck_args.q_ptr = devPtrQ;
@@ -850,9 +931,14 @@ void fused_attn_ck_fwd_impl(
     ck_args.o_ptr = devPtrO;
     ck_args.stride_h_o = o_stride[1]; ck_args.stride_s_o = o_stride[2];
     ck_args.lse_ptr = devPtrSoftmaxLSEWithoutPadding;
+    ck_args.max_ptr = devPtrMaxWithoutPadding;
     NVTE_CHECK_CUDA(ck_fused_attn::ck_attn_fwd(ck_args, stream));
     // aiter asm output softmax_lse with padding
     pad_remap_lse<PadDirection::Add>(b, h, s_q, max_tokens_q, is_ragged, devPtrSoftmaxAux, devPtrCuSeqlenPaddedQ, devPtrCuSeqlenPaddedQ, devPtrSoftmaxLSEWithoutPadding, stream);
+    if(return_max_logit){
+      pad_remap_lse<PadDirection::Add>(b, h, s_q, max_tokens_q, is_ragged, devPtrMax, devPtrCuSeqlenPaddedQ,
+                                       devPtrCuSeqlenPaddedQ, devPtrMaxWithoutPadding, stream);
+    }
   }else{
     ck_args.bias_b = bias_b; ck_args.bias_h = bias_h;
     ck_args.q_ptr = devPtrQ;
@@ -867,6 +953,7 @@ void fused_attn_ck_fwd_impl(
     ck_args.o_ptr = devPtrO;
     ck_args.stride_b_o = o_stride[0]; ck_args.stride_h_o = o_stride[1]; ck_args.stride_s_o = o_stride[2];
     ck_args.lse_ptr = devPtrSoftmaxAux;
+    ck_args.max_ptr = return_max_logit ? devPtrMax : nullptr;
     NVTE_CHECK_CUDA(ck_fused_attn::ck_attn_fwd(ck_args, stream));
   }
 }
@@ -878,7 +965,7 @@ void fused_attn_ck_bwd_impl(
   NVTE_QKV_Layout layout,
   NVTE_Bias_Type bias_type, NVTE_Mask_Type mask_type,
   NVTE_Softmax_Type softmax_type,
-  int64_t window_size_left, int64_t window_size_right,
+  int64_t window_size_left, int64_t window_size_right, bool bottom_right_diagonal,
   bool deterministic,
   void* devPtrQ, void* devPtrK, void* devPtrV,
   void* devPtrO, void* devPtrSoftmaxAux, void* devPtrBias,
@@ -918,9 +1005,12 @@ void fused_attn_ck_bwd_impl(
   bool bshd_to_thd = is_BSHD && is_padding;
   NVTE_QKV_Layout_Group layout_group = nvte_get_qkv_layout_group(layout);
 
-  const bool ck_small_seq_env_enabled =
-      getenv<std::string>("NVTE_FUSED_ATTN_CK_SMALLSEQ") == "1";
-  bool ck_small_seq_enabled = false;
+  // The backward does not know whether the forward returned the max logit. It need not: every
+  // ck forward saves the LSE in the layout the small-seq backward reads.
+  const bool ck_small_seq_enabled =
+      is_small_seq_supported_static(dtype, layout, bias_type, mask_type, dropout_probability, s_q,
+                                    s_kv, d_qk, d_v, h, hg, softmax_type, window_size_left,
+                                    window_size_right, false);
   void* ck_smallseq_workspace_prefix = nullptr;
 
   // extract the qkv and o storage bytes to allocate buffer for padding removing
@@ -934,20 +1024,9 @@ void fused_attn_ck_bwd_impl(
   // (planner returns nullptr, accumulates total) and execution mode.
   WorkspacePlanner planner(workspace);
 
-  if(ck_small_seq_env_enabled) {
-    if(cuda::sm_arch() == 94 || cuda::sm_arch() == 95) {
-      if(is_small_seq_supported_static(dtype, bias_type, mask_type, dropout_probability, d_qk, d_v,
-                                     h, hg, softmax_type)) {
-        if(is_ragged) {
-          ck_small_seq_enabled = true;
-          ck_smallseq_workspace_prefix =
-              planner.allocate(ck_fused_attn::small_seq_thd_extra_workspace_bytes());
-        } else {
-          ck_small_seq_enabled =
-              is_BSHD && s_q == s_kv && s_q >= 2 && s_q <= kSmallSeqMaxSeqlen;
-        }
-      }
-    }
+  if(ck_small_seq_enabled && is_ragged) {
+    ck_smallseq_workspace_prefix =
+        planner.allocate(ck_fused_attn::small_seq_thd_extra_workspace_bytes());
   }
 
   // First h*max_tokens_q*sizeof(float) is the lse-d buffer (passed as softmax_lsed)
@@ -963,7 +1042,7 @@ void fused_attn_ck_bwd_impl(
   ws_size_args.b = b; ws_size_args.h = h; ws_size_args.hg = hg;
   ws_size_args.s_q = s_q; ws_size_args.s_kv = s_kv; ws_size_args.d_qk = d_qk; ws_size_args.d_v = d_v;
   ws_size_args.max_tokens_q = max_tokens_q; ws_size_args.max_tokens_kv = max_tokens_kv;
-  ws_size_args.attn_mask_type = set_ck_mask(mask_type, window_size_left, window_size_right);
+  ws_size_args.attn_mask_type = set_ck_mask(mask_type, window_size_left, window_size_right, bottom_right_diagonal);
   ws_size_args.dropout_probability = dropout_probability;
   ws_size_args.deterministic = deterministic;
   ws_size_args.uses_bwd_v3 = nvte_ck_uses_bwd_v3;
@@ -1104,8 +1183,9 @@ void fused_attn_ck_bwd_impl(
   //k and v are having the same seqlen but k has the same head_dim with q
   //x and dx are having the same shape and stride
 
-  // Initialize user-output dq/dk/dv buffers (CK uses atomic ops on dq).
-  //TODO: remove the memset afer ck fixes the atomic operations
+  // Initialize user-output dq/dk/dv buffers (CK uses atomic ops on dq, and the small-seq backward
+  // skips sequences without keys, leaving their dQ rows to this memset).
+  //TODO: remove the memset after ck fixes the atomic operations, but keep zeroing dq for the small-seq path
   if((layout_group == NVTE_QKV_Layout_Group::NVTE_3HD) || (layout_group == NVTE_QKV_Layout_Group::NVTE_H3D)){
     NVTE_CHECK_CUDA(cudaMemsetAsync(devPtrdQ, 0, q_storage_bytes + k_storage_bytes+ v_storage_bytes, stream));
   }else{
@@ -1209,7 +1289,7 @@ void fused_attn_ck_bwd_impl(
   ck_args.dropout_probability = dropout_probability;
   ck_args.philox_seed_ptr = devPtrDropoutSeed;
   ck_args.philox_offset_ptr = devPtrDropoutOffset;
-  ck_args.attn_mask_type = set_ck_mask(mask_type, window_size_left, window_size_right);
+  ck_args.attn_mask_type = set_ck_mask(mask_type, window_size_left, window_size_right, bottom_right_diagonal);
   ck_args.window_size_left = window_size_left;
   ck_args.window_size_right = window_size_right;
   ck_args.dk_expanded_ptr = dk_expanded_ptr;
@@ -1234,9 +1314,9 @@ void fused_attn_ck_bwd_impl(
         std::cout << std::endl << "attn_bwd(ck small-seq, BSHD self-attn)"
                   << std::endl;
       }
-      pad_remap_lse<PadDirection::Remove>(b, h, s_q, max_tokens_q, false, devPtrSoftmaxAux,
-                                          devPtrCuSeqlensQ, devPtrSeqOffsetsQ,
-                                          devPtrSoftmaxLSEWithoutPadding, stream);
+      pad_remap_lse<PadDirection::Remove, true>(b, h, s_q, max_tokens_q, false, devPtrSoftmaxAux,
+                                                devPtrCuSeqlensQ, devPtrSeqOffsetsQ,
+                                                devPtrSoftmaxLSEWithoutPadding, stream);
       ck_fused_attn::ck_attn_smallseq_bwd_bshd(
           b, h, s_q, s_kv, d_qk, scaling_factor, devPtrQ, devPtrK, devPtrV, devPtrdO,
           devPtrSoftmaxLSEWithoutPadding, devPtrdQ, devPtrdK, devPtrdV, nvte_to_ck_dtype(dtype),
@@ -1259,9 +1339,9 @@ void fused_attn_ck_bwd_impl(
       }
 
       if(run_smallseq) {
-        pad_remap_lse<PadDirection::Remove>(b, h, s_q, max_tokens_q, true, devPtrSoftmaxAux,
-                                            devPtrCuSeqlenPaddedQ, devPtrCuSeqlenPaddedQ,
-                                            devPtrSoftmaxLSEWithoutPadding, stream);
+        pad_remap_lse<PadDirection::Remove, true>(b, h, s_q, max_tokens_q, true, devPtrSoftmaxAux,
+                                                  devPtrCuSeqlenPaddedQ, devPtrCuSeqlenPaddedQ,
+                                                  devPtrSoftmaxLSEWithoutPadding, stream);
         ck_fused_attn::ck_attn_smallseq_bwd_thd(
             b, h, d_qk, max_tokens_q, max_tokens_kv, scaling_factor, devPtrQ, devPtrK, devPtrV,
             devPtrdO, devPtrSoftmaxLSEWithoutPadding, devPtrdQ, devPtrdK, devPtrdV,
@@ -1383,10 +1463,10 @@ using namespace transformer_engine::fused_attn_rocm;
 
 void fused_attn_ck_fwd(
   size_t b, size_t h_q, size_t h_kv, size_t max_seqlen_q, size_t max_seqlen_kv, size_t d_qk, size_t d_v,
-  bool is_training, float attn_scale, float dropout, 
+  bool is_training, bool return_max_logit, float attn_scale, float dropout,
   NVTE_QKV_Layout qkv_layout, NVTE_Bias_Type bias_type, NVTE_Mask_Type attn_mask_type,
   NVTE_Softmax_Type softmax_type,
-  int64_t window_size_left, int64_t window_size_right,
+  int64_t window_size_left, int64_t window_size_right, bool bottom_right_diagonal,
   const Tensor* input_Q, const Tensor* input_K, const Tensor* input_V, const Tensor* input_Bias,
   const Tensor* input_SoftmaxOffset,
   Tensor* output_O, NVTETensorPack *Aux_CTX_Tensors,
@@ -1459,6 +1539,9 @@ void fused_attn_ck_fwd(
   size_t max_tokens_kv = std::accumulate((input_K->data).shape.begin(), (input_K->data).shape.end(), static_cast<size_t>(1), std::multiplies<size_t>())/h_kv/d_qk;
 
   bool is_ragged = nvte_get_qkv_format(qkv_layout)==NVTE_QKV_Format::NVTE_THD;
+  const bool has_bias_tensor    = (bias_type != NVTE_NO_BIAS) && (bias_type != NVTE_ALIBI);
+  const bool has_softmax_offset = softmax_type != NVTE_VANILLA_SOFTMAX;
+  void *devPtrMax = nullptr;
   size_t i = 0;
   if (Aux_CTX_Tensors->size == 0) {
     Tensor *output_S = convertNVTETensorCheck(Aux_CTX_Tensors->tensors[i++]);
@@ -1470,19 +1553,27 @@ void fused_attn_ck_fwd(
     }
     output_S->data.dtype = DType::kFloat32;
 
+    // Max (per-row max logit) has the same shape and type as S and follows it in the pack
+    if (return_max_logit) {
+      Tensor *output_Max = convertNVTETensorCheck(Aux_CTX_Tensors->tensors[i++]);
+      output_Max->data.dptr = nullptr;
+      output_Max->data.shape = output_S->data.shape;
+      output_Max->data.dtype = DType::kFloat32;
+    }
+
     Tensor *output_rng_state = convertNVTETensorCheck(Aux_CTX_Tensors->tensors[i++]);
     output_rng_state->data.dptr = nullptr;
     output_rng_state->data.shape = {2};
     output_rng_state->data.dtype = DType::kInt64;
 
-    if ((bias_type != NVTE_NO_BIAS) && (bias_type != NVTE_ALIBI)) {
+    if (has_bias_tensor) {
       Tensor *output_bias = convertNVTETensorCheck(Aux_CTX_Tensors->tensors[i++]);
       output_bias->data.dptr = nullptr;
       output_bias->data.shape = {bias_b, bias_h, max_seqlen_q, max_seqlen_kv};
       output_bias->data.dtype = QKV_type;
     }
 
-    if (softmax_type != NVTE_VANILLA_SOFTMAX) {
+    if (has_softmax_offset) {
       Tensor *output_softmax_offset = convertNVTETensorCheck(Aux_CTX_Tensors->tensors[i++]);
       output_softmax_offset->data.dptr = nullptr;
       output_softmax_offset->data.shape = {1, h_q, 1, 1};
@@ -1493,13 +1584,24 @@ void fused_attn_ck_fwd(
   } else if (Aux_CTX_Tensors->size >= 2) {
     Tensor *output_S = convertNVTETensorCheck(Aux_CTX_Tensors->tensors[i++]);
     devPtrS = output_S->data.dptr;
+    if (return_max_logit) {
+      // a caller that sized the pack without Max would have rng_state in this slot
+      const size_t expected_size = 3 + has_bias_tensor + has_softmax_offset;
+      NVTE_CHECK(Aux_CTX_Tensors->size == expected_size, "Expected ", expected_size,
+                 " aux tensors with return_max_logit, got ", Aux_CTX_Tensors->size, ".");
+      Tensor *output_Max = convertNVTETensorCheck(Aux_CTX_Tensors->tensors[i++]);
+      const size_t max_numel = is_ragged ? max_tokens_q * h_q : b * h_q * max_seqlen_q;
+      NVTE_CHECK(output_Max->data.dtype == DType::kFloat32 && output_Max->numel() == max_numel,
+                 "Max must be fp32 with ", max_numel, " elements.");
+      devPtrMax = output_Max->data.dptr;
+    }
     Tensor *output_rng_state = convertNVTETensorCheck(Aux_CTX_Tensors->tensors[i++]);
     output_rng_state->data.dptr = rng_state->data.dptr;
-    if ((bias_type != NVTE_NO_BIAS) && (bias_type != NVTE_ALIBI)) {
+    if (has_bias_tensor) {
       Tensor *output_bias = convertNVTETensorCheck(Aux_CTX_Tensors->tensors[i++]);
       output_bias->data.dptr = devPtrBias;
     }
-    if (softmax_type != NVTE_VANILLA_SOFTMAX) {
+    if (has_softmax_offset) {
       Tensor *output_softmax_offset = convertNVTETensorCheck(Aux_CTX_Tensors->tensors[i++]);
       output_softmax_offset->data.dptr = devPtrSoftmaxOffset;
     }
@@ -1511,13 +1613,13 @@ void fused_attn_ck_fwd(
   fused_attn_ck_fwd_impl(
     b, h_q, h_kv, max_seqlen_q, max_seqlen_kv, d_qk, d_v, bias_b, bias_h,
     max_tokens_q, max_tokens_kv,
-    is_training, attn_scale, dropout, 
+    is_training, return_max_logit, attn_scale, dropout,
     qkv_layout,
     bias_type, attn_mask_type, softmax_type,
-    window_size_left, window_size_right,
+    window_size_left, window_size_right, bottom_right_diagonal,
     devPtrQ, devPtrK, devPtrV, devPtrBias,
     devPtrSoftmaxOffset,
-    devPtrS, devPtrO,
+    devPtrS, devPtrMax, devPtrO,
     rng_state->data.dptr, 
     reinterpret_cast<void *>(reinterpret_cast<uint64_t *>(rng_state->data.dptr) + 1),
     devPtrCuSeqlensQ, devPtrCuSeqlensKV,
@@ -1540,7 +1642,7 @@ void fused_attn_ck_bwd(
   float attn_scale, float dropout, 
   NVTE_QKV_Layout qkv_layout, NVTE_Bias_Type bias_type, NVTE_Mask_Type attn_mask_type,
   NVTE_Softmax_Type softmax_type,
-  int64_t window_size_left, int64_t window_size_right,
+  int64_t window_size_left, int64_t window_size_right, bool bottom_right_diagonal,
   bool deterministic,
   const Tensor* input_Q, const Tensor* input_K, const Tensor* input_V, const Tensor* input_O, const Tensor* input_dO, const Tensor* input_Bias, 
   const Tensor* input_SoftmaxOffset,
@@ -1605,7 +1707,7 @@ void fused_attn_ck_bwd(
     qkv_layout,
     bias_type, attn_mask_type,
     softmax_type,
-    window_size_left, window_size_right,
+    window_size_left, window_size_right, bottom_right_diagonal,
     deterministic,
     devPtrQ, devPtrK, devPtrV, 
     devPtrO, devPtrSoftmaxStats, devPtrBias,

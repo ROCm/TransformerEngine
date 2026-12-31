@@ -11,6 +11,7 @@ option(USE_FUSED_ATTN_AOTRITON "Use aotriton backend" ON)
 option(USE_FUSED_ATTN_CK "Use ck backend" ON)
 option(USE_FUSED_ATTN_MI450 "Use gfx1250 (MI450) backend from 3rdparty/te-mi450-attn-kernels" ON)
 option(USE_HIPKITTENS_GEMM "Use HipKittens blockwise FP8 and MXFP8 GEMM kernels" ON)
+option(USE_KOSMOS_MOE "Build the KOSMOS fused expert-parallel MoE (gfx950 only)" ON)
 set(USE_CUDA OFF)
 
 if (USE_ROCM)
@@ -39,6 +40,71 @@ endif()
 
 # Transformer Engine library
 project(transformer_engine LANGUAGES CUDA CXX)
+
+# Enable BOLT-compatible builds. ARM64 targets require additional compiler flags.
+string(TOLOWER "${CMAKE_SYSTEM_PROCESSOR}" _nvte_system_processor)
+set(NVTE_TARGET_IS_ARM64 OFF)
+if(_nvte_system_processor MATCHES "^(aarch64|arm64)$")
+  set(NVTE_TARGET_IS_ARM64 ON)
+endif()
+unset(_nvte_system_processor)
+
+include(CheckCXXCompilerFlag)
+if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+  check_cxx_compiler_flag("-fno-reorder-blocks-and-partition"
+                          NVTE_CXX_SUPPORTS_FNO_REORDER_BLOCKS_AND_PARTITION)
+endif()
+check_cxx_compiler_flag("-fno-jump-tables"
+                        NVTE_CXX_SUPPORTS_FNO_JUMP_TABLES)
+if(NVTE_TARGET_IS_ARM64)
+  check_cxx_compiler_flag("-mno-fix-cortex-a53-835769"
+                          NVTE_CXX_SUPPORTS_MNO_FIX_CORTEX_A53_835769)
+  check_cxx_compiler_flag("-mno-fix-cortex-a53-843419"
+                          NVTE_CXX_SUPPORTS_MNO_FIX_CORTEX_A53_843419)
+endif()
+if((CMAKE_CXX_COMPILER_ID STREQUAL "GNU"
+    AND NOT NVTE_CXX_SUPPORTS_FNO_REORDER_BLOCKS_AND_PARTITION)
+    OR NOT NVTE_CXX_SUPPORTS_FNO_JUMP_TABLES
+    OR (NVTE_TARGET_IS_ARM64
+        AND (NOT NVTE_CXX_SUPPORTS_MNO_FIX_CORTEX_A53_835769
+            OR NOT NVTE_CXX_SUPPORTS_MNO_FIX_CORTEX_A53_843419)))
+  message(FATAL_ERROR
+          "The host C++ compiler does not support the flags required for "
+          "BOLT-compatible builds")
+endif()
+
+# BOLT consumes the regular symbol table and emitted relocations. Shadow the
+# cached strip tool for this configure without changing it for later builds.
+set(CMAKE_STRIP "")
+
+function(nvte_enable_bolt_compatible_compile_options TARGET_NAME)
+  target_compile_options(
+    ${TARGET_NAME}
+    PRIVATE
+    $<$<COMPILE_LANGUAGE:CXX>:-fno-jump-tables>
+    $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=-fno-jump-tables>
+  )
+
+  if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+    target_compile_options(
+      ${TARGET_NAME}
+      PRIVATE
+      $<$<COMPILE_LANGUAGE:CXX>:-fno-reorder-blocks-and-partition>
+      $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=-fno-reorder-blocks-and-partition>
+    )
+  endif()
+
+  if(NVTE_TARGET_IS_ARM64)
+    target_compile_options(
+      ${TARGET_NAME}
+      PRIVATE
+      $<$<COMPILE_LANGUAGE:CXX>:-mno-fix-cortex-a53-835769>
+      $<$<COMPILE_LANGUAGE:CXX>:-mno-fix-cortex-a53-843419>
+      $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=-mno-fix-cortex-a53-835769>
+      $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=-mno-fix-cortex-a53-843419>
+    )
+  endif()
+endfunction()
 
 # CUDA Toolkit
 find_package(CUDAToolkit REQUIRED)
@@ -154,10 +220,24 @@ if(USE_ROCM)
   message(STATUS "USE_FUSED_ATTN_CK ${USE_FUSED_ATTN_CK}")
   message(STATUS "USE_FUSED_ATTN_AOTRITON ${USE_FUSED_ATTN_AOTRITON}")
   message(STATUS "USE_FUSED_ATTN_MI450 ${USE_FUSED_ATTN_MI450}")
+  message(STATUS "USE_KOSMOS_MOE ${USE_KOSMOS_MOE}")
 endif()
 
 # Python
 find_package(Python COMPONENTS Interpreter Development.Module REQUIRED)
+
+option(NVTE_WITH_CUTEDSL
+       "Build the CuTeDSL quantize backend bridge (requires the apache-tvm-ffi Python package)" OFF)
+if(NVTE_WITH_CUTEDSL)
+  # Building libtransformer_engine.so with CuTeDSL support requires the TVM-FFI headers.
+  if(NOT EXISTS "${TVM_FFI_INCLUDE_DIR}/tvm/ffi/any.h")
+    message(FATAL_ERROR
+            "Could not find the TVM-FFI headers in '${TVM_FFI_INCLUDE_DIR}'. "
+            "Install apache-tvm-ffi and set TVM_FFI_INCLUDE_DIR to its include directory, "
+            "or configure with "
+            "-DNVTE_WITH_CUTEDSL=OFF to build the C++ library without the backend.")
+  endif()
+endif()
 
 if(USE_CUDA)
 find_path(NCCL_INCLUDE_DIR
@@ -246,6 +326,7 @@ list(APPEND transformer_engine_cpp_sources
      cudnn_utils.cpp #CUDA-only
      transformer_engine.cpp
      fused_attn/fused_attn.cpp #CUDA-only
+     cast/nvfp4/rtc_dispatch.cpp #CUDA-only
      fused_attn/config_and_params.cpp
      gemm/config.cpp
      normalization/common.cpp
@@ -262,12 +343,18 @@ list(APPEND transformer_engine_cpp_sources
      comm_gemm_overlap/userbuffers/userbuffers-host.cpp
      comm_gemm_overlap/comm_gemm_overlap.cpp
      newton_schulz/newton_schulz.cpp #CUDA-only
+     rocm_moe/rocm_moe.cpp
      )
+
+if(NVTE_WITH_CUTEDSL AND USE_CUDA)
+  list(APPEND transformer_engine_cpp_sources init_python.cpp)
+endif()
 
 # Sources that only apply to CUDA builds (removed when building for ROCm)
 set(cuda_only_cpp_sources
      cudnn_utils.cpp
      fused_attn/fused_attn.cpp
+     cast/nvfp4/rtc_dispatch.cpp
      util/cuda_nvml.cpp
      newton_schulz/newton_schulz.cpp)
 
@@ -355,6 +442,7 @@ list(APPEND transformer_engine_cuda_arch_specific_sources
      cast/cast_grouped.cu
      cast/cast_grouped_dbias.cu
      cast/fused_group_requantize.cu
+     fused_rope/fused_mla_kv_rope_mxfp8.cu
      gemm/cutlass_grouped_gemm.cu #CUDA-only
      hadamard_transform/group_hadamard_transform.cu #CUDA-only
      hadamard_transform/graph_safe_group_hadamard_transform.cu #CUDA-only
@@ -364,6 +452,7 @@ list(APPEND transformer_engine_cuda_arch_specific_sources
      hadamard_transform/group_row_cast_col_hadamard_transform_cast_fusion.cu #CUDA-only
      hadamard_transform/graph_safe_group_row_cast_col_hadamard_transform_cast_fusion.cu #CUDA-only
      multi_tensor/compute_scale.cu
+     normalization/rmsnorm/rmsnorm_fwd_mxfp8.cu
      recipe/mxfp8_scaling.cu
      recipe/nvfp4.cu
      transpose/quantize_transpose_square_blockwise.cu
@@ -409,7 +498,9 @@ if(USE_ROCM)
       gemm/ck_grouped_gemm/ck_grouped_gemm_fp16_tn.cpp
       gemm/ck_grouped_gemm/ck_grouped_gemm_fp16_tt.cpp
       gemm/ck_grouped_gemm/ck_mx_grouped_gemm.cpp
-      gemm/rocm_gemm.cu)
+      gemm/rocm_gemm.cu
+      normalization/rocm_norm.cu
+      util/rocm_amax_slots.cu)
 endif()
 
 if(USE_CUDA)
@@ -457,6 +548,7 @@ foreach(cuda_source IN LISTS transformer_engine_cuda_arch_specific_sources)
 endforeach()
 
 add_library(transformer_engine SHARED ${transformer_engine_SOURCES})
+nvte_enable_bolt_compatible_compile_options(transformer_engine)
 
 # Disable CMake's automatic architecture flag injection.
 # All architectures are handled explicitly via per-source COMPILE_OPTIONS
@@ -506,6 +598,20 @@ target_link_options(
   PRIVATE
   "LINKER:--version-script=${CMAKE_CURRENT_SOURCE_DIR}/libtransformer_engine.version"
 )
+target_link_options(
+  transformer_engine
+  PRIVATE
+  "LINKER:--emit-relocs"
+  "LINKER:-z,now"
+)
+if(NVTE_TARGET_IS_ARM64)
+  # The Cortex-A53 843419 workaround is applied by the linker.
+  target_link_options(
+    transformer_engine
+    PRIVATE
+    "-mno-fix-cortex-a53-843419"
+  )
+endif()
 
 target_include_directories(transformer_engine PUBLIC
                            "${CMAKE_CURRENT_SOURCE_DIR}/include")
@@ -532,6 +638,10 @@ set_property(
 else()
   set(CK_ROOT ${CMAKE_CURRENT_SOURCE_DIR}/../../3rdparty/composable_kernel)
   target_include_directories(transformer_engine PRIVATE ${CK_ROOT}/include)
+  # CK's unified framework does not support gfx125x yet (matches CK's own CMake)
+  if(CMAKE_HIP_ARCHITECTURES MATCHES "gfx125")
+    target_compile_definitions(transformer_engine PRIVATE USE_NEW_UNIFIED_FRAMEWORK=0)
+  endif()
 endif() #USE_CUDA
 
 # Configure dependencies
@@ -541,6 +651,15 @@ target_link_libraries(transformer_engine PUBLIC
                       CUDA::cudart
                       CUDNN::cudnn_all)
 target_link_libraries(transformer_engine PRIVATE ${CMAKE_DL_LIBS})
+
+if(NVTE_WITH_CUTEDSL)
+  target_include_directories(transformer_engine PRIVATE ${TVM_FFI_INCLUDE_DIR})
+  target_compile_definitions(
+    transformer_engine PRIVATE
+    NVTE_WITH_CUTEDSL
+    Py_LIMITED_API=0x030A0000)
+  target_link_libraries(transformer_engine PRIVATE Python::Module)
+endif()
 
 target_include_directories(transformer_engine PRIVATE
                            ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
@@ -569,6 +688,7 @@ if(USE_CUDA)
 option(NVTE_ENABLE_NVSHMEM "Compile with NVSHMEM library" OFF)
 if (NVTE_ENABLE_NVSHMEM)
     add_subdirectory(nvshmem_api)
+    nvte_enable_bolt_compatible_compile_options(nvshmemapi)
     target_link_libraries(transformer_engine PUBLIC nvshmemapi)
     target_include_directories(transformer_engine PUBLIC ${NVSHMEMAPI_INCLUDE_DIR})
 endif()
@@ -747,12 +867,45 @@ else() # USE_ROCM
     add_subdirectory(gemm/kittens ${CMAKE_CURRENT_BINARY_DIR}/kittens)
   endif()
 
+  # kosmos/ holds the vendored KOSMOS sources, kept unmodified; its CMakeLists.txt builds libkosmos_moe.a with the
+  # flags KOSMOS is validated with, against KOSMOS's own HipKittens pin (3rdparty/hipkittens_kosmos).
+  if(USE_KOSMOS_MOE AND NOT "gfx950" IN_LIST CMAKE_HIP_ARCHITECTURES)
+    message(STATUS "KOSMOS MoE disabled (gfx950 not in CMAKE_HIP_ARCHITECTURES)")
+    set(USE_KOSMOS_MOE OFF)
+  endif()
+  if(USE_KOSMOS_MOE)
+    set(KOSMOS_HIPKITTENS_INCLUDE "${CMAKE_CURRENT_SOURCE_DIR}/../../3rdparty/hipkittens_kosmos/include")
+    if(NOT EXISTS "${KOSMOS_HIPKITTENS_INCLUDE}/kittens.cuh")
+      message(FATAL_ERROR
+        "Could not find KOSMOS's HipKittens headers at ${KOSMOS_HIPKITTENS_INCLUDE}. "
+        "Try running 'git submodule update --init --recursive', or configure with -DUSE_KOSMOS_MOE=OFF.")
+    endif()
+    add_subdirectory(kosmos ${CMAKE_CURRENT_BINARY_DIR}/kosmos)
+  endif()
+
   find_package(hip)
   list(APPEND transformer_engine_LINKER_LIBS hip::host hip::device roctx64)
   find_package(hiprtc)
   list(APPEND transformer_engine_LINKER_LIBS hiprtc)
   find_package(hipblaslt)
   list(APPEND transformer_engine_LINKER_LIBS roc::hipblaslt)
+  # Device scalar alpha (ROCm/rocm-libraries#13482) is not in a hipBLASLt release yet; detect the
+  # enum rather than a version, since dev builds can share a version number with releases.
+  include(CheckCXXSourceCompiles)
+  include(CMakePushCheckState)
+  cmake_push_check_state(RESET)
+  set(CMAKE_REQUIRED_LIBRARIES roc::hipblaslt hip::host)
+  unset(NVTE_HIPBLASLT_DEVICE_SCALAR_ALPHA CACHE)
+  check_cxx_source_compiles("
+    #include <hipblaslt/hipblaslt.h>
+    int main() { return HIPBLASLT_POINTER_MODE_ALPHA_DEVICE_SCALAR_BETA_HOST_EXT; }"
+    NVTE_HIPBLASLT_DEVICE_SCALAR_ALPHA)
+  cmake_pop_check_state()
+  if(NVTE_HIPBLASLT_DEVICE_SCALAR_ALPHA)
+    target_compile_definitions(transformer_engine PRIVATE NVTE_HIPBLASLT_DEVICE_SCALAR_ALPHA)
+  endif()
+  find_package(hipcub)
+  list(APPEND transformer_engine_LINKER_LIBS hip::hipcub)
   if(USE_FUSED_ATTN_AOTRITON)
     target_compile_definitions(transformer_engine PUBLIC USE_FUSED_ATTN_AOTRITON)
     list(APPEND transformer_engine_LINKER_LIBS aotriton)
@@ -770,6 +923,10 @@ else() # USE_ROCM
     list(APPEND transformer_engine_LINKER_LIBS kittens_gemm)
   endif()
   target_link_libraries(transformer_engine PUBLIC ${transformer_engine_LINKER_LIBS})
+  if(USE_KOSMOS_MOE)
+    target_compile_definitions(transformer_engine PRIVATE USE_KOSMOS_MOE)
+    target_link_libraries(transformer_engine PRIVATE kosmos_moe)
+  endif()
 endif()
 
 # Helper functions to make header files with C++ strings
@@ -844,6 +1001,20 @@ make_string_header_from_file(fused_softmax/scaled_aligned_causal_masked_softmax.
 make_string_header_from_file(util/math.h
                              string_code_util_math_h)
 
+# NVFP4 4over6 quantize: NVRTC bundled headers + RTC source file
+make_string_header_from_file(include/transformer_engine/nvfp4/4over6.h
+                             string_code_transformer_engine_nvfp4_4over6_h)
+make_string_header_from_file(util/type_extrema.h
+                             string_code_util_type_extrema_h)
+make_string_header_from_file(util/ptx.cuh
+                             string_code_util_ptx_cuh)
+make_string_header_from_file(cast/nvfp4/core_nvfp4.cuh
+                             string_code_cast_nvfp4_core_nvfp4_cuh)
+make_string_header_from_file(cast/nvfp4/quantize_4over6_kernel.cuh
+                             string_code_cast_nvfp4_quantize_4over6_kernel_cuh)
+make_string_header_from_file(cast/nvfp4/rtc/quantize_4over6.cu
+                             string_code_cast_nvfp4_rtc_quantize_4over6_cu)
+
 # Norm NVRTC bundled headers + RTC source files
 make_string_header_from_file(normalization/kernel_params.h
                              string_code_normalization_kernel_params_h)
@@ -867,6 +1038,16 @@ make_string_header_from_file(normalization/rmsnorm/rtc/rmsnorm_bwd_kernel.cu
                              string_code_normalization_rmsnorm_rtc_rmsnorm_bwd_kernel_cu)
 target_include_directories(transformer_engine PRIVATE
                            "${CMAKE_CURRENT_BINARY_DIR}/string_headers")
+
+# Default OFF: the NVFP4 4over6 quantize kernel (384-way fanout) is compiled via
+# NVRTC at runtime. Set ON to additionally statically instantiate it as the
+# fallback selected when NVTE_DISABLE_NVRTC=1.
+option(NVTE_BUILD_LEGACY_STATIC_NVFP4
+       "Also compile the static NVFP4 4over6 quantize kernel for NVTE_DISABLE_NVRTC fallback"
+       OFF)
+target_compile_definitions(transformer_engine
+                           PRIVATE
+                           NVTE_BUILD_LEGACY_STATIC_NVFP4=$<BOOL:${NVTE_BUILD_LEGACY_STATIC_NVFP4}>)
 
 option(NVTE_BUILD_LEGACY_STATIC_FUSED_SOFTMAX
        "Also compile legacy static fused softmax kernels for NVTE_DISABLE_NVRTC fallback"

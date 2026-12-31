@@ -7,7 +7,6 @@
 import random
 import contextlib
 import pytest
-import os
 import copy
 import torch
 from typing import Optional, List
@@ -21,11 +20,17 @@ from transformer_engine.pytorch.cpu_offload import (
 from transformer_engine.pytorch.fp8 import FP8GlobalStateManager
 import transformer_engine.pytorch as te
 from transformer_engine.common import recipe
+from transformer_engine.pytorch.attention.dot_product_attention import _attention_backends
 from hybrid_quantization_utils import (
     hybrid_fp8_mxfp8_qfactory,
     hybrid_mxfp8_nvfp4_qfactory,
 )
-from utils import ModelConfig, recipe_id, skip_unsupported_backward_override
+from utils import (
+    ModelConfig,
+    get_available_attention_backends,
+    recipe_id,
+    skip_unsupported_backward_override,
+)
 
 from torch.utils.cpp_extension import IS_HIP_EXTENSION
 
@@ -750,6 +755,7 @@ class TestTELayers:
         use_cuda_graphs,
         backend,
         retain_pinned_cpu_buffers,
+        monkeypatch,
     ):
         skip_unsupported_backward_override(layer_type, recipe, backward_override)
         if recipe is not None:
@@ -789,16 +795,23 @@ class TestTELayers:
                 "offload is correct; tracked for a follow-up fix."
             )
 
-        os.environ["NVTE_FLASH_ATTN"] = "0"
-        os.environ["NVTE_FUSED_ATTN"] = "0"
-        os.environ["NVTE_UNFUSED_ATTN"] = "0"
+        attention_layer = layer_type in ("multihead_attention", "transformer_layer")
+        if attention_layer and backend != "UnfusedAttention":
+            # Inputs are [seq, batch, hidden] = [_B, _S, _D] for these layers.
+            config = ModelConfig(
+                Utils._S, Utils._B, Utils._H, Utils._D // Utils._H, attn_mask_type="causal"
+            )
+            available_backends, *_ = get_available_attention_backends(
+                config, qkv_dtype=torch.bfloat16, qkv_layout="sbh3d"
+            )
+            flash_attn_supported, fused_attn_supported, _ = available_backends
+            if not (flash_attn_supported if backend == "FlashAttention" else fused_attn_supported):
+                pytest.skip(f"{backend} is not available.")
 
-        if backend == "FlashAttention":
-            os.environ["NVTE_FLASH_ATTN"] = "1"
-        elif backend == "FusedAttention":
-            os.environ["NVTE_FUSED_ATTN"] = "1"
-        elif backend == "UnfusedAttention":
-            os.environ["NVTE_UNFUSED_ATTN"] = "1"
+        monkeypatch.setenv("NVTE_FLASH_ATTN", "1" if backend == "FlashAttention" else "0")
+        monkeypatch.setenv("NVTE_FUSED_ATTN", "1" if backend == "FusedAttention" else "0")
+        monkeypatch.setenv("NVTE_UNFUSED_ATTN", "1" if backend == "UnfusedAttention" else "0")
+        _attention_backends["backend_selection_requires_update"] = True
 
         offload_ctx, sync_function = get_cpu_offload_context(
             enabled=True,

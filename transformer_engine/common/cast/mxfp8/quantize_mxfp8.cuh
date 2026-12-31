@@ -21,18 +21,24 @@
 #include <transformer_engine/transformer_engine.h>
 
 #include "../../common.h"
+#include "../../util/cuda_runtime.h"
 #include "../../util/math.h"
 #include "../../util/ptx_arch_spec.cuh"
 #include "../../utils.cuh"
 #include "../core/common.cuh"
 #ifndef __HIP_PLATFORM_AMD__
+#include "specialized/cast_bidim.cuh"
+#include "specialized/cast_rowwise.cuh"
 #include "specialized/quantize_mxfp8.cuh"
 #include "swizzle.cuh"
 #endif //#ifndef __HIP_PLATFORM_AMD__
 
 #ifdef __HIP_PLATFORM_AMD__
 #include "./rocm_vectorized_2d.cuh"
+#include "../../util/cuda_runtime.h"
 #include "../../util/rocm_device_utils.cuh"
+#include "../../util/system.h"
+#include "./rocm_quantize_mxfp8_tdm.cuh"
 #endif
 
 namespace transformer_engine {
@@ -216,11 +222,17 @@ __global__ void __launch_bounds__(THREADS_PER_CHUNK)
     const size_t next_stage = stage + 1;
     const size_t stage_offset_Y = stage * BUFF_DIM_Y;
 
-    if (next_stage < STAGES) {
-      // Wait for TMA transfer to have finished reading shared memory.
-      // I.e. the buffer is ready to be written to
-      ptx::cp_async_bulk_wait_group_read<1>();
+    // S2G bulk async-groups are thread-local, so only the issuing thread can wait for the
+    // previous TMA read of this output buffer to complete. Hand that completion off to the
+    // rest of the CTA before any thread overwrites the reused buffer.
+    if (stage >= BUFFS_NUM) {
+      if (is_master_thread) {
+        ptx::cp_async_bulk_wait_group_read<BUFFS_NUM - 1>();
+      }
+      __syncthreads();
+    }
 
+    if (next_stage < STAGES) {
       const size_t next_buff = next_stage % BUFFS_NUM;
       const size_t next_stage_offset_Y = next_stage * BUFF_DIM_Y;
       const size_t global_offset_Y = block_offset_Y + next_stage_offset_Y;
@@ -643,6 +655,12 @@ __global__ void __launch_bounds__(THREADS_PER_CHUNK)
     atomicMaxFloat(amax_ptr, block_amax);
   }
 
+  // Ensure all S2G operations issued by the master have completed before the CTA exits.
+  if (is_master_thread) {
+    ptx::cp_async_bulk_wait_group();
+  }
+  __syncthreads();
+
   destroy_barriers<STAGES>(mbar, is_master_thread);
 #endif  // #if (defined __CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000)
 }
@@ -691,6 +709,12 @@ void quantize(const Tensor &input, const Tensor *act_input, const Tensor *noop, 
   const auto [rows, cols] = input.flat_2d_dims();
 
 #ifdef __HIP_PLATFORM_AMD__
+  if (quantize_tdm<IS_DBIAS, IS_DACT, IS_ACT, ParamOP, OP>(input, act_input, noop, output, dbias,
+                                                           workspace, use_2d_quantization,
+                                                           stream)) {
+    return;
+  }
+
   // Choose chunk size based on tensor dimensions
   const bool use_large_chunks = (rows * cols > 32 * 1024 * 1024);
 
@@ -705,6 +729,36 @@ void quantize(const Tensor &input, const Tensor *act_input, const Tensor *noop, 
 
   const float *noop_ptr = reinterpret_cast<const float *>(noop->data.dptr);
   float *const amax_ptr = reinterpret_cast<float *>(output->amax.dptr);
+
+  // GEMM-swizzled scales use the layout of swizzle_scaling_factors_mx, with padding set to the identity scale.
+  const bool mx_preswizzle = output->with_gemm_swizzled_scales && cuda::sm_arch() == 125;
+  const size_t swizzle_dim_rowwise =
+      (mx_preswizzle && use_rowwise_scaling) ? output->scale_inv.shape[0] : 0;
+  const size_t swizzle_dim_colwise =
+      (mx_preswizzle && use_colwise_scaling) ? output->columnwise_scale_inv.shape[1] : 0;
+  NVTE_CHECK(!swizzle_dim_rowwise || output->scale_inv.shape[1] % 4 == 0,
+             "Swizzled rowwise MXFP8 scales must be padded to a multiple of 4.");
+  NVTE_CHECK(!swizzle_dim_colwise || output->columnwise_scale_inv.shape[0] % 4 == 0,
+             "Swizzled columnwise MXFP8 scales must be padded to a multiple of 4.");
+
+  // Before the generic kernel; a dbias workspace query launches nothing.
+  if (!IS_DBIAS || (workspace != nullptr && workspace->data.dptr != nullptr)) {
+    // The fill must be skipped whenever the quantize kernel skips on noop.
+    const float *const fill_noop_ptr = (IS_DBIAS || IS_DACT || IS_ACT) ? nullptr : noop_ptr;
+    constexpr size_t fill_threads = 256;
+    if (swizzle_dim_rowwise && output->scale_inv.numel() > rows * DIVUP(cols, size_t{32})) {
+      const size_t num_scales = output->scale_inv.numel();
+      fill_scales_kernel<<<DIVUP(num_scales, fill_threads), fill_threads, 0, stream>>>(
+          scales_rowwise_ptr, num_scales, MXFP8_SCALE_IDENTITY, fill_noop_ptr);
+      NVTE_CHECK_CUDA(cudaGetLastError());
+    }
+    if (swizzle_dim_colwise && output->columnwise_scale_inv.numel() > DIVUP(rows, size_t{32}) * cols) {
+      const size_t num_scales = output->columnwise_scale_inv.numel();
+      fill_scales_kernel<<<DIVUP(num_scales, fill_threads), fill_threads, 0, stream>>>(
+          scales_colwise_ptr, num_scales, MXFP8_SCALE_IDENTITY, fill_noop_ptr);
+      NVTE_CHECK_CUDA(cudaGetLastError());
+    }
+  }
 
   TRANSFORMER_ENGINE_SWITCH_CONDITION(
     use_large_chunks, USE_LARGE_CHUNKS,
@@ -744,9 +798,11 @@ void quantize(const Tensor &input, const Tensor *act_input, const Tensor *noop, 
                 (use_rowwise_scaling ? 32 : 1), SCALE_DIM_X,
                   TRANSFORMER_ENGINE_SWITCH_CONDITION(
                     !(cols % (32 * sizeof(IType))), IS_ALIGNED,
+                  TRANSFORMER_ENGINE_SWITCH_CONDITION(
+                    use_2d_quantization, IS_2D_SCALING,
                     quantize_mxfp8_kernel<IS_DBIAS, IS_DACT, IS_ACT, ParamOP, OP, IType, OType,
                                         SCALE_DIM_Y, SCALE_DIM_X, IS_ALIGNED,
-                                        CHUNK_DIM_Y, CHUNK_DIM_X, THREADS_PER_CHUNK>
+                                        CHUNK_DIM_Y, CHUNK_DIM_X, THREADS_PER_CHUNK, IS_2D_SCALING>
                       <<<grid, block_size, 0, stream>>>(
                         reinterpret_cast<const IType *>(input.data.dptr),
                         (IS_DACT) ? reinterpret_cast<const IType *>(act_input->data.dptr) : nullptr,
@@ -754,9 +810,10 @@ void quantize(const Tensor &input, const Tensor *act_input, const Tensor *noop, 
                         reinterpret_cast<OType *>(output->columnwise_data.dptr),
                         scales_rowwise_ptr, scales_colwise_ptr,
                         noop_ptr, workspace_ptr, amax_ptr,
-                        rows, cols, scale_stride_rowwise, scale_stride_colwise);
+                        rows, cols, scale_stride_rowwise, scale_stride_colwise,
+                        swizzle_dim_rowwise, swizzle_dim_colwise);
                     NVTE_CHECK_CUDA(cudaGetLastError());
-            )))));
+            ))))));
 
     if constexpr (IS_DBIAS) {
       TRANSFORMER_ENGINE_TYPE_SWITCH_NON_FP8ONLY(
@@ -884,6 +941,13 @@ void quantize(const Tensor &input, const Tensor *act_input, const Tensor *noop, 
                   (scaling_type == ScalingType::BIDIMENSIONAL && has_full_bidimensional_chunks &&
                    bidimensional_specialized_grid_fits);
 
+              // The register-resident kernels issue 256-bit loads, which need sm_100
+              // or later and a 32-byte aligned base pointer.  Everything that fails
+              // either test falls through to the staged kernels below.
+              const bool register_resident_supported =
+                  (transformer_engine::cuda::sm_arch() >= 100) &&
+                  is_aligned_ptr(input.data.dptr, 32);
+
               // Specialized cast-only kernels do not consume the device noop flag.
               // Preserve cached outputs by keeping noop-aware calls on the generic path.
               if (noop_ptr == nullptr &&
@@ -891,6 +955,26 @@ void quantize(const Tensor &input, const Tensor *act_input, const Tensor *noop, 
                   !use_2d_quantization && scaling_type_has_specialized_support) {
                 switch (scaling_type) {
                   case ScalingType::ROWWISE: {
+                    // The register-resident kernel supersedes the staged one below
+                    // wherever it applies.
+                    // hasSpec has already established cast-only, leaving the input
+                    // type and the scale layout.
+                    //
+                    // It emits both scale layouts.  The GEMM-swizzled one packs a
+                    // 512-byte tile as 128 rows x 4 scale columns, so a CTA covers
+                    // four sub-rows 32 rows apart and their scale bytes meet in a
+                    // few hundred bytes of shared memory; each warp still reads one
+                    // contiguous run, and the payload never touches shared memory.
+                    if constexpr (std::is_same_v<IType, bf16>) {
+                      if (register_resident_supported) {
+                        specialized::launch_cast_rowwise<OType, WITH_GEMM_SWIZZLED_SCALES>(
+                            input.data.dptr, output->data.dptr,
+                            reinterpret_cast<void *>(scales_rowwise_ptr), static_cast<int>(rows),
+                            static_cast<int>(cols), static_cast<int>(scale_stride_rowwise), stream);
+                        break;
+                      }
+                    }
+
                     using traits = specialized::CastTraits<IType, OType, true, false,
                                                            WITH_GEMM_SWIZZLED_SCALES>;
                     auto kernel = specialized::quantize_mxfp8_kernel_cast_only<traits>;
@@ -911,6 +995,34 @@ void quantize(const Tensor &input, const Tensor *act_input, const Tensor *noop, 
                     break;
                   }
                   case ScalingType::BIDIMENSIONAL: {
+                    // The register-resident kernel supersedes the TMA one below
+                    // wherever it applies: it reads its 32-row tile once and drives
+                    // both the rowwise and colwise passes from registers.  hasSpec has
+                    // already established cast-only, leaving the input type, the
+                    // scale layout, and the tile alignment.
+                    // Gated per path: the colwise scale axis is transposed under the
+                    // GEMM swizzle, so this kernel does not handle it yet.
+                    if constexpr (std::is_same_v<IType, bf16> && !WITH_GEMM_SWIZZLED_SCALES) {
+                      if (register_resident_supported && rows % 32 == 0 && cols % 256 == 0) {
+                        // Both scale arrays must share a layout; this kernel only
+                        // writes the packed one.  The template gate above should
+                        // already have excluded swizzled tensors, so this catches
+                        // the two disagreeing.
+                        NVTE_CHECK(!with_gemm_swizzled_scales,
+                                   "Specialized bidimensional MXFP8 cast cannot emit GEMM-swizzled "
+                                   "scales; the colwise direction is unimplemented and a "
+                                   "half-swizzled tensor would be unreadable.");
+                        specialized::launch_cast_bidim<OType>(
+                            input.data.dptr, output->data.dptr,
+                            reinterpret_cast<void *>(scales_rowwise_ptr),
+                            output->columnwise_data.dptr,
+                            reinterpret_cast<void *>(scales_colwise_ptr), static_cast<int>(rows),
+                            static_cast<int>(cols), static_cast<int>(scale_stride_rowwise),
+                            static_cast<int>(scale_stride_colwise), stream);
+                        break;
+                      }
+                    }
+
                     using traits =
                         specialized::CastTraitsSwizzle<IType, OType,
                                                        /*NumStages=*/2, /*IterM=*/1, /*IterN=*/4,

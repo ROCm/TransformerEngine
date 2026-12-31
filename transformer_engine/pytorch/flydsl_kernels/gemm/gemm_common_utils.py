@@ -13,9 +13,61 @@ G2S/S2R loaders, buffer-tensor makers) stays in the per-dtype modules.
 """
 
 import flydsl.expr as fx
+from flydsl._mlir import ir
+from flydsl._mlir.dialects import llvm, scf
 from flydsl.expr import arith, const_expr, range_constexpr, rocdl
+from flydsl.expr.typing import T, as_ir_value
 
 from .exceptions import FlyDSLUnsupportedError
+
+
+def scf_for_i32(start, stop, *, init):
+    """``range(start, stop, init=init)`` with an i32 IV, keeping loop control on the SALU."""
+    i32 = lambda v: as_ir_value(fx.Int32(v))  # noqa: E731
+    for_op = scf.ForOp(i32(start), i32(stop), i32(1), [as_ir_value(v) for v in init])
+    with ir.InsertionPoint(for_op.body):
+        yield for_op.induction_variable, list(for_op.inner_iter_args)
+
+
+def opaque_lane_values(values, bounds):
+    """Pass each value through an empty asm (blocks LICM), masked to its power-of-two bound."""
+    out = []
+    for v, bound in zip(values, bounds):
+        assert bound & (bound - 1) == 0, f"bound must be a power of two, got {bound}"
+        op = llvm.InlineAsmOp(T.i32, [as_ir_value(fx.Int32(v))], "", "=v,0", has_side_effects=True)
+        out.append(fx.Int32(op.results[0]) & (bound - 1))
+    return out
+
+
+class LoopLaneRoots:
+    """Per-lane LDS roots carried opaquely through the K loop so LLVM cannot hoist addresses."""
+
+    def __init__(self, roots, bounds, carried):
+        self.roots, self.bounds, self.carried = tuple(roots), tuple(bounds), tuple(carried)
+        assert len(self.roots) == len(self.bounds) == len(self.carried)
+
+    def _rebuild(self, values):
+        it = iter(values)
+        out = []
+        for root, carried in zip(self.roots, self.carried):
+            if carried:
+                v = next(it)
+                out.append(fx.Int32(v) if isinstance(root, fx.Int32) else fx.Index(v))
+            else:
+                out.append(root)
+        return tuple(out)
+
+    def init(self):
+        return [fx.Int32(r) for r, c in zip(self.roots, self.carried) if c]
+
+    def enter(self, state):
+        """iter_args -> (roots for the body, values to yield)."""
+        bounds = [b for b, c in zip(self.bounds, self.carried) if c]
+        values = opaque_lane_values(state, bounds)
+        return self._rebuild(values), values
+
+    def exit(self, results):
+        return self._rebuild(results)
 
 
 def require_block_tiling(m, n, k, *, block_m, block_n, block_k, label, min_k_tiles=4):
