@@ -303,7 +303,7 @@ NVTE_Fused_Attn_Backend select_fused_attn_backend(
   std::tie(window_size_left, window_size_right) = check_set_window_size(attn_mask_type, std::make_pair(window_size_left, window_size_right));
 
   // when opted in, mi450 takes precedence; then check ck, then aotriton
-  if(nvte_fused_attn_mi450 && fused_attn_rocm::is_mi450_backend_supported(
+  if(!return_max_logit && nvte_fused_attn_mi450 && fused_attn_rocm::is_mi450_backend_supported(
         is_training,
         deterministic,
         q_dtype,
